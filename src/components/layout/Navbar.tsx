@@ -391,7 +391,7 @@ export const Navbar: React.FC = () => {
                   <p className="text-xs text-slate-400 hidden sm:block">
                     Dpto. de Mantenimiento & Sala de Bombas
                   </p>
-                  {dbSyncStatus !== 'idle' && (
+                  {selectedTab !== 'hojas_vida' && dbSyncStatus !== 'idle' && (
                     <span
                       className={`inline-flex items-center space-x-1 text-[11px] font-medium sm:hidden ${
                         dbSyncStatus === 'saving'
@@ -424,7 +424,7 @@ export const Navbar: React.FC = () => {
             {/* Center Status Indicators */}
             <div className="hidden lg:flex items-center space-x-3 text-xs">
 
-              {dbSyncStatus !== 'idle' && (
+              {selectedTab !== 'hojas_vida' && dbSyncStatus !== 'idle' && (
                 <div
                   className={`flex items-center space-x-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium transition-opacity ${
                     dbSyncStatus === 'saving'

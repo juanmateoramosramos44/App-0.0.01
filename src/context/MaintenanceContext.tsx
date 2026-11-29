@@ -324,6 +324,7 @@ interface MaintenanceContextType {
   uploadedDocuments: UploadedDocument[];
   addUploadedDocument: (doc: Omit<UploadedDocument, 'id'>, options?: { silent?: boolean; onOptimistic?: (doc: UploadedDocument) => void }) => Promise<UploadedDocument>;
   updateUploadedDocument: (doc: UploadedDocument, options?: { silent?: boolean; omitRawBase64?: boolean; skipGlobalSyncBadge?: boolean }) => Promise<boolean>;
+  flushUploadedDocumentKeepalive: (doc: UploadedDocument, options?: { omitRawBase64?: boolean }) => void;
   ensureUploadedDocumentLoaded: (docId: string) => Promise<UploadedDocument | null>;
   moveUploadedDocument: (docId: string, folderId: string | null) => Promise<void>;
   deleteUploadedDocument: (id: string) => Promise<void>;
@@ -6166,13 +6167,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         const mergedDocs = mergedDocsRaw.map((doc: UploadedDocument) => {
           const localMatch = localById.get(doc.id);
           const serverMatch = serverById.get(doc.id);
-          // Preserve already-hydrated local sheets & rawBase64 when server sends a ?lite=1 deferred summary
+          // Never downgrade an already-hydrated local spreadsheet/document to a ?lite=1 deferred shell
           if (doc.isDeferredPayload && localMatch && !localMatch.isDeferredPayload) {
             const tLocal = new Date(localMatch.updatedAt || localMatch.uploadDate || 0).getTime() || 0;
             const tServer = new Date((serverMatch?.updatedAt || serverMatch?.uploadDate || doc.updatedAt || 0)).getTime() || 0;
-            if (tLocal >= tServer) {
-              return localMatch;
+            if (!isInitial && tServer > tLocal + 1500) {
+              void ensureUploadedDocumentLoaded(doc.id);
             }
+            return localMatch;
           }
           if (doc.rawBase64) return doc;
           const fallbackRaw = serverMatch?.rawBase64 || localMatch?.rawBase64;
@@ -6444,11 +6446,13 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           isInitialFetchDone.current = true;
         }
         setIsInitialSyncDone(true);
+        void flushPendingDocRecoveryQueue();
       })
       .catch(err => {
         console.warn('Server sync initial fetch warning:', err);
         isInitialFetchDone.current = true;
         setIsInitialSyncDone(true);
+        void flushPendingDocRecoveryQueue();
       });
 
     // 2. Background polling fallback (every 8s) + on tab focus/visibility/pageshow/online
@@ -6463,6 +6467,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         .catch(() => {});
 
       flushPendingOfflineRounds();
+      void flushPendingDocRecoveryQueue();
     };
 
     const pollInterval = setInterval(performBackgroundSync, 8000);
@@ -6856,6 +6861,11 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             const docItem = payload.document as UploadedDocument;
             if (!docItem || !docItem.id || getDeletedUploadedDocumentIds().has(docItem.id)) return;
             const existingDoc = (uploadedDocumentsRef.current || []).find(d => d.id === docItem.id);
+            if (existingDoc) {
+              const tExisting = new Date(existingDoc.updatedAt || existingDoc.uploadDate || 0).getTime() || 0;
+              const tIncoming = new Date(docItem.updatedAt || docItem.uploadDate || 0).getTime() || 0;
+              if (tIncoming > 0 && tExisting > tIncoming) return;
+            }
             const mergedDocItem: UploadedDocument = {
               ...docItem,
               rawBase64: docItem.rawBase64 || existingDoc?.rawBase64,
@@ -6866,6 +6876,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             setUploadedDocuments(updated);
             if (!mergedDocItem.isDeferredPayload) {
               idbSet(STORAGE_KEYS.DOCUMENTS, updated).catch(() => {});
+              safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined }))));
             }
           } else if (payload && payload.type === 'uploaded_document_deleted' && payload.documentId) {
             const delId = payload.documentId;
@@ -7248,10 +7259,22 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       } else if (e.data && e.data.type === 'uploaded_document_updated' && e.data.document) {
         const docItem = e.data.document as UploadedDocument;
         if (!docItem?.id || getDeletedUploadedDocumentIds().has(docItem.id) || isRecentlyLocallyDeleted(docItem.id)) return;
-        const updated = [docItem, ...(uploadedDocumentsRef.current || []).filter(d => d.id !== docItem.id)];
+        const existingDoc = (uploadedDocumentsRef.current || []).find(d => d.id === docItem.id);
+        if (existingDoc) {
+          const tExisting = new Date(existingDoc.updatedAt || existingDoc.uploadDate || 0).getTime() || 0;
+          const tIncoming = new Date(docItem.updatedAt || docItem.uploadDate || 0).getTime() || 0;
+          if (tIncoming > 0 && tExisting > tIncoming) return;
+        }
+        const mergedDocItem: UploadedDocument = {
+          ...docItem,
+          rawBase64: docItem.rawBase64 || existingDoc?.rawBase64,
+          isDeferredPayload: docItem.isDeferredPayload ?? false
+        };
+        const updated = [mergedDocItem, ...(uploadedDocumentsRef.current || []).filter(d => d.id !== docItem.id)];
         uploadedDocumentsRef.current = updated;
         setUploadedDocuments(updated);
         idbSet(STORAGE_KEYS.DOCUMENTS, updated).catch(() => {});
+        safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined }))));
       } else if (e.data && e.data.type === 'uploaded_document_deleted' && e.data.documentId) {
         const delId = e.data.documentId;
         trackLocalDeletion(delId);
@@ -9344,6 +9367,58 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     return task;
   }, []);
 
+  const DOC_RECOVERY_KEY_PREFIX = 'hdv_pending_doc_flush_';
+
+  const savePendingDocRecovery = (docPayload: UploadedDocument) => {
+    try {
+      const { rawBase64: _raw, isDeferredPayload: _def, hasRawBinary: _has, ...slimPayload } = docPayload;
+      localStorage.setItem(`${DOC_RECOVERY_KEY_PREFIX}${docPayload.id}`, JSON.stringify(slimPayload));
+    } catch {}
+  };
+
+  const clearPendingDocRecovery = (docId: string) => {
+    try {
+      localStorage.removeItem(`${DOC_RECOVERY_KEY_PREFIX}${docId}`);
+    } catch {}
+  };
+
+  const flushPendingDocRecoveryQueue = async () => {
+    try {
+      const keysToFlush: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith(DOC_RECOVERY_KEY_PREFIX)) {
+          keysToFlush.push(k);
+        }
+      }
+      for (const key of keysToFlush) {
+        const raw = localStorage.getItem(key);
+        if (!raw) {
+          localStorage.removeItem(key);
+          continue;
+        }
+        try {
+          const parsed = JSON.parse(raw) as UploadedDocument;
+          if (!parsed?.id || getDeletedUploadedDocumentIds().has(parsed.id)) {
+            localStorage.removeItem(key);
+            continue;
+          }
+          const res = await fetchWithTimeout(`/api/uploaded-documents/${encodeURIComponent(parsed.id)}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Client-Id': clientSessionId.current
+            },
+            body: raw
+          }, 15000);
+          if (res.ok || res.status === 410) {
+            localStorage.removeItem(key);
+          }
+        } catch {}
+      }
+    } catch {}
+  };
+
   const addUploadedDocument = async (
     docData: Omit<UploadedDocument, 'id'>,
     options?: { silent?: boolean; onOptimistic?: (doc: UploadedDocument) => void }
@@ -9370,7 +9445,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
     options?.onOptimistic?.(newDoc);
 
-    beginDbSave();
     try {
       const res = await fetchWithTimeout('/api/uploaded-documents', {
         method: 'POST',
@@ -9380,18 +9454,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         },
         body: JSON.stringify(newDoc)
       }, 20000);
-      if (res.ok) {
-        endDbSave(true);
-      } else {
-        hasPendingLocalChanges.current = true;
-        endDbSave(false);
+      if (!res.ok) {
+        savePendingDocRecovery(newDoc);
         if (!options?.silent) {
           notify('⚠️ Guardado localmente; se sincronizará con PostgreSQL al reconectar');
         }
       }
     } catch {
-      hasPendingLocalChanges.current = true;
-      endDbSave(false);
+      savePendingDocRecovery(newDoc);
     }
     return newDoc;
   };
@@ -9425,8 +9495,9 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       roundsChannel.current?.postMessage({ type: 'uploaded_document_updated', document: { ...payloadDoc, rawBase64: undefined } });
     } catch {}
 
+    const skipGlobalBadge = options?.skipGlobalSyncBadge !== false;
     let ok = false;
-    if (!options?.skipGlobalSyncBadge) beginDbSave();
+    if (!skipGlobalBadge) beginDbSave();
     try {
       const res = await fetchWithTimeout(`/api/uploaded-documents/${encodeURIComponent(stampedDoc.id)}`, {
         method: 'PATCH',
@@ -9438,19 +9509,75 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }, 20000);
       if (res.ok) {
         ok = true;
+        clearPendingDocRecovery(stampedDoc.id);
+        const resJson = await res.json().catch(() => null);
+        const serverUpdatedAt = resJson?.document?.updatedAt;
+        if (serverUpdatedAt) {
+          uploadedDocumentsRef.current = (uploadedDocumentsRef.current || []).map(d =>
+            d.id === stampedDoc.id ? { ...d, updatedAt: serverUpdatedAt } : d
+          );
+        }
       } else {
-        hasPendingLocalChanges.current = true;
+        savePendingDocRecovery(payloadDoc);
       }
     } catch {
-      hasPendingLocalChanges.current = true;
+      savePendingDocRecovery(payloadDoc);
     } finally {
-      if (!options?.skipGlobalSyncBadge) endDbSave(ok);
+      if (!skipGlobalBadge) endDbSave(ok);
     }
     if (options?.silent === false) {
       notify(ok ? 'Documento actualizado en PostgreSQL' : '⚠️ No se pudo confirmar el guardado del documento en PostgreSQL');
     }
     return ok;
   };
+
+  const flushUploadedDocumentKeepalive = useCallback((
+    updatedDoc: UploadedDocument,
+    options?: { omitRawBase64?: boolean }
+  ) => {
+    if (!updatedDoc?.id) return;
+    markCollectionMutation('uploadedDocuments');
+    const prevTs = new Date(updatedDoc.updatedAt || 0).getTime() || 0;
+    const existingLocal = (uploadedDocumentsRef.current || []).find(d => d.id === updatedDoc.id);
+    const stampedDoc: UploadedDocument = {
+      ...updatedDoc,
+      rawBase64: updatedDoc.rawBase64 || existingLocal?.rawBase64,
+      isDeferredPayload: false,
+      updatedAt: new Date(Math.max(Date.now(), prevTs + 1)).toISOString()
+    };
+    trackLocalCreation(stampedDoc.id);
+    const updated = (uploadedDocumentsRef.current || []).map(d => d.id === stampedDoc.id ? stampedDoc : d);
+    uploadedDocumentsRef.current = updated;
+    safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined }))));
+
+    const { isDeferredPayload: _omitDef, hasRawBinary: _omitHasRaw, ...cleanStamped } = stampedDoc;
+    const payloadDoc: UploadedDocument = options?.omitRawBase64 !== false
+      ? { ...cleanStamped, rawBase64: undefined }
+      : cleanStamped;
+
+    savePendingDocRecovery(payloadDoc);
+    try {
+      roundsChannel.current?.postMessage({ type: 'uploaded_document_updated', document: { ...payloadDoc, rawBase64: undefined } });
+    } catch {}
+
+    try {
+      const serialized = JSON.stringify(payloadDoc);
+      const canUseKeepalive = serialized.length < 60000;
+      fetch(`/api/uploaded-documents/${encodeURIComponent(stampedDoc.id)}`, {
+        method: 'PATCH',
+        keepalive: canUseKeepalive,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': clientSessionId.current
+        },
+        body: serialized
+      })
+        .then(res => {
+          if (res.ok) clearPendingDocRecovery(stampedDoc.id);
+        })
+        .catch(() => {});
+    } catch {}
+  }, []);
 
   const moveUploadedDocument = async (docId: string, folderId: string | null) => {
     const existing = (uploadedDocumentsRef.current || []).find(d => d.id === docId);
@@ -12003,6 +12130,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         uploadedDocuments,
         addUploadedDocument,
         updateUploadedDocument,
+        flushUploadedDocumentKeepalive,
         ensureUploadedDocumentLoaded,
         moveUploadedDocument,
         deleteUploadedDocument,

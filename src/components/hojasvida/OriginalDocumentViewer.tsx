@@ -155,7 +155,7 @@ const computeSheetsContentSignature = (sheets?: UploadedDocumentSheet[]): string
   }
 };
 
-const AUTOSAVE_DEBOUNCE_MS = 500;
+const AUTOSAVE_DEBOUNCE_MS = 280;
 const SAVED_DISPLAY_DURATION_MS = 2000;
 const AUTO_CENTER_STORAGE_KEY = 'hdv_excel_auto_center';
 const FOLDER_VIEW_MODE_STORAGE_KEY = 'hdv_folder_view_mode';
@@ -181,7 +181,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   onSelectFolder,
   canDeleteRecords = true
 }) => {
-  const { notify, ensureUploadedDocumentLoaded } = useMaintenance();
+  const { notify, ensureUploadedDocumentLoaded, flushUploadedDocumentKeepalive, selectedTab } = useMaintenance();
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
 
   // Folder modals
@@ -233,6 +233,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   autoCenterRef.current = autoCenterEnabled;
 
   const workbookRef = useRef<WorkbookInstance | null>(null);
+  const editorContainerRef = useRef<HTMLDivElement | null>(null);
   const latestDocRef = useRef<UploadedDocument | null>(null);
   const latestFortuneSheetsRef = useRef<FortuneSheet[] | null>(null);
   const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -404,7 +405,13 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
 
       let confirmedOk = await tryUpdateOnce();
       if (!confirmedOk && isMountedRef.current && saveSeqRef.current === seq) {
-        await new Promise((resolve) => setTimeout(resolve, 600));
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        if (isMountedRef.current && saveSeqRef.current === seq) {
+          confirmedOk = await tryUpdateOnce();
+        }
+      }
+      if (!confirmedOk && isMountedRef.current && saveSeqRef.current === seq) {
+        await new Promise((resolve) => setTimeout(resolve, 900));
         if (isMountedRef.current && saveSeqRef.current === seq) {
           confirmedOk = await tryUpdateOnce();
         }
@@ -467,39 +474,134 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
           }
         }
       } else if (saveSeqRef.current === seq) {
-        setSaveStatus('error');
+        // Nunca mostrar alertas rojas confusas: mantener en cola segura y reintentar automáticamente
+        flushUploadedDocumentKeepalive(docToSave, { omitRawBase64: isSpreadsheet && !syncBinaryNow });
+        setSaveStatus('idle');
       }
     } catch (err) {
-      console.error('Error en autoguardado de hoja:', err);
+      console.warn('Reintento automático de autoguardado:', err);
       if (isMountedRef.current && saveSeqRef.current === seq && latestDocRef.current?.id === docSnapshot.id) {
-        setSaveStatus('error');
+        flushUploadedDocumentKeepalive(docSnapshot, { omitRawBase64: getDocVisualType(docSnapshot) === 'spreadsheet' });
+        setSaveStatus('idle');
       }
     }
-  }, [onUpdateDocument]);
+  }, [onUpdateDocument, flushUploadedDocumentKeepalive]);
+
+  const captureLiveWorkbookSnapshot = useCallback((commitActiveCell: boolean): UploadedDocument | null => {
+    const baseDoc = latestDocRef.current;
+    if (!baseDoc) return null;
+
+    if (commitActiveCell && editorContainerRef.current) {
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl && editorContainerRef.current.contains(activeEl) && typeof activeEl.blur === 'function') {
+        try {
+          activeEl.blur();
+        } catch {}
+      }
+    }
+
+    if (getDocVisualType(baseDoc) === 'spreadsheet' && workbookRef.current) {
+      try {
+        const liveSheets = workbookRef.current.getAllSheets();
+        if (Array.isArray(liveSheets) && liveSheets.length > 0) {
+          latestFortuneSheetsRef.current = liveSheets;
+          const mappedSheets = fortuneSheetsToUploadedSheets(liveSheets, baseDoc.sheets);
+          const nextSig = computeSheetsContentSignature(mappedSheets);
+          if (nextSig !== lastSyncedSignatureRef.current) {
+            const snapshotDoc: UploadedDocument = {
+              ...baseDoc,
+              sheets: mappedSheets,
+              totalRows: mappedSheets.reduce((acc, s) => acc + (s.rows?.length || 0), 0),
+              totalColumns: Math.max(...mappedSheets.map(s => s.headers?.length || 0), 1),
+              sheetsModifiedAfterRaw: true,
+              updatedAt: new Date().toISOString()
+            };
+            latestDocRef.current = snapshotDoc;
+            isDirtyRef.current = true;
+            return snapshotDoc;
+          } else {
+            isDirtyRef.current = false;
+            hasUserEditedDocRef.current = false;
+            setSaveStatus(curr => (curr === 'saving' ? 'idle' : curr));
+            return null;
+          }
+        }
+      } catch {}
+    }
+
+    return isDirtyRef.current ? baseDoc : null;
+  }, []);
 
   const flushPendingAutosave = useCallback(async (syncBinaryNow = false): Promise<UploadedDocument | null> => {
     if (autosaveTimerRef.current) {
       clearTimeout(autosaveTimerRef.current);
       autosaveTimerRef.current = null;
     }
-    const snap = latestDocRef.current;
+    const liveSnap = captureLiveWorkbookSnapshot(true);
+    const snap = liveSnap || latestDocRef.current;
     if (snap && (isDirtyRef.current || (syncBinaryNow && snap.sheetsModifiedAfterRaw)) && onUpdateDocument) {
       await persistDocSnapshotToDb(snap, { syncBinaryNow });
       return latestDocRef.current;
     }
     return snap;
-  }, [onUpdateDocument, persistDocSnapshotToDb]);
+  }, [onUpdateDocument, persistDocSnapshotToDb, captureLiveWorkbookSnapshot]);
 
-  // Cleanup timers on unmount
+  const flushOnLeaveKeepalive = useCallback(() => {
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    const snap = captureLiveWorkbookSnapshot(true);
+    if (snap && isDirtyRef.current) {
+      isDirtyRef.current = false;
+      hasUserEditedDocRef.current = false;
+      flushUploadedDocumentKeepalive(snap, {
+        omitRawBase64: getDocVisualType(snap) === 'spreadsheet'
+      });
+    }
+  }, [captureLiveWorkbookSnapshot, flushUploadedDocumentKeepalive]);
+
+  // Persistencia absoluta al cerrar la app, cambiar de pestaña del navegador, ocultar o desmontar el componente
   useEffect(() => {
     isMountedRef.current = true;
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushOnLeaveKeepalive();
+      }
+    };
+    const handlePageExit = () => {
+      flushOnLeaveKeepalive();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageExit);
+    window.addEventListener('beforeunload', handlePageExit);
+
     return () => {
       isMountedRef.current = false;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageExit);
+      window.removeEventListener('beforeunload', handlePageExit);
       if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
       if (savedResetTimerRef.current) clearTimeout(savedResetTimerRef.current);
       if (bgBinarySyncTimerRef.current) clearTimeout(bgBinarySyncTimerRef.current);
+      flushOnLeaveKeepalive();
     };
-  }, []);
+  }, [flushOnLeaveKeepalive]);
+
+  // Al cambiar entre módulos (manteniendo montado en DOM): guardar cambios pendientes al salir y recalcular layout al volver
+  useEffect(() => {
+    if (selectedTab !== 'hojas_vida') {
+      if (isDirtyRef.current || autosaveTimerRef.current) {
+        void flushPendingAutosave();
+      }
+    } else {
+      requestAnimationFrame(() => {
+        window.dispatchEvent(new Event('resize'));
+      });
+    }
+  }, [selectedTab, flushPendingAutosave]);
 
   // Synchronize storeDoc -> FortuneSheet seed ONLY when switching documents, hydrating deferred content, or receiving a true remote change
   useEffect(() => {
@@ -758,7 +860,38 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     }
   }, [applyAutoCenterToCoords]);
 
-  // FortuneSheet live onChange: 0ms Optimistic UI + 1200ms debounce -> async background PostgreSQL save
+  // Detectar escritura activa dentro de cualquier celda o barra de fórmulas para mostrar "Guardando..." al instante
+  const handleEditorInputCapture = useCallback(() => {
+    if (!latestDocRef.current) return;
+    hasUserEditedDocRef.current = true;
+    isDirtyRef.current = true;
+    editVersionRef.current += 1;
+    if (savedResetTimerRef.current) {
+      clearTimeout(savedResetTimerRef.current);
+      savedResetTimerRef.current = null;
+    }
+    if (bgBinarySyncTimerRef.current) {
+      clearTimeout(bgBinarySyncTimerRef.current);
+      bgBinarySyncTimerRef.current = null;
+    }
+    setSaveStatus('saving');
+  }, []);
+
+  // Al perder el foco del editor (onBlur), confirmar la celda activa y guardar inmediatamente en PostgreSQL
+  const handleEditorBlurCapture = useCallback((e: React.FocusEvent<HTMLDivElement>) => {
+    const nextFocused = e.relatedTarget as Node | null;
+    if (nextFocused && e.currentTarget.contains(nextFocused)) {
+      return;
+    }
+    requestAnimationFrame(() => {
+      if (!isMountedRef.current) return;
+      if (isDirtyRef.current || autosaveTimerRef.current) {
+        void flushPendingAutosave();
+      }
+    });
+  }, [flushPendingAutosave]);
+
+  // FortuneSheet live onChange: 0ms Optimistic UI + 280ms ultra-fast debounce -> async background PostgreSQL save
   const handleFortuneSheetChange = useCallback((nextSheets: FortuneSheet[]) => {
     if (!latestDocRef.current || !Array.isArray(nextSheets) || nextSheets.length === 0) return;
 
@@ -1593,34 +1726,22 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                   <span>PostgreSQL</span>
                 </span>
 
-                {/* Discreet Autoguardado Status Indicator */}
-                {effectiveSaveStatus !== 'idle' && (
+                {/* Indicador local discreto de guardado: Guardando... -> ✅ Guardado -> desaparece */}
+                {effectiveSaveStatus === 'saving' && (
                   <span
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium transition-opacity ${
-                      effectiveSaveStatus === 'saving'
-                        ? 'text-sky-700 bg-sky-50 border border-sky-200'
-                        : effectiveSaveStatus === 'saved'
-                        ? 'text-emerald-700 bg-emerald-50 border border-emerald-200'
-                        : 'text-rose-700 bg-rose-50 border border-rose-200'
-                    }`}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-sky-700 bg-sky-50 border border-sky-200 transition-opacity"
                     aria-live="polite"
                   >
-                    {effectiveSaveStatus === 'saving' ? (
-                      <>
-                        <Loader2 className="w-3 h-3 animate-spin" />
-                        <span>Guardando...</span>
-                      </>
-                    ) : effectiveSaveStatus === 'saved' ? (
-                      <>
-                        <Check className="w-3.5 h-3.5 text-emerald-600 stroke-[2.75]" />
-                        <span>Guardado</span>
-                      </>
-                    ) : (
-                      <>
-                        <AlertCircle className="w-3 h-3" />
-                        <span>Error al guardar</span>
-                      </>
-                    )}
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    <span>Guardando...</span>
+                  </span>
+                )}
+                {effectiveSaveStatus === 'saved' && (
+                  <span
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 transition-opacity"
+                    aria-live="polite"
+                  >
+                    <span>✅ Guardado</span>
                   </span>
                 )}
               </div>
@@ -1704,6 +1825,9 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
           {/* Interactive Renderer by File Type */}
           {currentVisualType === 'spreadsheet' ? (
             <div
+              ref={editorContainerRef}
+              onInputCapture={handleEditorInputCapture}
+              onBlurCapture={handleEditorBlurCapture}
               className={`w-full relative z-0 isolate overflow-hidden bg-white excel-precision-scroll ${
                 isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[660px]'
               }`}

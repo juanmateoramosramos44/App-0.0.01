@@ -26,14 +26,38 @@ const CronogramaView = lazy(() => import('./components/cronograma/CronogramaView
 const MetersView = lazy(() => import('./components/contadores/MetersView').then(m => ({ default: m.MetersView })));
 const BitacoraTecnicaView = lazy(() => import('./components/bitacora/BitacoraTecnicaView').then(m => ({ default: m.BitacoraTecnicaView })));
 
-const TabLoadingFallback: React.FC = () => (
-  <div className="flex items-center justify-center min-h-[280px] text-slate-400">
-    <div className="flex items-center gap-2.5 text-sm font-medium">
-      <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
-      <span>Cargando módulo...</span>
-    </div>
-  </div>
-);
+const VALID_TAB_IDS = [
+  'dashboard',
+  'rondas',
+  'bitacora',
+  'contadores',
+  'bombas',
+  'hojas_vida',
+  'incidencias',
+  'preventivo',
+  'solicitudes',
+  'tareas',
+  'cronograma',
+  'horarios',
+  'usuarios',
+  'configuraciones'
+] as const;
+
+const MODULE_PRELOADERS: Record<string, () => Promise<unknown>> = {
+  rondas: () => import('./components/rondas/DailyRoundsView'),
+  bitacora: () => import('./components/bitacora/BitacoraTecnicaView'),
+  contadores: () => import('./components/contadores/MetersView'),
+  bombas: () => import('./components/equipos/EquipmentAndPumpsView'),
+  hojas_vida: () => import('./components/hojasvida/EquipmentResumeView'),
+  incidencias: () => import('./components/incidencias/IncidentsLiveView'),
+  preventivo: () => import('./components/preventivo/PreventiveView'),
+  solicitudes: () => import('./components/solicitudes/RequestsView'),
+  tareas: () => import('./components/tareas/TasksView'),
+  cronograma: () => import('./components/cronograma/CronogramaView'),
+  horarios: () => import('./components/horarios/TechnicianSchedulesView'),
+  usuarios: () => import('./components/usuarios/UsersView'),
+  configuraciones: () => import('./components/configuracion/SettingsView')
+};
 
 function AppContent() {
   const { 
@@ -43,14 +67,49 @@ function AppContent() {
     currentUser, 
     isSectionAllowed,
     hasNewAppVersion, 
-    reloadAppForUpdate,
-    notificationPermission,
-    requestSystemNotificationPermission
+    reloadAppForUpdate
   } = useMaintenance();
   const [preselectedEquipmentId, setPreselectedEquipmentId] = useState<string | null>(null);
   const [isReloading, setIsReloading] = useState<boolean>(false);
 
+  const effectiveTab = VALID_TAB_IDS.includes(selectedTab as any) && isSectionAllowed(selectedTab)
+    ? selectedTab
+    : (['dashboard', 'rondas', 'solicitudes', 'incidencias'].find(t => isSectionAllowed(t)) || 'rondas');
 
+  const [visitedTabs, setVisitedTabs] = useState<Record<string, boolean>>(() => ({
+    [effectiveTab]: true
+  }));
+
+  useEffect(() => {
+    setVisitedTabs(prev => (prev[effectiveTab] ? prev : { ...prev, [effectiveTab]: true }));
+  }, [effectiveTab]);
+
+  // Pre-carga silenciosa en segundo plano para que los chunks ya estén en memoria antes de hacer clic
+  useEffect(() => {
+    if (!currentUser) return;
+    let cancelled = false;
+    const preloadModules = () => {
+      if (cancelled) return;
+      Object.entries(MODULE_PRELOADERS).forEach(([tabId, loadChunk]) => {
+        if (isSectionAllowed(tabId)) {
+          void loadChunk().catch(() => {});
+        }
+      });
+    };
+    const w = window as any;
+    if (typeof w.requestIdleCallback === 'function') {
+      const idleId = w.requestIdleCallback(preloadModules, { timeout: 1200 });
+      return () => {
+        cancelled = true;
+        w.cancelIdleCallback?.(idleId);
+      };
+    }
+    const timer = setTimeout(preloadModules, 200);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [currentUser?.id]);
 
   if (!currentUser) {
     return (
@@ -128,88 +187,98 @@ function AppContent() {
         </div>
       )}
 
-      {/* Main Content Area */}
+      {/* Main Content Area: módulos visitados permanecen montados en el DOM ocultos por CSS para transición instantánea */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
         <ErrorBoundary sectionTitle="este módulo">
-          <Suspense fallback={<TabLoadingFallback />}>
-            {selectedTab === 'dashboard' && isSectionAllowed('dashboard') && (
-              <DashboardOverview 
-                onStartRound={handleStartRoundFromDashboard}
-                onNewPumpInspection={handleNewPumpInspectionFromDashboard}
-              />
-            )}
-
-            {selectedTab === 'rondas' && isSectionAllowed('rondas') && (
-              <DailyRoundsView />
-            )}
-
-            {selectedTab === 'bitacora' && isSectionAllowed('bitacora') && (
-              <BitacoraTecnicaView />
-            )}
-
-            {selectedTab === 'contadores' && isSectionAllowed('contadores') && (
-              <MetersView />
-            )}
-
-            {selectedTab === 'bombas' && isSectionAllowed('bombas') && (
-              <EquipmentAndPumpsView 
-                preselectedEquipmentId={preselectedEquipmentId}
-                onClearPreselection={() => setPreselectedEquipmentId(null)}
-              />
-            )}
-
-            {selectedTab === 'hojas_vida' && isSectionAllowed('hojas_vida') && (
-              <EquipmentResumeView />
-            )}
-
-            {selectedTab === 'incidencias' && isSectionAllowed('incidencias') && (
-              <IncidentsLiveView />
-            )}
-
-            {selectedTab === 'preventivo' && isSectionAllowed('preventivo') && (
-              <PreventiveView />
-            )}
-
-            {selectedTab === 'solicitudes' && isSectionAllowed('solicitudes') && (
-              <RequestsView />
-            )}
-
-            {selectedTab === 'tareas' && isSectionAllowed('tareas') && (
-              <TasksView />
-            )}
-
-            {selectedTab === 'cronograma' && isSectionAllowed('cronograma') && (
-              <CronogramaView />
-            )}
-
-            {selectedTab === 'horarios' && isSectionAllowed('horarios') && (
-              <TechnicianSchedulesView />
-            )}
-
-            {selectedTab === 'usuarios' && isSectionAllowed('usuarios') && (
-              <UsersView />
-            )}
-
-            {selectedTab === 'configuraciones' && isSectionAllowed('configuraciones') && (
-              <SettingsView />
-            )}
-
-            {/* Fallback de seguridad anti-pantalla en blanco: si la pestaña no es válida o no está permitida */}
-            {(!['dashboard', 'rondas', 'bitacora', 'contadores', 'bombas', 'hojas_vida', 'incidencias', 'preventivo', 'solicitudes', 'tareas', 'cronograma', 'horarios', 'usuarios', 'configuraciones'].includes(selectedTab) || !isSectionAllowed(selectedTab)) && (
-              isSectionAllowed('dashboard') ? (
+          <Suspense fallback={null}>
+            {(effectiveTab === 'dashboard' || visitedTabs['dashboard']) && isSectionAllowed('dashboard') && (
+              <div className={effectiveTab === 'dashboard' ? 'block' : 'hidden'}>
                 <DashboardOverview 
                   onStartRound={handleStartRoundFromDashboard}
                   onNewPumpInspection={handleNewPumpInspectionFromDashboard}
                 />
-              ) : isSectionAllowed('rondas') ? (
+              </div>
+            )}
+
+            {(effectiveTab === 'rondas' || visitedTabs['rondas']) && isSectionAllowed('rondas') && (
+              <div className={effectiveTab === 'rondas' ? 'block' : 'hidden'}>
                 <DailyRoundsView />
-              ) : isSectionAllowed('solicitudes') ? (
-                <RequestsView />
-              ) : isSectionAllowed('incidencias') ? (
+              </div>
+            )}
+
+            {(effectiveTab === 'bitacora' || visitedTabs['bitacora']) && isSectionAllowed('bitacora') && (
+              <div className={effectiveTab === 'bitacora' ? 'block' : 'hidden'}>
+                <BitacoraTecnicaView />
+              </div>
+            )}
+
+            {(effectiveTab === 'contadores' || visitedTabs['contadores']) && isSectionAllowed('contadores') && (
+              <div className={effectiveTab === 'contadores' ? 'block' : 'hidden'}>
+                <MetersView />
+              </div>
+            )}
+
+            {(effectiveTab === 'bombas' || visitedTabs['bombas']) && isSectionAllowed('bombas') && (
+              <div className={effectiveTab === 'bombas' ? 'block' : 'hidden'}>
+                <EquipmentAndPumpsView 
+                  preselectedEquipmentId={preselectedEquipmentId}
+                  onClearPreselection={() => setPreselectedEquipmentId(null)}
+                />
+              </div>
+            )}
+
+            {(effectiveTab === 'hojas_vida' || visitedTabs['hojas_vida']) && isSectionAllowed('hojas_vida') && (
+              <div className={effectiveTab === 'hojas_vida' ? 'block' : 'hidden'}>
+                <EquipmentResumeView />
+              </div>
+            )}
+
+            {(effectiveTab === 'incidencias' || visitedTabs['incidencias']) && isSectionAllowed('incidencias') && (
+              <div className={effectiveTab === 'incidencias' ? 'block' : 'hidden'}>
                 <IncidentsLiveView />
-              ) : (
-                <DailyRoundsView />
-              )
+              </div>
+            )}
+
+            {(effectiveTab === 'preventivo' || visitedTabs['preventivo']) && isSectionAllowed('preventivo') && (
+              <div className={effectiveTab === 'preventivo' ? 'block' : 'hidden'}>
+                <PreventiveView />
+              </div>
+            )}
+
+            {(effectiveTab === 'solicitudes' || visitedTabs['solicitudes']) && isSectionAllowed('solicitudes') && (
+              <div className={effectiveTab === 'solicitudes' ? 'block' : 'hidden'}>
+                <RequestsView />
+              </div>
+            )}
+
+            {(effectiveTab === 'tareas' || visitedTabs['tareas']) && isSectionAllowed('tareas') && (
+              <div className={effectiveTab === 'tareas' ? 'block' : 'hidden'}>
+                <TasksView />
+              </div>
+            )}
+
+            {(effectiveTab === 'cronograma' || visitedTabs['cronograma']) && isSectionAllowed('cronograma') && (
+              <div className={effectiveTab === 'cronograma' ? 'block' : 'hidden'}>
+                <CronogramaView />
+              </div>
+            )}
+
+            {(effectiveTab === 'horarios' || visitedTabs['horarios']) && isSectionAllowed('horarios') && (
+              <div className={effectiveTab === 'horarios' ? 'block' : 'hidden'}>
+                <TechnicianSchedulesView />
+              </div>
+            )}
+
+            {(effectiveTab === 'usuarios' || visitedTabs['usuarios']) && isSectionAllowed('usuarios') && (
+              <div className={effectiveTab === 'usuarios' ? 'block' : 'hidden'}>
+                <UsersView />
+              </div>
+            )}
+
+            {(effectiveTab === 'configuraciones' || visitedTabs['configuraciones']) && isSectionAllowed('configuraciones') && (
+              <div className={effectiveTab === 'configuraciones' ? 'block' : 'hidden'}>
+                <SettingsView />
+              </div>
             )}
           </Suspense>
         </ErrorBoundary>
