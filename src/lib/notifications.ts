@@ -277,6 +277,7 @@ export async function broadcastServerPushNotification(payload: {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         ...payload,
+        timestamp: Date.now(),
         excludeEndpoint
       })
     });
@@ -322,7 +323,49 @@ export function playAlertSound() {
   } catch (e) {}
 }
 
+const DELIVERED_NOTIF_STORAGE_KEY = 'hotel_maint_delivered_notif_ids';
+const MAX_SYSTEM_NOTIFICATION_AGE_MS = 5 * 60 * 1000;
+
+export function getDeliveredNotificationIds(): Set<string> {
+  if (typeof window === 'undefined') return new Set();
+  try {
+    const raw = localStorage.getItem(DELIVERED_NOTIF_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(parsed) ? parsed.filter(Boolean).map(String) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export function markNotificationDelivered(idOrTag: string) {
+  if (typeof window === 'undefined' || !idOrTag) return;
+  try {
+    const raw = localStorage.getItem(DELIVERED_NOTIF_STORAGE_KEY);
+    const parsed: string[] = raw ? JSON.parse(raw) : [];
+    const list = Array.isArray(parsed) ? parsed.filter(x => x !== idOrTag) : [];
+    list.unshift(String(idOrTag));
+    localStorage.setItem(DELIVERED_NOTIF_STORAGE_KEY, JSON.stringify(list.slice(0, 300)));
+  } catch {}
+}
+
 export async function sendSystemNotification(title: string, options?: NotificationOptions & { data?: any }) {
+  const rawTs = options?.data?.timestamp;
+  if (rawTs) {
+    const tsMs = typeof rawTs === 'number' ? rawTs : new Date(rawTs).getTime();
+    if (tsMs && !isNaN(tsMs) && (Date.now() - tsMs) > MAX_SYSTEM_NOTIFICATION_AGE_MS) {
+      return;
+    }
+  }
+
+  const dedupeKey = options?.data?.notificationId || options?.tag;
+  if (dedupeKey) {
+    const delivered = getDeliveredNotificationIds();
+    if (delivered.has(String(dedupeKey))) {
+      return;
+    }
+    markNotificationDelivered(String(dedupeKey));
+  }
+
   // Always trigger audio and haptic vibration feedback
   playAlertSound();
   if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {

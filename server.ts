@@ -1729,14 +1729,30 @@ function mergeAppData(incoming: any) {
         const isIncomingCompleted = rndItem.status === 'completada' || Boolean(rndItem.completedAt && rndItem.technicianSignature);
 
         const mergeRoundCheckpointsHelper = (primaryChks: any[], secondaryChks: any[]) => {
-          return (primaryChks || []).map((pc: any, cIdx: number) => {
-            const sc = (secondaryChks || [])[cIdx] || (secondaryChks || []).find((c: any) => c && (c.id === pc.id || c.title === pc.title));
+          const priList = Array.isArray(primaryChks) ? primaryChks : [];
+          const secList = Array.isArray(secondaryChks) ? secondaryChks : [];
+          const usedSecIndices = new Set<number>();
+
+          const mergedPrimary = priList.map((pc: any) => {
+            const matchIdx = findMatchingCheckpointIndexServer(secList, pc, usedSecIndices);
+            if (matchIdx >= 0) usedSecIndices.add(matchIdx);
+            const sc = matchIdx >= 0 ? secList[matchIdx] : null;
             if (!sc) return pc;
             const mergedPhotos = mergeUniquePhotosServer(sc.photos, sc.photoUrl, pc.photos, pc.photoUrl);
             const photoUrl = mergedPhotos[mergedPhotos.length - 1] || pc.photoUrl || sc.photoUrl;
+            const usedFieldIndices = new Set<number>();
+            const secFields = Array.isArray(sc.measurementFields) ? sc.measurementFields : [];
             const measurementFields = Array.isArray(pc.measurementFields)
               ? pc.measurementFields.map((pf: any, fIdx: number) => {
-                  const sf = sc.measurementFields?.[fIdx] || sc.measurementFields?.find((f: any) => f && (f.id === pf.id || f.name === pf.name));
+                  let sfIdx = secFields.findIndex((f: any, idx: number) => !usedFieldIndices.has(idx) && f && pf?.id && f.id === pf.id);
+                  if (sfIdx < 0) {
+                    sfIdx = secFields.findIndex((f: any, idx: number) => !usedFieldIndices.has(idx) && f && pf?.name && f.name === pf.name);
+                  }
+                  if (sfIdx < 0 && secFields[fIdx] && !usedFieldIndices.has(fIdx)) {
+                    sfIdx = fIdx;
+                  }
+                  if (sfIdx >= 0) usedFieldIndices.add(sfIdx);
+                  const sf = sfIdx >= 0 ? secFields[sfIdx] : null;
                   if (!sf) return pf;
                   const hasPfVal = pf.value !== undefined && pf.value !== null && String(pf.value).trim() !== '';
                   const hasSfVal = sf.value !== undefined && sf.value !== null && String(sf.value).trim() !== '';
@@ -1758,6 +1774,9 @@ function mergeAppData(incoming: any) {
               measurementFields
             };
           });
+
+          const unmatchedSecondary = secList.filter((sc: any, idx: number) => sc && !usedSecIndices.has(idx));
+          return unmatchedSecondary.length > 0 ? [...mergedPrimary, ...unmatchedSecondary] : mergedPrimary;
         };
 
         if (isExistingCompleted && !isIncomingCompleted) {
@@ -2466,18 +2485,20 @@ app.post("/api/push/check-subscription", (req, res) => {
 
 app.get("/api/notifications/pending", async (req, res) => {
   const { since } = req.query;
-  const sinceMs = since ? (Number(since) || new Date(since as string).getTime()) : (Date.now() - 24 * 60 * 60 * 1000);
+  const maxLookbackMs = Date.now() - 5 * 60 * 1000;
+  const parsedSince = since ? (Number(since) || new Date(since as string).getTime()) : maxLookbackMs;
+  const sinceMs = Math.max(isNaN(parsedSince) ? maxLookbackMs : parsedSince, maxLookbackMs);
   const sinceDate = new Date(sinceMs);
 
   if (pgPool) {
     try {
       const q = await pgPool.query(
-        `SELECT * FROM notifications_queue WHERE created_at > $1 ORDER BY created_at ASC`,
+        `SELECT * FROM notifications_queue WHERE created_at > $1 ORDER BY created_at DESC LIMIT 20`,
         [sinceDate]
       );
       if (q.rows.length > 0) {
         return res.json({
-          notifications: q.rows.map((r: any) => ({
+          notifications: q.rows.reverse().map((r: any) => ({
             id: r.id,
             category: r.category,
             title: r.title,
@@ -2485,6 +2506,9 @@ app.get("/api/notifications/pending", async (req, res) => {
             url: r.url,
             data: r.data,
             targetUserId: r.target_user_id,
+            excludeUserId: r.data?.excludeUserId || null,
+            excludeEmail: r.data?.excludeEmail || null,
+            timestamp: r.created_at ? new Date(r.created_at).getTime() : Date.now(),
             createdAt: r.created_at
           }))
         });
@@ -2496,26 +2520,37 @@ app.get("/api/notifications/pending", async (req, res) => {
 
   const store = getCachedData();
   const queue = store.notificationsQueue || [];
-  const pending = queue.filter((n: any) => (n.timestamp || 0) > sinceMs);
+  const pending = queue.filter((n: any) => (n.timestamp || 0) > sinceMs).slice(-20);
   res.json({ notifications: pending });
 });
 
 app.post("/api/push/send", async (req, res) => {
   initWebPush();
-  const { category, targetDepartment, targetUserId, title, body, icon, badge, tag, url, data, excludeUserId, excludeEmail, excludeEndpoint } = req.body;
+  const { category, targetDepartment, targetUserId, title, body, icon, badge, tag, url, data, excludeUserId, excludeEmail, excludeEndpoint, timestamp } = req.body;
   const store = getCachedData();
 
   // 1. Queue notification in persistent store and PostgreSQL notifications_queue (Offline-First)
-  const notifId = `notif-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`;
+  const notifTimestamp = typeof timestamp === 'number' && !isNaN(timestamp) ? timestamp : Date.now();
+  const notifId = `notif-${notifTimestamp}-${Math.random().toString(36).substr(2, 6)}`;
+  const enrichedData = {
+    ...(data && typeof data === 'object' ? data : {}),
+    notificationId: notifId,
+    timestamp: notifTimestamp,
+    ...(excludeUserId ? { excludeUserId } : {}),
+    ...(excludeEmail ? { excludeEmail } : {})
+  };
   const notifItem = {
     id: notifId,
     category: category || 'general',
     title: title || 'Mantenimiento Hotelero',
     body: body || 'Nueva actualización del sistema',
     url: url || '/',
-    data: data || {},
+    tag: tag || notifId,
+    data: enrichedData,
     targetUserId: targetUserId || null,
-    timestamp: Date.now()
+    excludeUserId: excludeUserId || null,
+    excludeEmail: excludeEmail || null,
+    timestamp: notifTimestamp
   };
 
   if (!store.notificationsQueue) store.notificationsQueue = [];
@@ -2528,7 +2563,7 @@ app.post("/api/push/send", async (req, res) => {
     pgPool.query(
       `INSERT INTO notifications_queue (id, category, title, body, url, data, target_user_id, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)`,
-      [notifId, notifItem.category, notifItem.title, notifItem.body, notifItem.url, JSON.stringify(notifItem.data), notifItem.targetUserId]
+      [notifId, notifItem.category, notifItem.title, notifItem.body, notifItem.url, JSON.stringify(enrichedData), notifItem.targetUserId]
     ).catch(() => {});
   }
 
@@ -2539,13 +2574,15 @@ app.post("/api/push/send", async (req, res) => {
   }
 
   const payload = JSON.stringify({
+    id: notifId,
+    timestamp: notifTimestamp,
     title: title || 'Mantenimiento Hotelero',
     body: body || 'Nueva actualización del sistema',
     icon: icon || '/pwa-192x192.png',
     badge: badge || '/pwa-192x192.png',
-    tag: tag || `push-${Date.now()}`,
+    tag: tag || `push-${notifTimestamp}`,
     url: url || '/',
-    data: data || {}
+    data: enrichedData
   });
 
   const deadEndpoints: string[] = [];
@@ -3382,7 +3419,7 @@ function mergeIncomingRoundWithExistingServer(roundInput: any, existing: any) {
 
   const existingCheckpoints = Array.isArray(existing.checkpoints) ? existing.checkpoints : [];
   const usedExistingIndices = new Set<number>();
-  const mergedCheckpoints = (round.checkpoints || existingCheckpoints || []).map((rc: any) => {
+  const mergedPrimaryCheckpoints = (round.checkpoints || existingCheckpoints || []).map((rc: any) => {
     const matchIdx = findMatchingCheckpointIndexServer(existingCheckpoints, rc, usedExistingIndices);
     if (matchIdx >= 0) usedExistingIndices.add(matchIdx);
     const ec = matchIdx >= 0 ? existingCheckpoints[matchIdx] : null;
@@ -3410,6 +3447,13 @@ function mergeIncomingRoundWithExistingServer(roundInput: any, existing: any) {
       measurementFields: mergedFields
     };
   });
+  const unmatchedExistingCheckpoints = existingCheckpoints.filter(
+    (ec: any, idx: number) => ec && !usedExistingIndices.has(idx)
+  );
+  const mergedCheckpoints =
+    unmatchedExistingCheckpoints.length > 0
+      ? [...mergedPrimaryCheckpoints, ...unmatchedExistingCheckpoints]
+      : mergedPrimaryCheckpoints;
 
   const mergedCustomMeters: Record<string, any> = {
     ...(existing.meterReadings?.customMeters || {}),

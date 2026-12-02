@@ -115,7 +115,7 @@ export const arrayUnion = (...items: any[]) => items;
 export const onSnapshot = (_ref: any, _next?: any, _error?: any) => () => {};
 import { getCheckpointButtonAction, getFieldButtonAction, isCheckpointAlarmActive, getIncompleteCheckpoints, isCheckpointComplete, isCheckpointPhotoRequired, hasCheckpointRequiredPhoto, validateRoundCompletion, findTemplateCheckpoint } from '../utils/roundButtonUtils';
 import { mergeUniquePhotos, collectRoundPhotoUrls, compressRoundPhotos } from '../utils/imageCompression';
-import { sendSystemNotification, playAlertSound, requestNotificationPermission, isNotificationSupported, syncPushSubscriptionWithServer, broadcastServerPushNotification } from '../lib/notifications';
+import { sendSystemNotification, playAlertSound, requestNotificationPermission, isNotificationSupported, syncPushSubscriptionWithServer, broadcastServerPushNotification, getDeliveredNotificationIds, markNotificationDelivered, getQueuedNotifications } from '../lib/notifications';
 import { getLocalDateTimeString, getLocalDateString } from '../utils/dateUtils';
 import { performStateAudit, StateAuditResult, CANONICAL_INCIDENT_MAP, correctionsToAuditLogEntries, getInitialAuditLogs } from '../utils/stateAudit';
 import { AuditLogEntry } from '../types';
@@ -1893,6 +1893,105 @@ const normalizeRoundRecord = (round: DailyRound, currentActiveId?: string): Dail
   return { ...normalized, status: 'incompleta', compliancePercentage: calcPct };
 };
 
+  const isPhotoValidShared = (url?: string | null): boolean =>
+    Boolean(url && typeof url === 'string' && !url.includes('cached_in_db') && (url.startsWith('data:image/') || url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/assets/') || url.startsWith('blob:')));
+
+  const mergeActiveCheckpointsUnion = (
+    primary: RoundCheckpoint[] = [],
+    secondary: RoundCheckpoint[] = []
+  ): RoundCheckpoint[] => {
+    if (!primary || primary.length === 0) return secondary || [];
+    if (!secondary || secondary.length === 0) return primary;
+
+    const usedSecIndices = new Set<number>();
+
+    const findMatchingSec = (pc: RoundCheckpoint): RoundCheckpoint | undefined => {
+      if (pc.id) {
+        const idxById = secondary.findIndex((sc, i) => !usedSecIndices.has(i) && sc && sc.id === pc.id);
+        if (idxById >= 0) {
+          usedSecIndices.add(idxById);
+          return secondary[idxById];
+        }
+      }
+      const normTitle = (pc.title || '').toLowerCase().trim();
+      const normArea = (pc.area || '').toLowerCase().trim();
+      if (normTitle && normArea) {
+        const idxByTitleArea = secondary.findIndex(
+          (sc, i) => !usedSecIndices.has(i) && sc && (sc.title || '').toLowerCase().trim() === normTitle && (sc.area || '').toLowerCase().trim() === normArea
+        );
+        if (idxByTitleArea >= 0) {
+          usedSecIndices.add(idxByTitleArea);
+          return secondary[idxByTitleArea];
+        }
+      }
+      if (normTitle) {
+        const idxByTitle = secondary.findIndex(
+          (sc, i) => !usedSecIndices.has(i) && sc && (sc.title || '').toLowerCase().trim() === normTitle
+        );
+        if (idxByTitle >= 0) {
+          usedSecIndices.add(idxByTitle);
+          return secondary[idxByTitle];
+        }
+      }
+      return undefined;
+    };
+
+    const mergedPrimary = primary.map(pc => {
+      const sc = findMatchingSec(pc);
+      const hasPriPhoto = isPhotoValidShared(pc.photoUrl);
+      const hasSecPhoto = sc ? isPhotoValidShared(sc.photoUrl) : false;
+      const finalPhotoUrl = hasPriPhoto ? pc.photoUrl : (hasSecPhoto ? sc!.photoUrl : (pc.photoUrl || sc?.photoUrl));
+
+      const priPhotos = Array.isArray(pc.photos) ? pc.photos.filter(isPhotoValidShared) : (hasPriPhoto ? [pc.photoUrl!] : []);
+      const secPhotos = sc && Array.isArray(sc.photos) ? sc.photos.filter(isPhotoValidShared) : (hasSecPhoto ? [sc!.photoUrl!] : []);
+      const mergedPhotos = Array.from(new Set([...priPhotos, ...secPhotos]));
+
+      const mergedFields = pc.measurementFields?.map((pf, fIdx) => {
+        const sf = sc?.measurementFields?.[fIdx] || sc?.measurementFields?.find(f => f && (f.id === pf.id || f.name === pf.name));
+        const hasPfPhoto = isPhotoValidShared(pf.photoUrl);
+        const hasSfPhoto = sf ? isPhotoValidShared(sf.photoUrl) : false;
+        const priFPhotos = Array.isArray(pf.photos) ? pf.photos.filter(isPhotoValidShared) : (hasPfPhoto ? [pf.photoUrl!] : []);
+        const secFPhotos = sf && Array.isArray(sf.photos) ? sf.photos.filter(isPhotoValidShared) : (hasSfPhoto ? [sf!.photoUrl!] : []);
+        const mergedFPhotos = Array.from(new Set([...priFPhotos, ...secFPhotos]));
+        const hasPfVal = pf.value !== undefined && pf.value !== null && String(pf.value).trim() !== '';
+        const hasSfVal = sf && sf.value !== undefined && sf.value !== null && String(sf.value).trim() !== '';
+        return {
+          ...pf,
+          value: hasPfVal ? pf.value : (hasSfVal ? sf!.value : pf.value),
+          photoUrl: hasPfPhoto ? pf.photoUrl : (hasSfPhoto ? sf!.photoUrl : pf.photoUrl),
+          photos: mergedFPhotos.length > 0 ? mergedFPhotos : undefined
+        };
+      }) || sc?.measurementFields;
+
+      const pcHasVal = pc.currentValue !== undefined && pc.currentValue !== null && String(pc.currentValue).trim() !== '';
+      const scHasVal = sc && sc.currentValue !== undefined && sc.currentValue !== null && String(sc.currentValue).trim() !== '';
+      const finalVal = pcHasVal ? pc.currentValue : (scHasVal ? sc!.currentValue : pc.currentValue);
+
+      const pcHasStatus = pc.statusValue !== undefined && pc.statusValue !== null && String(pc.statusValue).trim() !== '';
+      const scHasStatus = sc && sc.statusValue !== undefined && sc.statusValue !== null && String(sc.statusValue).trim() !== '';
+      const finalStatus = pcHasStatus ? pc.statusValue : (scHasStatus ? sc!.statusValue : pc.statusValue);
+
+      const pcHasNotes = pc.notes !== undefined && pc.notes !== null && String(pc.notes).trim() !== '';
+      const scHasNotes = sc && sc.notes !== undefined && sc.notes !== null && String(sc.notes).trim() !== '';
+      const finalNotes = pcHasNotes ? pc.notes : (scHasNotes ? sc!.notes : pc.notes);
+
+      return {
+        ...(sc || {}),
+        ...pc,
+        photoRequired: pc.photoRequired ?? sc?.photoRequired,
+        currentValue: finalVal !== undefined ? finalVal : '',
+        statusValue: finalStatus,
+        notes: finalNotes,
+        photoUrl: finalPhotoUrl || mergedPhotos[mergedPhotos.length - 1],
+        photos: mergedPhotos.length > 0 ? mergedPhotos : undefined,
+        measurementFields: mergedFields
+      };
+    });
+
+    const unmatchedSecondary = secondary.filter((sc, idx) => sc && !usedSecIndices.has(idx));
+    return unmatchedSecondary.length > 0 ? [...mergedPrimary, ...unmatchedSecondary] : mergedPrimary;
+  };
+
 const mergeRoundLists = (
   baseList: DailyRound[],
   incomingList: DailyRound[],
@@ -1945,7 +2044,7 @@ const mergeRoundLists = (
       return undefined;
     };
 
-    return primary.map(pc => {
+    const mergedPrimary = primary.map(pc => {
       const sc = findMatchingSec(pc);
       const hasPriPhoto = isPhotoValid(pc.photoUrl);
       const hasSecPhoto = sc ? isPhotoValid(sc.photoUrl) : false;
@@ -1990,6 +2089,9 @@ const mergeRoundLists = (
         measurementFields: mergedFields
       };
     });
+
+    const unmatchedSecondary = secondary.filter((sc, idx) => sc && !usedSecIndices.has(idx));
+    return unmatchedSecondary.length > 0 ? [...mergedPrimary, ...unmatchedSecondary] : mergedPrimary;
   };
 
   const mergeMeterPhotos = (primaryMeters: any, secondaryMeters: any) => {
@@ -2750,6 +2852,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             setSelectedTab(tab);
           }
         } catch (e) {}
+      } else if (event.data?.type === 'TRIGGER_FLUSH_PENDING_ROUNDS' || event.data?.type === 'ROUND_SYNCED_IN_BG') {
+        void (window as any).__hotelFlushPendingRounds?.();
       }
     };
 
@@ -2757,19 +2861,51 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       navigator.serviceWorker.addEventListener('message', handleSwMessage);
     }
 
+    try {
+      if (!localStorage.getItem('last_notif_sync_ts') || localStorage.getItem('last_notif_sync_ts') === '0') {
+        localStorage.setItem('last_notif_sync_ts', String(Date.now()));
+      }
+    } catch {}
+
     const handleOnlineReconnect = async () => {
+      void (window as any).__hotelFlushPendingRounds?.();
       try {
-        const lastSync = localStorage.getItem('last_notif_sync_ts') || '0';
-        const res = await fetch(`/api/notifications/pending?since=${lastSync}`);
+        const MAX_NOTIF_WINDOW_MS = 5 * 60 * 1000;
+        const nowMs = Date.now();
+        const saved = Number(localStorage.getItem('last_notif_sync_ts') || 0);
+        const effectiveSince = Math.max(isNaN(saved) ? 0 : saved, nowMs - MAX_NOTIF_WINDOW_MS);
+        const res = await fetch(`/api/notifications/pending?since=${effectiveSince}`);
         if (res.ok) {
           const data = await res.json();
+          localStorage.setItem('last_notif_sync_ts', String(Date.now()));
           if (Array.isArray(data.notifications) && data.notifications.length > 0) {
-            localStorage.setItem('last_notif_sync_ts', String(Date.now()));
-            for (const notif of data.notifications) {
+            const deliveredIds = getDeliveredNotificationIds();
+            const queuedIds = new Set(getQueuedNotifications().map(n => n.id));
+            const currUser = currentUserRef.current;
+
+            const filtered = data.notifications.filter((notif: any) => {
+              if (!notif || !notif.id) return false;
+              if (deliveredIds.has(notif.id) || queuedIds.has(notif.id)) return false;
+              if (notif.tag && deliveredIds.has(notif.tag)) return false;
+              const rawTs = notif.timestamp || notif.createdAt;
+              if (rawTs) {
+                const tsMs = typeof rawTs === 'number' ? rawTs : new Date(rawTs).getTime();
+                if (tsMs && !isNaN(tsMs) && (nowMs - tsMs) > MAX_NOTIF_WINDOW_MS) return false;
+              }
+              if (notif.excludeUserId && currUser?.id && notif.excludeUserId === currUser.id) return false;
+              if (notif.excludeEmail && currUser?.email && String(notif.excludeEmail).toLowerCase() === currUser.email.toLowerCase()) return false;
+              if (notif.targetUserId && currUser?.id && notif.targetUserId !== currUser.id) return false;
+              return true;
+            });
+
+            for (const notif of filtered.slice(-5)) {
+              const notifTag = notif.tag || `notif-${notif.id}`;
+              markNotificationDelivered(notif.id);
+              markNotificationDelivered(notifTag);
               sendSystemNotification(notif.title, {
                 body: notif.body,
-                tag: notif.tag || `notif-${notif.id}`,
-                data: notif.data
+                tag: notifTag,
+                data: { ...(notif.data || {}), notificationId: notif.id, timestamp: notif.timestamp || Date.now() }
               });
             }
           }
@@ -3603,6 +3739,16 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     } catch (e) {
       idbSet(STORAGE_KEYS.PENDING_OFFLINE_ROUNDS, [round]).catch(() => {});
     }
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.ready
+        .then(reg => {
+          const syncMgr = (reg as any)?.sync;
+          if (syncMgr && typeof syncMgr.register === 'function') {
+            return syncMgr.register('sync-pending-rounds');
+          }
+        })
+        .catch(() => {});
+    }
   }, []);
 
   const removePendingOfflineRound = useCallback((roundId: string) => {
@@ -3707,6 +3853,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }
     } catch (e) {}
   }, [removePendingOfflineRound]);
+
+  useEffect(() => {
+    (window as any).__hotelFlushPendingRounds = flushPendingOfflineRounds;
+  }, [flushPendingOfflineRounds]);
 
   const syncRoundsSilently = useCallback(async () => {
     try {
@@ -4257,24 +4407,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             const isCompletedInList = rounds.some(r => r && r.id === parsed.id && (r.status === 'completada' && Boolean(r.completedAt && r.technicianSignature)));
             if (!isCompletedInList) {
               if (found && parsed) {
-                // Preservar siempre cifras, estados y TODAS las fotos del técnico en este dispositivo
-                const mergedCheckpoints = (parsed.checkpoints || found.checkpoints || []).map((pc: any) => {
-                  const fc = (found.checkpoints || []).find((c: any) => c && (c.id === pc.id || c.title === pc.title));
-                  const pVal = pc.currentValue !== undefined && pc.currentValue !== '' ? pc.currentValue : fc?.currentValue;
-                  const pStatus = pc.statusValue !== undefined ? pc.statusValue : fc?.statusValue;
-                  const pNotes = pc.notes !== undefined && pc.notes !== '' ? pc.notes : fc?.notes;
-                  const mergedChkPhotos = mergeUniquePhotos(pc.photos, pc.photoUrl ? [pc.photoUrl] : [], fc?.photos, fc?.photoUrl ? [fc.photoUrl] : []);
-                  const pPhoto = mergedChkPhotos[mergedChkPhotos.length - 1] || pc.photoUrl || fc?.photoUrl;
-                  return {
-                    ...fc,
-                    ...pc,
-                    currentValue: pVal !== undefined ? pVal : '',
-                    statusValue: pStatus,
-                    notes: pNotes,
-                    photoUrl: pPhoto,
-                    photos: mergedChkPhotos.length > 0 ? mergedChkPhotos : undefined
-                  };
-                });
+                const mergedCheckpoints = mergeActiveCheckpointsUnion(
+                  parsed.checkpoints || [],
+                  found.checkpoints || []
+                );
                 targetRound = {
                   ...found,
                   ...parsed,
@@ -5586,7 +5722,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     }).catch(() => {});
 
     idbGet<DailyRound>(STORAGE_KEYS.ACTIVE_ROUND).then(idbActive => {
-      if (isInitialFetchDone.current) return;
       if (idbActive) {
         const deletedIds = getDeletedRoundIds();
         const currUser = currentUserRef.current;
@@ -5622,29 +5757,35 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           return;
         }
 
-        // Si la ronda está en progreso, mantenerla activa de forma permanente para el técnico
+        // Si la ronda está en progreso, recuperar y fusionar siempre las respuestas y fotografías de IndexedDB incluso tras carga inicial del servidor
         if (idbActive.status === 'en_progreso' && !idbActive.completedAt) {
-          const canonicalInList = (roundsRef.current || []).find(r => r && r.id === idbActive.id);
+          const canonicalInList =
+            (activeRoundRef.current && activeRoundRef.current.id === idbActive.id ? activeRoundRef.current : null) ||
+            (roundsRef.current || []).find(r => r && r.id === idbActive.id);
+          if (isInitialFetchDone.current && (!canonicalInList || activeRoundRef.current?.id !== idbActive.id)) {
+            if (!activeRoundRef.current) {
+              const reconciled = reconcileActiveRoundWithTemplate(idbActive, roundTemplateRef.current || roundTemplate);
+              activeRoundRef.current = reconciled;
+              setActiveRound(reconciled);
+              safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(reconciled));
+            }
+            return;
+          }
           let chosen = idbActive;
           if (canonicalInList) {
-            // Fusión preservando las entradas y TODAS las fotografías que el técnico introdujo en el dispositivo
-            const mergedCheckpoints = (idbActive.checkpoints || canonicalInList.checkpoints || []).map((ic: any) => {
-              const cc = (canonicalInList.checkpoints || []).find((c: any) => c && (c.id === ic.id || c.title === ic.title));
-              const val = ic.currentValue !== undefined && ic.currentValue !== '' ? ic.currentValue : cc?.currentValue;
-              const status = ic.statusValue !== undefined ? ic.statusValue : cc?.statusValue;
-              const notes = ic.notes !== undefined && ic.notes !== '' ? ic.notes : cc?.notes;
-              const mergedChkPhotos = mergeUniquePhotos(ic.photos, ic.photoUrl ? [ic.photoUrl] : [], cc?.photos, cc?.photoUrl ? [cc.photoUrl] : []);
-              return {
-                ...cc,
-                ...ic,
-                currentValue: val !== undefined ? val : '',
-                statusValue: status,
-                notes,
-                photoUrl: mergedChkPhotos[mergedChkPhotos.length - 1] || ic.photoUrl || cc?.photoUrl,
-                photos: mergedChkPhotos.length > 0 ? mergedChkPhotos : undefined
-              };
-            });
-            chosen = { ...canonicalInList, ...idbActive, checkpoints: mergedCheckpoints };
+            const mergedCheckpoints = mergeActiveCheckpointsUnion(
+              idbActive.checkpoints || [],
+              canonicalInList.checkpoints || []
+            );
+            chosen = {
+              ...canonicalInList,
+              ...idbActive,
+              checkpoints: mergedCheckpoints,
+              lastUpdated: new Date(Math.max(
+                new Date(idbActive.lastUpdated || 0).getTime() || 0,
+                new Date(canonicalInList.lastUpdated || 0).getTime() || 0
+              )).toISOString()
+            };
           }
           const reconciled = reconcileActiveRoundWithTemplate(chosen, roundTemplateRef.current || roundTemplate);
           activeRoundRef.current = reconciled;
@@ -5653,7 +5794,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           return;
         }
 
-        if (!activeRoundRef.current) {
+        if (!isInitialFetchDone.current && !activeRoundRef.current) {
           activeRoundRef.current = idbActive;
           setActiveRound(idbActive);
         }
@@ -5935,26 +6076,26 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
         if (activeRoundRef.current) {
           const activeId = activeRoundRef.current.id;
-          const isLocked = localStorage.getItem('active_round_resume_lock') === activeId;
           const isDeletedOnServer = deletedRoundIds.has(activeId) || isRecentlyLocallyDeleted(activeId);
-          const isGoneFromServer =
-            !serverRoundIds.has(activeId) &&
-            !unsyncedIds.has(activeId) &&
-            !pendingCreations.has(activeId) &&
-            !localActionIds.current.has(activeId) &&
-            !isLocked;
+          const isActiveInProgress =
+            activeRoundRef.current.status === 'en_progreso' &&
+            !activeRoundRef.current.completedAt;
           const serverMatch = cleanRounds.find((r: any) => r && r.id === activeId);
           const isCompletedOnServer = Boolean(
             serverMatch && (serverMatch.status === 'completada' || (serverMatch.completedAt && serverMatch.technicianSignature))
           );
 
-          if (isDeletedOnServer || isGoneFromServer || isCompletedOnServer) {
+          if (isDeletedOnServer || isCompletedOnServer) {
             activeRoundRef.current = null;
             setActiveRound(null);
             localStorage.removeItem(STORAGE_KEYS.ACTIVE_ROUND);
             localStorage.removeItem('active_round_draft_backup');
             localStorage.removeItem('active_round_resume_lock');
             idbRemove(STORAGE_KEYS.ACTIVE_ROUND).catch(() => {});
+          } else if (isActiveInProgress && !serverRoundIds.has(activeId)) {
+            // NUNCA descartar una ronda local en progreso que aún no ha subido al servidor (modo offline o baja señal)
+            markRoundUnsynced(activeId);
+            queuePendingOfflineRound(activeRoundRef.current);
           }
         }
 
@@ -6382,15 +6523,39 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }
 
       if (Array.isArray(data.roundTemplate) && !localActionIds.current.has('round_template')) {
+        const serverTplMeta = data.appData?.['round_template'];
+        const serverDeletedTplIds = Array.isArray(serverTplMeta?.deletedCheckpointIds)
+          ? serverTplMeta.deletedCheckpointIds
+          : getDeletedTemplateCheckpointIds();
+        const serverClearedByUser =
+          typeof serverTplMeta?.clearedByUser === 'boolean'
+            ? serverTplMeta.clearedByUser
+            : (data.roundTemplate.length === 0 ? getRoundTemplateClearedByUser() : false);
+
+        if (Array.isArray(serverTplMeta?.deletedCheckpointIds)) {
+          setDeletedTemplateCheckpointIds(serverTplMeta.deletedCheckpointIds);
+        }
+        if (typeof serverTplMeta?.clearedByUser === 'boolean') {
+          setRoundTemplateClearedByUser(serverTplMeta.clearedByUser);
+        }
+
         const healedTpl = mergeBaselineRoundTemplate(
           data.roundTemplate,
-          getDeletedTemplateCheckpointIds(),
-          data.roundTemplate.length === 0 ? getRoundTemplateClearedByUser() : false
+          serverDeletedTplIds,
+          serverClearedByUser
         );
         if (JSON.stringify(healedTpl) !== JSON.stringify(roundTemplateRef.current)) {
           roundTemplateRef.current = healedTpl;
           setRoundTemplate(healedTpl);
           localStorage.setItem('hotel_round_template', JSON.stringify(healedTpl));
+          if (activeRoundRef.current && activeRoundRef.current.status === 'en_progreso') {
+            const reconciledActive = reconcileActiveRoundWithTemplate(activeRoundRef.current, healedTpl);
+            if (JSON.stringify(reconciledActive.checkpoints) !== JSON.stringify(activeRoundRef.current.checkpoints)) {
+              activeRoundRef.current = reconciledActive;
+              setActiveRound(reconciledActive);
+              safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(reconciledActive));
+            }
+          }
         }
       }
 
@@ -6415,10 +6580,24 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         const liveIds = new Set(cleanLive.map((r: any) => r.id));
         const currentActiveId = activeRoundRef.current?.id;
         const unsyncedIds = getUnsyncedRoundIds();
+        let queuedPendingIds = new Set<string>();
+        try {
+          const pendingRaw = localStorage.getItem(STORAGE_KEYS.PENDING_OFFLINE_ROUNDS);
+          const parsedPending = pendingRaw ? JSON.parse(pendingRaw) : [];
+          if (Array.isArray(parsedPending)) {
+            queuedPendingIds = new Set(parsedPending.map((r: any) => r?.id).filter(Boolean));
+          }
+        } catch {}
 
         const filteredBase = (roundsRef.current || []).filter(r => {
           if (!r || !r.id) return false;
-          if (r.status === 'en_progreso' && !liveIds.has(r.id) && r.id !== currentActiveId && !unsyncedIds.has(r.id)) {
+          if (
+            r.status === 'en_progreso' &&
+            !liveIds.has(r.id) &&
+            r.id !== currentActiveId &&
+            !unsyncedIds.has(r.id) &&
+            !queuedPendingIds.has(r.id)
+          ) {
             return false;
           }
           return true;
@@ -9483,8 +9662,16 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     const updated = (uploadedDocumentsRef.current || []).map(d => d.id === stampedDoc.id ? stampedDoc : d);
     uploadedDocumentsRef.current = updated;
     setUploadedDocuments(updated);
-    idbSet(STORAGE_KEYS.DOCUMENTS, updated).catch(() => {});
-    safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined }))));
+    if (options?.silent) {
+      setTimeout(() => {
+        const snapshotList = uploadedDocumentsRef.current || updated;
+        idbSet(STORAGE_KEYS.DOCUMENTS, snapshotList).catch(() => {});
+        safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(snapshotList.map(d => ({ ...d, rawBase64: undefined }))));
+      }, 120);
+    } else {
+      idbSet(STORAGE_KEYS.DOCUMENTS, updated).catch(() => {});
+      safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined }))));
+    }
 
     const { isDeferredPayload: _omitDef, hasRawBinary: _omitHasRaw, ...cleanStamped } = stampedDoc;
     const payloadDoc: UploadedDocument = options?.omitRawBase64
@@ -10198,6 +10385,9 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       return;
     }
 
+    markRoundUnsynced(round.id);
+    queuePendingOfflineRound(round);
+
     try {
       roundsChannel.current?.postMessage({ type: 'active_round_updated', round });
     } catch (e) {}
@@ -10246,14 +10436,21 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       if (completedRoundIdsRef.current.has(roundToSync.id)) return;
 
       const payloadToSend = buildLightweightRoundPayload(roundToSync, true);
-      fetch('/api/rounds', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Client-Id': clientSessionId.current
-        },
-        body: JSON.stringify(payloadToSend)
-      }).catch(() => {});
+      try {
+        const res = await fetch('/api/rounds', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Client-Id': clientSessionId.current
+          },
+          body: JSON.stringify(payloadToSend)
+        });
+        if (res.ok && (!activeRoundRef.current || activeRoundRef.current.id !== roundToSync.id || activeRoundRef.current.lastUpdated === roundToSync.lastUpdated)) {
+          markRoundSynced(roundToSync.id);
+          removePendingOfflineRound(roundToSync.id);
+          setIsCloudSynced(true);
+        }
+      } catch {}
     };
 
     if (immediate) {
@@ -10370,15 +10567,16 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
     activeRoundRef.current = newRound;
     setActiveRound(newRound);
-    safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(newRound));
+    queueSaveActiveRoundStorage(newRound, true);
 
-    // Update rounds array so it immediately appears in all components and Firestore!
+    // Update rounds array so it immediately appears in all components
     const updated = [newRound, ...(roundsRef.current || []).filter(r => r.id !== newRound.id)];
     roundsRef.current = updated;
     setRounds(updated);
     safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(updated));
 
-    // Queue for reliable offline sync
+    // Mark unsynced & queue for reliable offline sync (including SW Background Sync)
+    markRoundUnsynced(newRound.id);
     queuePendingOfflineRound(newRound);
 
     // Save directly to PostgreSQL API
@@ -10390,7 +10588,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       },
       body: JSON.stringify(newRound)
     }).then(res => {
-      if (res.ok) {
+      if (res.ok && (!activeRoundRef.current || activeRoundRef.current.id !== newRound.id || activeRoundRef.current.lastUpdated === newRound.lastUpdated)) {
+        markRoundSynced(newRound.id);
         removePendingOfflineRound(newRound.id);
         setIsCloudSynced(true);
       }

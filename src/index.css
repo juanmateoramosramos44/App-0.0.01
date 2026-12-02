@@ -134,3 +134,75 @@ body {
 .excel-precision-scroll .luckysheet-scrollbar-ltr::-webkit-scrollbar-button:single-button:horizontal:increment {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath fill='%23334155' d='M8.5 6L4 10V2z'/%3E%3C/svg%3E") !important;
 }
+
+/* =========================================================================
+ * SISTEMA DE IMPRESIÓN NATIVA LIMPIA (@media print)
+ * ========================================================================= */
+#hdv-print-root {
+  display: none;
+}
+
+@media print {
+  @page {
+    margin: 10mm;
+  }
+
+  html,
+  body,
+  #root {
+    max-width: none !important;
+    width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .no-print,
+  header,
+  nav,
+  aside {
+    display: none !important;
+  }
+
+  body.printing-hdv-document > #root {
+    display: none !important;
+  }
+
+  body.printing-hdv-document > #hdv-print-root {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  #hdv-print-root .hdv-print-sheet {
+    page-break-after: always;
+    break-after: page;
+  }
+
+  #hdv-print-root .hdv-print-sheet:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+
+  #hdv-print-root table {
+    border-collapse: collapse;
+    width: 100%;
+    table-layout: auto;
+  }
+
+  tr,
+  img,
+  .print-avoid-break {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+}
+

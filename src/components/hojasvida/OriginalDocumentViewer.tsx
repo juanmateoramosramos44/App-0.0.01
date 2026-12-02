@@ -1,7 +1,10 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { Workbook, type WorkbookInstance } from '@fortune-sheet/react';
 import type { Op, Sheet as FortuneSheet } from '@fortune-sheet/core';
 import '@fortune-sheet/react/dist/index.css';
+import mammoth from 'mammoth';
+import DOMPurify from 'dompurify';
 import { useMaintenance } from '../../context/MaintenanceContext';
 import {
   FileSpreadsheet,
@@ -29,7 +32,8 @@ import {
   X,
   AlignCenter,
   LayoutGrid,
-  List
+  List,
+  Printer
 } from 'lucide-react';
 import { UploadedDocument, DocumentFolder, UploadedDocumentSheet } from '../../types';
 import {
@@ -82,7 +86,9 @@ const formatFileSize = (bytes?: number): string => {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 };
 
-const getDocVisualType = (doc: UploadedDocument): 'spreadsheet' | 'pdf' | 'image' | 'other' => {
+type SaveBadgeStatus = 'idle' | 'saving' | 'saved' | 'error';
+
+const getDocVisualType = (doc: UploadedDocument): 'spreadsheet' | 'pdf' | 'image' | 'word' | 'text' | 'other' => {
   const mime = (doc.mimeType || '').toLowerCase();
   const ext = (doc.originalExtension || doc.name.split('.').pop() || '').toLowerCase();
   if (doc.type === 'excel' || doc.type === 'csv' || ['xlsx', 'xls', 'csv', 'xlsm', 'xlsb', 'ods'].includes(ext)) {
@@ -94,7 +100,30 @@ const getDocVisualType = (doc: UploadedDocument): 'spreadsheet' | 'pdf' | 'image
   if (doc.type === 'image' || (mime.startsWith('image/') && !mime.includes('svg')) || ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'].includes(ext)) {
     return 'image';
   }
+  if (
+    ext === 'docx' ||
+    mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  ) {
+    return 'word';
+  }
+  if (
+    ['txt', 'json', 'log', 'md', 'markdown', 'xml', 'ini', 'yaml', 'yml', 'conf', 'sql', 'js', 'ts', 'css', 'env'].includes(ext) ||
+    mime === 'application/json' ||
+    (mime.startsWith('text/') && !mime.includes('html') && !mime.includes('svg'))
+  ) {
+    return 'text';
+  }
   return 'other';
+};
+
+const base64ToArrayBufferSafe = (raw: string): ArrayBuffer => {
+  const cleaned = raw.includes(',') ? raw.split(',')[1] : raw;
+  const binStr = atob(cleaned);
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) {
+    bytes[i] = binStr.charCodeAt(i);
+  }
+  return bytes.buffer;
 };
 
 const NON_MUTATING_OP_ROOTS = new Set([
@@ -155,10 +184,217 @@ const computeSheetsContentSignature = (sheets?: UploadedDocumentSheet[]): string
   }
 };
 
-const AUTOSAVE_DEBOUNCE_MS = 280;
+const AUTOSAVE_DEBOUNCE_MS = 450;
+const SCROLL_IDLE_COOLDOWN_MS = 220;
 const SAVED_DISPLAY_DURATION_MS = 2000;
 const AUTO_CENTER_STORAGE_KEY = 'hdv_excel_auto_center';
 const FOLDER_VIEW_MODE_STORAGE_KEY = 'hdv_folder_view_mode';
+
+// Memoized FortuneSheet wrapper so parent UI/status changes never force grid re-renders during scrolling
+const MemoizedFortuneWorkbook = React.memo<{
+  workbookRef: React.RefObject<WorkbookInstance | null>;
+  sessionKey: string;
+  seedSheets: FortuneSheet[];
+  hooks: { afterUpdateCell?: (row: number, column: number, oldValue: any, newValue: any) => void };
+  onOp: (ops: Op[]) => void;
+  onChange: (sheets: FortuneSheet[]) => void;
+}>(
+  ({ workbookRef, sessionKey, seedSheets, hooks, onOp, onChange }) => (
+    <Workbook
+      ref={workbookRef}
+      key={sessionKey}
+      data={seedSheets}
+      hooks={hooks}
+      onOp={onOp}
+      onChange={onChange}
+      showToolbar
+      showFormulaBar
+      showSheetTabs
+      lang="es"
+    />
+  ),
+  (prev, next) =>
+    prev.sessionKey === next.sessionKey &&
+    prev.seedSheets === next.seedSheets &&
+    prev.hooks === next.hooks &&
+    prev.onOp === next.onOp &&
+    prev.onChange === next.onChange
+);
+
+// Isolated save status pill subscribed via listener ref so typing/autosave status transitions never re-render the heavy spreadsheet tree
+const SaveStatusBadge: React.FC<{
+  subscribe: (fn: (status: SaveBadgeStatus) => void) => () => void;
+  initialStatus: SaveBadgeStatus;
+}> = React.memo(({ subscribe, initialStatus }) => {
+  const [status, setStatus] = useState<SaveBadgeStatus>(initialStatus);
+  useEffect(() => subscribe(setStatus), [subscribe]);
+
+  if (status === 'saving') {
+    return (
+      <span
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-sky-700 bg-sky-50 border border-sky-200 transition-opacity"
+        aria-live="polite"
+      >
+        <Loader2 className="w-3 h-3 animate-spin" />
+        <span>Guardando...</span>
+      </span>
+    );
+  }
+  if (status === 'saved') {
+    return (
+      <span
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 transition-opacity"
+        aria-live="polite"
+      >
+        <span>✅ Guardado</span>
+      </span>
+    );
+  }
+  return null;
+});
+
+type PrintPayload =
+  | { kind: 'spreadsheet'; title: string; sheets: UploadedDocumentSheet[] }
+  | { kind: 'word'; title: string; html: string }
+  | { kind: 'text'; title: string; text: string }
+  | { kind: 'image'; title: string; src: string };
+
+const PrintableDocumentOverlay: React.FC<{ payload: PrintPayload | null }> = React.memo(({ payload }) => {
+  const [portalEl, setPortalEl] = useState<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    let el = document.getElementById('hdv-print-root');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'hdv-print-root';
+      document.body.appendChild(el);
+    }
+    setPortalEl(el);
+  }, []);
+
+  if (!portalEl || !payload) return null;
+
+  return createPortal(
+    <div className="p-4 text-slate-900 bg-white">
+      {payload.kind === 'spreadsheet' && (
+        <div className="space-y-6">
+          {payload.sheets.map((sheet, sIdx) => {
+            const rows = Array.isArray(sheet.rows) ? sheet.rows : [];
+            const numCols = Math.max(
+              sheet.totalColumns || 0,
+              sheet.headers?.length || 0,
+              ...rows.map(r => (Array.isArray(r) ? r.length : 0)),
+              1
+            );
+            const mergeOriginMap = new Map<string, { rowSpan: number; colSpan: number }>();
+            const coveredSet = new Set<string>();
+            for (const m of sheet.merges || []) {
+              const rs = Math.max(1, m.endRow - m.startRow + 1);
+              const cs = Math.max(1, m.endCol - m.startCol + 1);
+              mergeOriginMap.set(`${m.startRow}-${m.startCol}`, { rowSpan: rs, colSpan: cs });
+              for (let r = m.startRow; r <= m.endRow; r++) {
+                for (let c = m.startCol; c <= m.endCol; c++) {
+                  if (r !== m.startRow || c !== m.startCol) {
+                    coveredSet.add(`${r}-${c}`);
+                  }
+                }
+              }
+            }
+            const showGrid = sheet.showGridLines !== false;
+
+            return (
+              <div key={`${sheet.name}-${sIdx}`} className="hdv-print-sheet">
+                <div className="mb-2 pb-1 border-b border-slate-300 flex items-center justify-between text-xs font-bold text-slate-700">
+                  <span>{payload.title} — {sheet.name || `Hoja ${sIdx + 1}`}</span>
+                  <span>{rows.length} filas</span>
+                </div>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10px' }}>
+                  <tbody>
+                    {rows.map((row, rIdx) => {
+                      const rHeight = sheet.rowHeights?.[rIdx];
+                      return (
+                        <tr key={rIdx} style={rHeight ? { height: `${rHeight}px` } : undefined}>
+                          {Array.from({ length: numCols }).map((_, cIdx) => {
+                            const key = `${rIdx}-${cIdx}`;
+                            if (coveredSet.has(key)) return null;
+                            const merge = mergeOriginMap.get(key);
+                            const st = sheet.cellStyles?.[key];
+                            const disp = sheet.cellDisplayValues?.[key];
+                            const rawVal = Array.isArray(row) ? row[cIdx] : '';
+                            const text =
+                              disp !== undefined && disp !== ''
+                                ? disp
+                                : (rawVal !== null && rawVal !== undefined ? String(rawVal) : '');
+                            const colW = sheet.colWidths?.[cIdx];
+                            const defaultBorder = showGrid ? '1px solid #cbd5e1' : 'none';
+                            const cellStyle: React.CSSProperties = {
+                              padding: '3px 5px',
+                              backgroundColor: st?.bgColor || undefined,
+                              color: st?.textColor || '#0f172a',
+                              fontWeight: st?.bold ? 700 : 400,
+                              fontStyle: st?.italic ? 'italic' : 'normal',
+                              textDecoration: [st?.underline ? 'underline' : '', st?.strike ? 'line-through' : ''].filter(Boolean).join(' ') || undefined,
+                              fontSize: st?.fontSize ? `${Math.max(8, st.fontSize)}px` : '10px',
+                              fontFamily: st?.fontFamily || undefined,
+                              textAlign: st?.align || undefined,
+                              verticalAlign: st?.valign || 'middle',
+                              whiteSpace: st?.wrapText ? 'pre-wrap' : 'nowrap',
+                              borderTop: st?.borderTop || defaultBorder,
+                              borderRight: st?.borderRight || defaultBorder,
+                              borderBottom: st?.borderBottom || defaultBorder,
+                              borderLeft: st?.borderLeft || defaultBorder,
+                              width: colW ? `${colW}px` : undefined
+                            };
+                            return (
+                              <td
+                                key={cIdx}
+                                rowSpan={merge?.rowSpan}
+                                colSpan={merge?.colSpan}
+                                style={cellStyle}
+                              >
+                                {text}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {payload.kind === 'word' && (
+        <div className="max-w-3xl mx-auto">
+          <div className="mb-4 pb-2 border-b border-slate-300 font-bold text-sm">{payload.title}</div>
+          <div
+            className="prose prose-sm max-w-none leading-relaxed"
+            dangerouslySetInnerHTML={{ __html: payload.html }}
+          />
+        </div>
+      )}
+
+      {payload.kind === 'text' && (
+        <div>
+          <div className="mb-3 pb-2 border-b border-slate-300 font-bold text-sm">{payload.title}</div>
+          <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed">{payload.text}</pre>
+        </div>
+      )}
+
+      {payload.kind === 'image' && (
+        <div className="text-center">
+          <div className="mb-3 font-bold text-xs text-slate-600">{payload.title}</div>
+          <img src={payload.src} alt={payload.title} className="max-w-full max-h-[92vh] mx-auto object-contain" />
+        </div>
+      )}
+    </div>,
+    portalEl
+  );
+});
 
 export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   documents,
@@ -200,10 +436,29 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
 
   // Optimistic / debounced autosave state for FortuneSheet (explícito en 'idle' al abrir)
   const [draftDoc, setDraftDoc] = useState<UploadedDocument | null>(null);
-  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const saveStatusRef = useRef<SaveBadgeStatus>('idle');
+  const saveStatusListenersRef = useRef<Set<(status: SaveBadgeStatus) => void>>(new Set());
+  const subscribeSaveStatus = useCallback((fn: (status: SaveBadgeStatus) => void) => {
+    saveStatusListenersRef.current.add(fn);
+    return () => {
+      saveStatusListenersRef.current.delete(fn);
+    };
+  }, []);
+  const notifySaveStatus = useCallback((next: SaveBadgeStatus) => {
+    if (saveStatusRef.current === next) return;
+    saveStatusRef.current = next;
+    saveStatusListenersRef.current.forEach(fn => {
+      try { fn(next); } catch {}
+    });
+  }, []);
+
   const [isHydratingDoc, setIsHydratingDoc] = useState<boolean>(false);
   const [workbookSessionKey, setWorkbookSessionKey] = useState<string>('');
   const [workbookSeedSheets, setWorkbookSeedSheets] = useState<FortuneSheet[]>([]);
+  const [docxHtml, setDocxHtml] = useState<string>('');
+  const [textPreviewContent, setTextPreviewContent] = useState<string>('');
+  const [isDecodingPreview, setIsDecodingPreview] = useState<boolean>(false);
+  const [printPayload, setPrintPayload] = useState<PrintPayload | null>(null);
 
   // Vista de carpetas persistida (Cuadrícula o Lista)
   const [folderViewMode, setFolderViewMode] = useState<'grid' | 'list'>(() => {
@@ -234,11 +489,14 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
 
   const workbookRef = useRef<WorkbookInstance | null>(null);
   const editorContainerRef = useRef<HTMLDivElement | null>(null);
+  const pdfFrameRef = useRef<HTMLIFrameElement | null>(null);
   const latestDocRef = useRef<UploadedDocument | null>(null);
   const latestFortuneSheetsRef = useRef<FortuneSheet[] | null>(null);
   const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const idleAutosaveHandleRef = useRef<number | null>(null);
   const savedResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bgBinarySyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastScrollAtRef = useRef<number>(0);
   const saveSeqRef = useRef<number>(0);
   const editVersionRef = useRef<number>(0);
   const isDirtyRef = useRef<boolean>(false);
@@ -370,7 +628,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       clearTimeout(bgBinarySyncTimerRef.current);
       bgBinarySyncTimerRef.current = null;
     }
-    setSaveStatus('saving');
+    notifySaveStatus('saving');
     try {
       const isSpreadsheet = getDocVisualType(docSnapshot) === 'spreadsheet';
       const syncBinaryNow = Boolean(options?.syncBinaryNow && isSpreadsheet);
@@ -439,12 +697,11 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
           isDirtyRef.current = false;
           hasUserEditedDocRef.current = false;
           latestDocRef.current = docToSave;
-          setDraftDoc(prev => (prev && prev.id === docToSave.id ? docToSave : prev));
-          setSaveStatus('saved');
+          notifySaveStatus('saved');
           savedResetTimerRef.current = setTimeout(() => {
             if (!isMountedRef.current) return;
             if (saveSeqRef.current === seq && !isDirtyRef.current) {
-              setSaveStatus('idle');
+              notifySaveStatus('idle');
             }
           }, SAVED_DISPLAY_DURATION_MS);
 
@@ -455,6 +712,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
             bgBinarySyncTimerRef.current = setTimeout(() => {
               void (async () => {
                 if (!isMountedRef.current || isDirtyRef.current || latestDocRef.current?.id !== targetId) return;
+                if ((Date.now() - lastScrollAtRef.current) < SCROLL_IDLE_COOLDOWN_MS) return;
                 try {
                   const fullBase64 = await rebuildWorkbookBase64FromDocOffThread(docToSave);
                   if (!fullBase64 || !isMountedRef.current || isDirtyRef.current || latestDocRef.current?.id !== targetId) return;
@@ -474,18 +732,17 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
           }
         }
       } else if (saveSeqRef.current === seq) {
-        // Nunca mostrar alertas rojas confusas: mantener en cola segura y reintentar automáticamente
         flushUploadedDocumentKeepalive(docToSave, { omitRawBase64: isSpreadsheet && !syncBinaryNow });
-        setSaveStatus('idle');
+        notifySaveStatus('idle');
       }
     } catch (err) {
       console.warn('Reintento automático de autoguardado:', err);
       if (isMountedRef.current && saveSeqRef.current === seq && latestDocRef.current?.id === docSnapshot.id) {
         flushUploadedDocumentKeepalive(docSnapshot, { omitRawBase64: getDocVisualType(docSnapshot) === 'spreadsheet' });
-        setSaveStatus('idle');
+        notifySaveStatus('idle');
       }
     }
-  }, [onUpdateDocument, flushUploadedDocumentKeepalive]);
+  }, [onUpdateDocument, flushUploadedDocumentKeepalive, notifySaveStatus]);
 
   const captureLiveWorkbookSnapshot = useCallback((commitActiveCell: boolean): UploadedDocument | null => {
     const baseDoc = latestDocRef.current;
@@ -522,7 +779,9 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
           } else {
             isDirtyRef.current = false;
             hasUserEditedDocRef.current = false;
-            setSaveStatus(curr => (curr === 'saving' ? 'idle' : curr));
+            if (saveStatusRef.current === 'saving') {
+              notifySaveStatus('idle');
+            }
             return null;
           }
         }
@@ -530,12 +789,16 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     }
 
     return isDirtyRef.current ? baseDoc : null;
-  }, []);
+  }, [notifySaveStatus]);
 
   const flushPendingAutosave = useCallback(async (syncBinaryNow = false): Promise<UploadedDocument | null> => {
     if (autosaveTimerRef.current) {
       clearTimeout(autosaveTimerRef.current);
       autosaveTimerRef.current = null;
+    }
+    if (idleAutosaveHandleRef.current !== null && typeof (window as any).cancelIdleCallback === 'function') {
+      try { (window as any).cancelIdleCallback(idleAutosaveHandleRef.current); } catch {}
+      idleAutosaveHandleRef.current = null;
     }
     const liveSnap = captureLiveWorkbookSnapshot(true);
     const snap = liveSnap || latestDocRef.current;
@@ -550,6 +813,10 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     if (autosaveTimerRef.current) {
       clearTimeout(autosaveTimerRef.current);
       autosaveTimerRef.current = null;
+    }
+    if (idleAutosaveHandleRef.current !== null && typeof (window as any).cancelIdleCallback === 'function') {
+      try { (window as any).cancelIdleCallback(idleAutosaveHandleRef.current); } catch {}
+      idleAutosaveHandleRef.current = null;
     }
     const snap = captureLiveWorkbookSnapshot(true);
     if (snap && isDirtyRef.current) {
@@ -603,6 +870,21 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     }
   }, [selectedTab, flushPendingAutosave]);
 
+  // Track passive scroll timestamps inside FortuneSheet container so autosave never pauses scrolling
+  useEffect(() => {
+    const el = editorContainerRef.current;
+    if (!el) return;
+    const markScrolling = () => {
+      lastScrollAtRef.current = Date.now();
+    };
+    el.addEventListener('scroll', markScrolling, { passive: true, capture: true });
+    el.addEventListener('wheel', markScrolling, { passive: true, capture: true });
+    return () => {
+      el.removeEventListener('scroll', markScrolling, true);
+      el.removeEventListener('wheel', markScrolling, true);
+    };
+  }, [workbookSessionKey]);
+
   // Synchronize storeDoc -> FortuneSheet seed ONLY when switching documents, hydrating deferred content, or receiving a true remote change
   useEffect(() => {
     if (!storeDoc) {
@@ -627,7 +909,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       setIsHydratingDoc(false);
       setWorkbookSessionKey('');
       setWorkbookSeedSheets([]);
-      setSaveStatus('idle');
+      notifySaveStatus('idle');
       return;
     }
 
@@ -664,7 +946,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       hasUserEditedDocRef.current = false;
       latestDocRef.current = storeDoc;
       setDraftDoc(storeDoc);
-      setSaveStatus('idle');
+      notifySaveStatus('idle');
 
       if (docNeedsHydration(storeDoc)) {
         lastSyncedSignatureRef.current = '';
@@ -729,7 +1011,6 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       setIsHydratingDoc(false);
       if (!isDirtyRef.current && storeDoc !== latestDocRef.current) {
         latestDocRef.current = storeDoc;
-        setDraftDoc(storeDoc);
       }
       return;
     }
@@ -752,13 +1033,56 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         }
       }
     }
-  }, [storeDoc, onUpdateDocument, persistDocSnapshotToDb, ensureUploadedDocumentLoaded, isHydratingDoc, workbookSessionKey]);
+  }, [storeDoc, onUpdateDocument, persistDocSnapshotToDb, ensureUploadedDocumentLoaded, isHydratingDoc, workbookSessionKey, notifySaveStatus]);
 
   const currentDoc = draftDoc || storeDoc;
   const currentVisualType = useMemo(
     () => (currentDoc ? getDocVisualType(currentDoc) : 'spreadsheet'),
     [currentDoc]
   );
+
+  // Decode Word (.docx) and Text/JSON/Log inline previews when selected
+  useEffect(() => {
+    let cancelled = false;
+    setDocxHtml('');
+    setTextPreviewContent('');
+    setIsDecodingPreview(false);
+
+    if (!currentDoc || !currentDoc.rawBase64) return;
+    if (currentVisualType === 'word') {
+      setIsDecodingPreview(true);
+      try {
+        const buffer = base64ToArrayBufferSafe(currentDoc.rawBase64);
+        void mammoth
+          .convertToHtml({ arrayBuffer: buffer })
+          .then((result) => {
+            if (cancelled) return;
+            const clean = DOMPurify.sanitize(result.value || '');
+            setDocxHtml(clean);
+            setIsDecodingPreview(false);
+          })
+          .catch(() => {
+            if (!cancelled) {
+              setDocxHtml('');
+              setIsDecodingPreview(false);
+            }
+          });
+      } catch {
+        setIsDecodingPreview(false);
+      }
+    } else if (currentVisualType === 'text') {
+      try {
+        const buffer = base64ToArrayBufferSafe(currentDoc.rawBase64);
+        const decoded = new TextDecoder('utf-8').decode(new Uint8Array(buffer));
+        setTextPreviewContent(decoded);
+      } catch {
+        setTextPreviewContent('');
+      }
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [currentDoc, currentVisualType]);
 
   // Safe Blob URL for inline PDF / Image preview (with proper cleanup)
   const previewBlobInfo = useMemo(() => {
@@ -860,7 +1184,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     }
   }, [applyAutoCenterToCoords]);
 
-  // Detectar escritura activa dentro de cualquier celda o barra de fórmulas para mostrar "Guardando..." al instante
+  // Detectar escritura activa dentro de cualquier celda o barra de fórmulas sin provocar re-renders en el padre
   const handleEditorInputCapture = useCallback(() => {
     if (!latestDocRef.current) return;
     hasUserEditedDocRef.current = true;
@@ -874,8 +1198,8 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       clearTimeout(bgBinarySyncTimerRef.current);
       bgBinarySyncTimerRef.current = null;
     }
-    setSaveStatus('saving');
-  }, []);
+    notifySaveStatus('saving');
+  }, [notifySaveStatus]);
 
   // Al perder el foco del editor (onBlur), confirmar la celda activa y guardar inmediatamente en PostgreSQL
   const handleEditorBlurCapture = useCallback((e: React.FocusEvent<HTMLDivElement>) => {
@@ -891,7 +1215,45 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     });
   }, [flushPendingAutosave]);
 
-  // FortuneSheet live onChange: 0ms Optimistic UI + 280ms ultra-fast debounce -> async background PostgreSQL save
+  // Trigger deferred idle autosave without interrupting active scrolling or typing
+  const scheduleDeferredAutosave = useCallback(() => {
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+    }
+    if (idleAutosaveHandleRef.current !== null && typeof (window as any).cancelIdleCallback === 'function') {
+      try { (window as any).cancelIdleCallback(idleAutosaveHandleRef.current); } catch {}
+      idleAutosaveHandleRef.current = null;
+    }
+
+    autosaveTimerRef.current = setTimeout(() => {
+      autosaveTimerRef.current = null;
+      if (!isMountedRef.current || !isDirtyRef.current) return;
+      const timeSinceScroll = Date.now() - lastScrollAtRef.current;
+      if (timeSinceScroll < SCROLL_IDLE_COOLDOWN_MS) {
+        scheduleDeferredAutosave();
+        return;
+      }
+
+      const runSave = () => {
+        idleAutosaveHandleRef.current = null;
+        if (!isMountedRef.current || !isDirtyRef.current) return;
+        const snap = captureLiveWorkbookSnapshot(false);
+        if (snap && isDirtyRef.current) {
+          void persistDocSnapshotToDb(snap);
+        } else if (!isDirtyRef.current && saveStatusRef.current === 'saving') {
+          notifySaveStatus('idle');
+        }
+      };
+
+      if (typeof (window as any).requestIdleCallback === 'function') {
+        idleAutosaveHandleRef.current = (window as any).requestIdleCallback(runSave, { timeout: 300 });
+      } else {
+        setTimeout(runSave, 0);
+      }
+    }, AUTOSAVE_DEBOUNCE_MS);
+  }, [captureLiveWorkbookSnapshot, persistDocSnapshotToDb, notifySaveStatus]);
+
+  // FortuneSheet live onChange: Cero conversión/serialización síncrona -> scroll e input ultra fluidos 60fps
   const handleFortuneSheetChange = useCallback((nextSheets: FortuneSheet[]) => {
     if (!latestDocRef.current || !Array.isArray(nextSheets) || nextSheets.length === 0) return;
 
@@ -902,34 +1264,8 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       return;
     }
 
-    const baseDoc = latestDocRef.current;
-    const mappedSheets = fortuneSheetsToUploadedSheets(nextSheets, baseDoc.sheets);
-    const nextSig = computeSheetsContentSignature(mappedSheets);
-    if (nextSig === lastSyncedSignatureRef.current) {
-      if (autosaveTimerRef.current) {
-        clearTimeout(autosaveTimerRef.current);
-        autosaveTimerRef.current = null;
-      }
-      isDirtyRef.current = false;
-      hasUserEditedDocRef.current = false;
-      setSaveStatus(curr => (curr === 'saving' ? 'idle' : curr));
-      return;
-    }
-
-    const optimisticDoc: UploadedDocument = {
-      ...baseDoc,
-      sheets: mappedSheets,
-      totalRows: mappedSheets.reduce((acc, s) => acc + (s.rows?.length || 0), 0),
-      totalColumns: Math.max(...mappedSheets.map(s => s.headers?.length || 0), 1),
-      sheetsModifiedAfterRaw: true,
-      updatedAt: new Date().toISOString()
-    };
-
-    // 0ms instant optimistic update without resetting Workbook key
-    latestDocRef.current = optimisticDoc;
     isDirtyRef.current = true;
     editVersionRef.current += 1;
-    setDraftDoc(optimisticDoc);
     if (savedResetTimerRef.current) {
       clearTimeout(savedResetTimerRef.current);
       savedResetTimerRef.current = null;
@@ -938,22 +1274,9 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       clearTimeout(bgBinarySyncTimerRef.current);
       bgBinarySyncTimerRef.current = null;
     }
-    // Al escribir o editar, mostrar inmediatamente "Guardando..."
-    setSaveStatus('saving');
-
-    if (autosaveTimerRef.current) {
-      clearTimeout(autosaveTimerRef.current);
-    }
-    autosaveTimerRef.current = setTimeout(() => {
-      autosaveTimerRef.current = null;
-      const snap = latestDocRef.current;
-      if (snap && isDirtyRef.current) {
-        void persistDocSnapshotToDb(snap);
-      } else {
-        setSaveStatus(curr => (curr === 'saving' ? 'idle' : curr));
-      }
-    }, AUTOSAVE_DEBOUNCE_MS);
-  }, [persistDocSnapshotToDb]);
+    notifySaveStatus('saving');
+    scheduleDeferredAutosave();
+  }, [notifySaveStatus, scheduleDeferredAutosave]);
 
   const handleOpenInComputerExcel = async (doc: UploadedDocument) => {
     try {
@@ -967,7 +1290,6 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
             targetDoc = { ...latestDocRef.current, rawBase64: rebuiltBase64, sheetsModifiedAfterRaw: false };
           }
         } else if (latestDocRef.current.rawBase64) {
-          // Si el usuario no modificó celdas, descargar el binario original intacto bit a bit
           targetDoc = latestDocRef.current;
         }
       }
@@ -981,6 +1303,98 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       notify('No se pudo abrir el archivo en tu computador.');
     }
   };
+
+  // Trigger native clean print for any previewable document without opening popups
+  const handlePrintDocument = useCallback(async () => {
+    if (!currentDoc) return;
+    const vType = getDocVisualType(currentDoc);
+
+    if (vType === 'pdf') {
+      if (pdfFrameRef.current?.contentWindow) {
+        try {
+          pdfFrameRef.current.contentWindow.focus();
+          pdfFrameRef.current.contentWindow.print();
+          return;
+        } catch {}
+      }
+      if (previewBlobUrl) {
+        const tmpFrame = document.createElement('iframe');
+        tmpFrame.style.position = 'fixed';
+        tmpFrame.style.right = '0';
+        tmpFrame.style.bottom = '0';
+        tmpFrame.style.width = '0';
+        tmpFrame.style.height = '0';
+        tmpFrame.style.border = '0';
+        tmpFrame.src = previewBlobUrl;
+        tmpFrame.onload = () => {
+          try {
+            tmpFrame.contentWindow?.focus();
+            tmpFrame.contentWindow?.print();
+          } catch {
+            window.print();
+          }
+          setTimeout(() => tmpFrame.remove(), 30000);
+        };
+        document.body.appendChild(tmpFrame);
+        return;
+      }
+    }
+
+    if (vType === 'spreadsheet') {
+      const liveSnap = captureLiveWorkbookSnapshot(true) || latestDocRef.current || currentDoc;
+      setPrintPayload({
+        kind: 'spreadsheet',
+        title: liveSnap.name,
+        sheets: liveSnap.sheets || []
+      });
+      return;
+    }
+
+    if (vType === 'word' && docxHtml) {
+      setPrintPayload({ kind: 'word', title: currentDoc.name, html: docxHtml });
+      return;
+    }
+
+    if (vType === 'text') {
+      setPrintPayload({ kind: 'text', title: currentDoc.name, text: textPreviewContent || '' });
+      return;
+    }
+
+    if (vType === 'image' && previewBlobUrl) {
+      setPrintPayload({ kind: 'image', title: currentDoc.name, src: previewBlobUrl });
+      return;
+    }
+
+    notify('Usa "Abrir / Descargar Archivo" para imprimir este formato binario especial.');
+  }, [currentDoc, previewBlobUrl, docxHtml, textPreviewContent, captureLiveWorkbookSnapshot, notify]);
+
+  useEffect(() => {
+    if (!printPayload) return;
+    document.body.classList.add('printing-hdv-document');
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      document.body.classList.remove('printing-hdv-document');
+      setPrintPayload(null);
+      window.removeEventListener('afterprint', cleanup);
+    };
+    window.addEventListener('afterprint', cleanup);
+    const raf = requestAnimationFrame(() => {
+      try {
+        window.print();
+      } catch {
+        cleanup();
+      }
+    });
+    const fallbackTimer = setTimeout(cleanup, 60000);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(fallbackTimer);
+      window.removeEventListener('afterprint', cleanup);
+      document.body.classList.remove('printing-hdv-document');
+    };
+  }, [printPayload]);
 
   const handleDeleteClick = (docId: string, docName: string) => {
     if (window.confirm(`¿Estás seguro de eliminar permanentemente "${docName}" de la base de datos?`)) {
@@ -1000,13 +1414,10 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     }
   };
 
-  // Indicador de guardado desacoplado de sincronizaciones globales no relacionadas
-  const effectiveSaveStatus = saveStatus;
-
   const renderDocIcon = (doc: UploadedDocument) => {
     const vType = getDocVisualType(doc);
     if (vType === 'spreadsheet') return <FileSpreadsheet className="w-4 h-4" />;
-    if (vType === 'pdf') return <FileText className="w-4 h-4" />;
+    if (vType === 'pdf' || vType === 'word' || vType === 'text') return <FileText className="w-4 h-4" />;
     if (vType === 'image') return <ImageIcon className="w-4 h-4" />;
     return <FileIcon className="w-4 h-4" />;
   };
@@ -1726,24 +2137,8 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                   <span>PostgreSQL</span>
                 </span>
 
-                {/* Indicador local discreto de guardado: Guardando... -> ✅ Guardado -> desaparece */}
-                {effectiveSaveStatus === 'saving' && (
-                  <span
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-sky-700 bg-sky-50 border border-sky-200 transition-opacity"
-                    aria-live="polite"
-                  >
-                    <Loader2 className="w-3 h-3 animate-spin" />
-                    <span>Guardando...</span>
-                  </span>
-                )}
-                {effectiveSaveStatus === 'saved' && (
-                  <span
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 transition-opacity"
-                    aria-live="polite"
-                  >
-                    <span>✅ Guardado</span>
-                  </span>
-                )}
+                {/* Indicador local discreto desacoplado: Guardando... -> ✅ Guardado -> desaparece */}
+                <SaveStatusBadge subscribe={subscribeSaveStatus} initialStatus={saveStatusRef.current} />
               </div>
 
               <div className="flex items-center gap-2.5 text-[11px] text-slate-500 mt-1 flex-wrap tabular-nums">
@@ -1771,7 +2166,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
             </div>
 
             {/* Document Actions */}
-            <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex items-center gap-2 flex-wrap no-print">
               {currentVisualType === 'spreadsheet' && (
                 <button
                   type="button"
@@ -1798,6 +2193,18 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                       }`}
                     />
                   </span>
+                </button>
+              )}
+
+              {currentVisualType !== 'other' && (
+                <button
+                  type="button"
+                  onClick={handlePrintDocument}
+                  title="Imprimir documento conservando formato limpio"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5 text-slate-600" />
+                  <span>Imprimir</span>
                 </button>
               )}
 
@@ -1833,17 +2240,13 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
               }`}
             >
               {!isHydratingDoc && workbookSessionKey && workbookSeedSheets.length > 0 ? (
-                <Workbook
-                  ref={workbookRef}
-                  key={workbookSessionKey}
-                  data={workbookSeedSheets}
+                <MemoizedFortuneWorkbook
+                  workbookRef={workbookRef}
+                  sessionKey={workbookSessionKey}
+                  seedSheets={workbookSeedSheets}
                   hooks={workbookHooks}
                   onOp={handleFortuneSheetOp}
                   onChange={handleFortuneSheetChange}
-                  showToolbar
-                  showFormulaBar
-                  showSheetTabs
-                  lang="es"
                 />
               ) : (
                 <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
@@ -1854,11 +2257,18 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
             </div>
           ) : currentVisualType === 'pdf' && previewBlobUrl ? (
             <div className={`w-full bg-slate-100 excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[660px]'}`}>
-              <iframe
-                src={previewBlobUrl}
-                title={currentDoc.name}
+              <object
+                data={previewBlobUrl}
+                type="application/pdf"
                 className="w-full h-full border-0"
-              />
+              >
+                <iframe
+                  ref={pdfFrameRef}
+                  src={previewBlobUrl}
+                  title={currentDoc.name}
+                  className="w-full h-full border-0"
+                />
+              </object>
             </div>
           ) : currentVisualType === 'image' && previewBlobUrl ? (
             <div className={`w-full bg-slate-950/5 flex items-center justify-center p-4 overflow-auto excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[560px]'}`}>
@@ -1867,6 +2277,37 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                 alt={currentDoc.name}
                 className="max-w-full max-h-full object-contain rounded-xl shadow-sm border border-slate-200 bg-white"
               />
+            </div>
+          ) : currentVisualType === 'word' ? (
+            <div className={`w-full bg-slate-50 overflow-auto p-6 excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[660px]'}`}>
+              {isHydratingDoc || isDecodingPreview ? (
+                <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
+                  <Loader2 className="w-5 h-5 animate-spin text-emerald-600" />
+                  <span>Renderizando documento Word desde PostgreSQL...</span>
+                </div>
+              ) : docxHtml ? (
+                <div className="max-w-4xl mx-auto bg-white rounded-xl border border-slate-200 shadow-sm p-6 sm:p-10 text-slate-800 text-sm leading-relaxed space-y-3 [&_h1]:text-xl [&_h1]:font-bold [&_h2]:text-lg [&_h2]:font-bold [&_h3]:text-base [&_h3]:font-semibold [&_table]:w-full [&_table]:border-collapse [&_td]:border [&_td]:border-slate-300 [&_td]:p-2 [&_th]:border [&_th]:border-slate-300 [&_th]:bg-slate-100 [&_th]:p-2 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5">
+                  <div dangerouslySetInnerHTML={{ __html: docxHtml }} />
+                </div>
+              ) : (
+                <div className="h-full flex flex-col items-center justify-center gap-3 text-xs text-slate-500">
+                  <FileText className="w-8 h-8 text-blue-500" />
+                  <span>No se pudo generar la vista previa de este documento Word. Puedes descargarlo directamente.</span>
+                </div>
+              )}
+            </div>
+          ) : currentVisualType === 'text' ? (
+            <div className={`w-full bg-slate-900 text-slate-100 overflow-auto p-5 excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[620px]'}`}>
+              {isHydratingDoc ? (
+                <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-300">
+                  <Loader2 className="w-5 h-5 animate-spin text-emerald-400" />
+                  <span>Cargando contenido de texto desde PostgreSQL...</span>
+                </div>
+              ) : (
+                <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-slate-100">
+                  {textPreviewContent || '(Archivo vacío)'}
+                </pre>
+              )}
             </div>
           ) : (
             <div className="p-10 text-center space-y-4 bg-slate-50/40">
@@ -1930,6 +2371,8 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
           </div>
         </div>
       )}
+
+      <PrintableDocumentOverlay payload={printPayload} />
     </div>
   );
 };

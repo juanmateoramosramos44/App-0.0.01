@@ -149,6 +149,31 @@ export function formatUtcDateValue(val: Date): string {
   return `${datePart} ${timePart}`;
 }
 
+const SHORT_MONTHS_ES_EN = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
+
+export function excelSerialToUtcDate(serial: number, isDate1904: boolean = false): Date {
+  const epochMs = isDate1904 ? Date.UTC(1904, 0, 1) : Date.UTC(1899, 11, 30);
+  return new Date(epochMs + Math.round(serial * 86400000));
+}
+
+export function normalizeSheetJsDateToUtc(d: Date): Date {
+  let y = d.getFullYear();
+  let mo = d.getMonth();
+  let day = d.getDate();
+  let hh = d.getHours();
+  let mm = d.getMinutes();
+  let ss = d.getSeconds();
+  // Snap tiny historical LMT timezone drift around midnight (e.g. 23:59:44 or 00:00:16)
+  if (hh === 23 && mm === 59 && ss >= 1) {
+    const snapped = new Date(Date.UTC(y, mo, day, hh, mm, 0) + 60000);
+    return snapped;
+  }
+  if (hh === 0 && mm === 0 && ss > 0 && ss < 60) {
+    ss = 0;
+  }
+  return new Date(Date.UTC(y, mo, day, hh, mm, ss));
+}
+
 export function isExcelDateNumFmt(numFmt?: string): boolean {
   if (!numFmt || typeof numFmt !== 'string') return false;
   const cleaned = numFmt
@@ -162,32 +187,73 @@ function formatUtcDateWithNumFmt(val: Date, numFmt?: string): string {
   const y = val.getUTCFullYear();
   const yy = String(y).slice(-2);
   const m = String(val.getUTCMonth() + 1).padStart(2, '0');
+  const mNoPad = String(val.getUTCMonth() + 1);
   const d = String(val.getUTCDate()).padStart(2, '0');
+  const dNoPad = String(val.getUTCDate());
+  const mmm = SHORT_MONTHS_ES_EN[val.getUTCMonth()] || m;
   if (!numFmt || numFmt === 'General') return `${d}/${m}/${y}`;
   const lower = numFmt.toLowerCase();
-  if (lower.includes('yyyy-mm-dd')) return `${y}-${m}-${d}`;
-  if (lower.includes('dd/mm/yyyy')) return `${d}/${m}/${y}`;
-  if (lower.includes('dd-mm-yyyy')) return `${d}-${m}-${y}`;
-  if (lower.includes('mm/dd/yyyy')) return `${m}/${d}/${y}`;
-  if (lower.includes('d/m/yy') || lower.includes('dd/mm/yy')) return `${d}/${m}/${yy}`;
-  if (lower.includes('d-m-yy') || lower.includes('dd-mm-yy')) return `${d}-${m}-${yy}`;
+  const hh = val.getUTCHours();
+  const mm = val.getUTCMinutes();
+  const hasTime = (hh !== 0 || mm !== 0) && /h{1,2}:m{1,2}/i.test(lower);
+  const timeSuffix = hasTime ? ` ${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}` : '';
+
+  if (lower.includes('yyyy-mm-dd')) return `${y}-${m}-${d}${timeSuffix}`;
+  if (lower.includes('yyyy/mm/dd')) return `${y}/${m}/${d}${timeSuffix}`;
+  if (lower.includes('dd.mm.yyyy')) return `${d}.${m}.${y}${timeSuffix}`;
+  if (lower.includes('dd/mm/yyyy')) return `${d}/${m}/${y}${timeSuffix}`;
+  if (lower.includes('d/mm/yyyy')) return `${dNoPad}/${m}/${y}${timeSuffix}`;
+  if (lower.includes('dd-mm-yyyy')) return `${d}-${m}-${y}${timeSuffix}`;
+  if (lower.includes('mm/dd/yyyy')) return `${m}/${d}/${y}${timeSuffix}`;
+  if (lower.includes('m/d/yyyy')) return `${mNoPad}/${dNoPad}/${y}${timeSuffix}`;
+  if (lower.includes('dd-mmm-yyyy')) return `${d}-${mmm}-${y}${timeSuffix}`;
+  if (lower.includes('dd-mmm-yy') || lower.includes('d-mmm-yy')) return `${d}-${mmm}-${yy}${timeSuffix}`;
+  if (lower.includes('dd/mmm/yy')) return `${d}/${mmm}/${yy}${timeSuffix}`;
+  if (lower.includes('mm/dd/yy')) return `${m}/${d}/${yy}${timeSuffix}`;
+  if (lower.includes('m/d/yy')) return `${mNoPad}/${dNoPad}/${yy}${timeSuffix}`;
+  if (lower.includes('d/m/yy') || lower.includes('dd/mm/yy')) return `${d}/${m}/${yy}${timeSuffix}`;
+  if (lower.includes('d-m-yy') || lower.includes('dd-mm-yy')) return `${d}-${m}-${yy}${timeSuffix}`;
   return formatUtcDateValue(val);
 }
 
-function parseIsoDateToUtcDate(rawVal: string): Date | null {
-  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?$/.exec(rawVal.trim());
-  if (!m) return null;
-  const y = Number(m[1]);
-  const mo = Number(m[2]) - 1;
-  const d = Number(m[3]);
-  const hh = m[4] ? Number(m[4]) : 0;
-  const mm = m[5] ? Number(m[5]) : 0;
-  const ss = m[6] ? Number(m[6]) : 0;
-  const dt = new Date(Date.UTC(y, mo, d, hh, mm, ss));
-  return isNaN(dt.getTime()) ? null : dt;
+function parseFlexibleDateToUtcDate(rawVal: string, numFmt?: string): Date | null {
+  const trimmed = rawVal.trim();
+  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?$/.exec(trimmed);
+  if (isoMatch) {
+    const dt = new Date(Date.UTC(
+      Number(isoMatch[1]),
+      Number(isoMatch[2]) - 1,
+      Number(isoMatch[3]),
+      isoMatch[4] ? Number(isoMatch[4]) : 0,
+      isoMatch[5] ? Number(isoMatch[5]) : 0,
+      isoMatch[6] ? Number(isoMatch[6]) : 0
+    ));
+    return isNaN(dt.getTime()) ? null : dt;
+  }
+  if (numFmt && isExcelDateNumFmt(numFmt)) {
+    const slashMatch = /^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})(?:\s+(\d{1,2}):(\d{2}))?$/.exec(trimmed);
+    if (slashMatch) {
+      const a = Number(slashMatch[1]);
+      const b = Number(slashMatch[2]);
+      let y = Number(slashMatch[3]);
+      if (y < 100) y += y >= 70 ? 1900 : 2000;
+      const isMonthFirst = /m{1,2}[\/\-]d/i.test(numFmt) && !/d{1,2}[\/\-]m/i.test(numFmt);
+      const day = isMonthFirst ? b : a;
+      const month = (isMonthFirst ? a : b) - 1;
+      if (month >= 0 && month <= 11 && day >= 1 && day <= 31) {
+        const dt = new Date(Date.UTC(y, month, day, slashMatch[4] ? Number(slashMatch[4]) : 0, slashMatch[5] ? Number(slashMatch[5]) : 0, 0));
+        return isNaN(dt.getTime()) ? null : dt;
+      }
+    }
+  }
+  return null;
 }
 
-function extractCellDisplayValue(cell: ExcelJS.Cell): {
+function extractCellDisplayValue(
+  cell: ExcelJS.Cell,
+  isDate1904: boolean = false,
+  fallbackNumFmt?: string
+): {
   value: string | number | boolean | null;
   displayText?: string;
   formula?: string;
@@ -195,7 +261,20 @@ function extractCellDisplayValue(cell: ExcelJS.Cell): {
   const val: any = cell.value;
   if (val === null || val === undefined) return { value: '' };
 
+  const effectiveNumFmt =
+    (typeof cell.numFmt === 'string' && cell.numFmt !== 'General' ? cell.numFmt : '') ||
+    (fallbackNumFmt && fallbackNumFmt !== 'General' ? fallbackNumFmt : '');
+
   if (typeof val === 'number') {
+    if (effectiveNumFmt && isExcelDateNumFmt(effectiveNumFmt) && val >= 1 && val < 2958466) {
+      const utcDt = excelSerialToUtcDate(val, isDate1904);
+      if (!isNaN(utcDt.getTime())) {
+        return {
+          value: formatUtcDateValue(utcDt),
+          displayText: formatUtcDateWithNumFmt(utcDt, effectiveNumFmt)
+        };
+      }
+    }
     const rawText = typeof cell.text === 'string' ? cell.text.trim() : '';
     const displayText =
       rawText && rawText !== String(val) && !/\[object/i.test(rawText) ? rawText : undefined;
@@ -208,9 +287,8 @@ function extractCellDisplayValue(cell: ExcelJS.Cell): {
 
   if (val instanceof Date) {
     const utcValue = formatUtcDateValue(val);
-    const numFmtStr = typeof cell.numFmt === 'string' ? cell.numFmt : '';
     const displayText =
-      numFmtStr && numFmtStr !== 'General' ? formatUtcDateWithNumFmt(val, numFmtStr) : undefined;
+      effectiveNumFmt ? formatUtcDateWithNumFmt(val, effectiveNumFmt) : undefined;
     return { value: utcValue, displayText };
   }
 
@@ -224,9 +302,16 @@ function extractCellDisplayValue(cell: ExcelJS.Cell): {
       let displayText: string | undefined;
       if (res instanceof Date) {
         display = formatUtcDateValue(res);
-        const numFmtStr = typeof cell.numFmt === 'string' ? cell.numFmt : '';
-        if (numFmtStr && numFmtStr !== 'General') {
-          displayText = formatUtcDateWithNumFmt(res, numFmtStr);
+        if (effectiveNumFmt) {
+          displayText = formatUtcDateWithNumFmt(res, effectiveNumFmt);
+        }
+      } else if (typeof res === 'number' && effectiveNumFmt && isExcelDateNumFmt(effectiveNumFmt) && res >= 1 && res < 2958466) {
+        const utcDt = excelSerialToUtcDate(res, isDate1904);
+        if (!isNaN(utcDt.getTime())) {
+          display = formatUtcDateValue(utcDt);
+          displayText = formatUtcDateWithNumFmt(utcDt, effectiveNumFmt);
+        } else {
+          display = res;
         }
       } else if (res && typeof res === 'object' && res.error) {
         display = String(res.error);
@@ -294,12 +379,13 @@ export async function parseExcelFileToUploadedDocument(
   let workingBuffer: ArrayBuffer = buffer;
   let rawBase64 = '';
 
-  // For legacy .xls or .csv files, upgrade cleanly to .xlsx binary via SheetJS -> ExcelJS preserving types & numFmt
+  // For legacy .xls or .csv files, upgrade cleanly to .xlsx binary via SheetJS -> ExcelJS preserving cellDates & numFmt uniformly across ALL sheets
   if (ext === 'xls' || ext === 'csv') {
     const XLSX = await import('xlsx');
-    const wbLegacy = XLSX.read(buffer, { type: 'array', cellDates: false, cellNF: true, cellStyles: true, raw: true });
+    const wbLegacy = XLSX.read(buffer, { type: 'array', cellDates: true, cellNF: true, cellStyles: true });
     const convertedWb = new ExcelJS.Workbook();
-    const excelEpochMs = Date.UTC(1899, 11, 30);
+    const isLegacy1904 = Boolean((wbLegacy.Workbook as any)?.WBProps?.date1904);
+    (convertedWb.properties as any).date1904 = isLegacy1904;
     for (const sName of wbLegacy.SheetNames) {
       const wsLegacy = wbLegacy.Sheets[sName];
       const wsNew = convertedWb.addWorksheet((sName || 'Hoja').substring(0, 31));
@@ -314,8 +400,10 @@ export async function parseExcelFileToUploadedDocument(
             if (!wsCell) continue;
             const targetCell = excelRow.getCell(c + 1);
             const zFmt = typeof wsCell.z === 'string' && wsCell.z !== 'General' ? wsCell.z : undefined;
-            if (wsCell.t === 'n' && typeof wsCell.v === 'number' && zFmt && isExcelDateNumFmt(zFmt)) {
-              targetCell.value = new Date(excelEpochMs + Math.round(wsCell.v * 86400000));
+            if (wsCell.v instanceof Date) {
+              targetCell.value = normalizeSheetJsDateToUtc(wsCell.v);
+            } else if (wsCell.t === 'n' && typeof wsCell.v === 'number' && zFmt && isExcelDateNumFmt(zFmt)) {
+              targetCell.value = excelSerialToUtcDate(wsCell.v, isLegacy1904);
             } else if (wsCell.f) {
               targetCell.value = { formula: String(wsCell.f), result: wsCell.v ?? undefined };
             } else {
@@ -342,6 +430,7 @@ export async function parseExcelFileToUploadedDocument(
 
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(workingBuffer);
+  const wbDate1904 = Boolean((workbook.properties as any)?.date1904);
 
   if (!workbook.worksheets || workbook.worksheets.length === 0) {
     throw new Error('El archivo Excel no contiene hojas de cálculo.');
@@ -423,8 +512,10 @@ export async function parseExcelFileToUploadedDocument(
       for (let c = 1; c <= finalColCount; c++) {
         const cIdx = c - 1;
         const cell = excelRow.getCell(c);
+        const colFallbackFmt = typeof ws.getColumn(c)?.numFmt === 'string' ? ws.getColumn(c).numFmt : undefined;
+        const rowFallbackFmt = typeof excelRow.numFmt === 'string' ? excelRow.numFmt : undefined;
         // Resolve merged slave cells safely: only keep value on top-left or standalone
-        const extracted = extractCellDisplayValue(cell);
+        const extracted = extractCellDisplayValue(cell, wbDate1904, rowFallbackFmt || colFallbackFmt);
         rowArr.push(extracted.value);
         if (extracted.formula) {
           cellFormulas[`${rIdx}-${cIdx}`] = extracted.formula;
@@ -627,8 +718,29 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
     wb.created = new Date(doc.uploadDate || Date.now());
   }
   wb.modified = new Date();
+  const wbDate1904 = Boolean((wb.properties as any)?.date1904);
 
   const existingNames = new Set(wb.worksheets.map(w => w.name));
+
+  const parseSide = (css?: string): Partial<ExcelJS.Border> | undefined => {
+    if (!css) return undefined;
+    const hexMatch = /#[0-9A-Fa-f]{6}/.exec(css);
+    const style = css.includes('double')
+      ? 'double'
+      : css.includes('3px')
+        ? 'thick'
+        : css.includes('2px')
+          ? 'medium'
+          : css.includes('dashed')
+            ? 'dashed'
+            : css.includes('dotted')
+              ? 'dotted'
+              : 'thin';
+    return {
+      style: style as ExcelJS.BorderStyle,
+      color: { argb: hexMatch ? hexToArgb(hexMatch[0]) : 'FF94A3B8' }
+    };
+  };
 
   (doc.sheets || []).forEach((sheet, sIdx) => {
     const targetName = (sheet.name || `Hoja ${sIdx + 1}`).substring(0, 31);
@@ -643,7 +755,19 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
       existingNames.add(uniqueName);
     }
 
+    ws.properties.defaultRowHeight = 18;
+    ws.properties.defaultColWidth = 14;
     const rowOffset = sheet.isRawGrid ? 1 : 2;
+    const frozenRows = sheet.frozenRows || 0;
+    const frozenCols = sheet.frozenCols || 0;
+    ws.views = [
+      {
+        showGridLines: sheet.showGridLines !== false,
+        ...(frozenRows > 0 || frozenCols > 0
+          ? { state: 'frozen', ySplit: frozenRows + (sheet.isRawGrid ? 0 : 1), xSplit: frozenCols }
+          : {})
+      }
+    ];
 
     // If legacy non-rawGrid sheet, write header row at row 1
     if (!sheet.isRawGrid && Array.isArray(sheet.headers)) {
@@ -661,19 +785,34 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
     if (Array.isArray(sheet.colWidths)) {
       sheet.colWidths.forEach((px, cIdx) => {
         const col = ws.getColumn(cIdx + 1);
-        col.width = Math.max(8, Math.round((px - 10) / 7.8));
+        col.width = Math.max(8, Number(((px - 10) / 7.8).toFixed(2)));
       });
     }
 
-    // Data rows + styles
-    (sheet.rows || []).forEach((rowArr, rIdx) => {
+    const sheetRows = sheet.rows || [];
+    let styledMaxRow = sheetRows.length - 1;
+    let styledMaxCol = (sheet.headers?.length || 1) - 1;
+    if (sheet.cellStyles) {
+      for (const coord of Object.keys(sheet.cellStyles)) {
+        const [rStr, cStr] = coord.split('-');
+        const rr = Number(rStr);
+        const cc = Number(cStr);
+        if (!isNaN(rr) && rr > styledMaxRow) styledMaxRow = rr;
+        if (!isNaN(cc) && cc > styledMaxCol) styledMaxCol = cc;
+      }
+    }
+
+    // Data rows + styles (covering styled empty cells as well)
+    const totalRowsToWrite = Math.max(sheetRows.length, styledMaxRow + 1);
+    for (let rIdx = 0; rIdx < totalRowsToWrite; rIdx++) {
+      const rowArr = sheetRows[rIdx] || [];
       const excelRowNum = rIdx + rowOffset;
       const excelRow = ws.getRow(excelRowNum);
       if (sheet.rowHeights && sheet.rowHeights[rIdx]) {
-        excelRow.height = Math.max(16, Math.round(sheet.rowHeights[rIdx] / 1.333));
+        excelRow.height = Math.max(15, Number((sheet.rowHeights[rIdx] / 1.333).toFixed(1)));
       }
 
-      const numCols = Math.max(rowArr.length, sheet.headers?.length || 0);
+      const numCols = Math.max(rowArr.length, sheet.headers?.length || 0, styledMaxCol + 1);
       for (let cIdx = 0; cIdx < numCols; cIdx++) {
         const coord = `${rIdx}-${cIdx}`;
         const cell = excelRow.getCell(cIdx + 1);
@@ -682,7 +821,7 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
         const st = sheet.cellStyles?.[coord];
         const targetNumFmt = st?.numFmt || '';
 
-        const existingExtracted = loadedFromRaw ? extractCellDisplayValue(cell) : null;
+        const existingExtracted = loadedFromRaw ? extractCellDisplayValue(cell, wbDate1904) : null;
         const existingFormula = existingExtracted?.formula || '';
         const targetFormula = formula || '';
         const existingValStr =
@@ -701,12 +840,16 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
           if (formula && formula.startsWith('=')) {
             cell.value = { formula: formula.slice(1), result: rawVal ?? undefined };
           } else if (typeof rawVal === 'number') {
-            cell.value = rawVal;
+            if (isExcelDateNumFmt(targetNumFmt) && rawVal >= 1 && rawVal < 2958466) {
+              cell.value = excelSerialToUtcDate(rawVal, wbDate1904);
+            } else {
+              cell.value = rawVal;
+            }
           } else if (typeof rawVal === 'string') {
             const trimmed = rawVal.trim();
             const parsedUtcDate =
               (isExcelDateNumFmt(targetNumFmt) || cell.value instanceof Date)
-                ? parseIsoDateToUtcDate(trimmed)
+                ? parseFlexibleDateToUtcDate(trimmed, targetNumFmt)
                 : null;
             if (parsedUtcDate) {
               cell.value = parsedUtcDate;
@@ -714,7 +857,6 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
               trimmed !== '' &&
               !/^0\d+/.test(trimmed) &&
               /^-?(0|[1-9]\d*)(\.\d+)?$/.test(trimmed) &&
-              // Avoid turning Spanish thousands like "1.250" into 1.25 when numFmt is missing or uses '.' grouping
               !(/^\d{1,3}(\.\d{3})+$/.test(trimmed) && targetNumFmt.includes(',')) &&
               isFinite(Number(trimmed))
             ) {
@@ -737,38 +879,38 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
               pattern: 'solid',
               fgColor: { argb: hexToArgb(st.bgColor) }
             };
-          } else if (loadedFromRaw && cell.fill) {
+          } else if (loadedFromRaw && doc.sheetsModifiedAfterRaw && cell.fill) {
             cell.fill = { type: 'pattern', pattern: 'none' };
           }
-          if (st.textColor || st.bold !== undefined || st.italic !== undefined || st.underline !== undefined || st.strike !== undefined || st.fontSize || st.fontFamily || (loadedFromRaw && cell.font)) {
-            cell.font = {
-              ...(cell.font || {}),
-              ...(st.fontFamily ? { name: st.fontFamily } : {}),
-              ...(st.fontSize ? { size: st.fontSize } : {}),
-              bold: Boolean(st.bold),
-              italic: Boolean(st.italic),
-              underline: Boolean(st.underline),
-              strike: Boolean(st.strike),
-              ...(st.textColor ? { color: { argb: hexToArgb(st.textColor) } } : {})
-            };
+          const hasFontProps = Boolean(
+            st.textColor ||
+            st.bold !== undefined ||
+            st.italic !== undefined ||
+            st.underline !== undefined ||
+            st.strike !== undefined ||
+            st.fontSize ||
+            st.fontFamily
+          );
+          if (hasFontProps) {
+            const nextFont: Partial<ExcelJS.Font> = { ...(cell.font || {}) };
+            if (st.fontFamily) nextFont.name = st.fontFamily;
+            if (st.fontSize) nextFont.size = st.fontSize;
+            if (st.bold !== undefined) nextFont.bold = Boolean(st.bold);
+            if (st.italic !== undefined) nextFont.italic = Boolean(st.italic);
+            if (st.underline !== undefined) nextFont.underline = Boolean(st.underline);
+            if (st.strike !== undefined) nextFont.strike = Boolean(st.strike);
+            if (st.textColor) nextFont.color = { argb: hexToArgb(st.textColor) };
+            cell.font = nextFont;
           }
-          if (st.align || st.valign || st.wrapText !== undefined || (loadedFromRaw && cell.alignment)) {
-            cell.alignment = {
-              ...(cell.alignment || {}),
-              horizontal: st.align,
-              vertical: st.valign,
-              wrapText: Boolean(st.wrapText)
-            };
+          const hasAlignProps = Boolean(st.align || st.valign || st.wrapText !== undefined);
+          if (hasAlignProps) {
+            const nextAlign: Partial<ExcelJS.Alignment> = { ...(cell.alignment || {}) };
+            if (st.align !== undefined) nextAlign.horizontal = st.align;
+            if (st.valign !== undefined) nextAlign.vertical = st.valign;
+            else if (!nextAlign.vertical && !loadedFromRaw) nextAlign.vertical = 'middle';
+            if (st.wrapText !== undefined) nextAlign.wrapText = Boolean(st.wrapText);
+            cell.alignment = nextAlign;
           }
-          const parseSide = (css?: string) => {
-            if (!css) return undefined;
-            const hexMatch = /#[0-9A-Fa-f]{6}/.exec(css);
-            const style = css.includes('2px') ? 'medium' : css.includes('3px') ? 'thick' : css.includes('dashed') ? 'dashed' : 'thin';
-            return {
-              style: style as ExcelJS.BorderStyle,
-              color: { argb: hexMatch ? hexToArgb(hexMatch[0]) : 'FF94A3B8' }
-            };
-          };
           if (st.borderTop || st.borderRight || st.borderBottom || st.borderLeft) {
             cell.border = {
               ...(cell.border || {}),
@@ -780,14 +922,50 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
           }
         }
       }
-    });
+    }
 
-    // Ensure merges exist if built from scratch
-    if (!loadedFromRaw && Array.isArray(sheet.merges)) {
+    // Apply merges even when loadedFromRaw if edited/created, and replicate outer perimeter borders onto merged cells
+    if (Array.isArray(sheet.merges) && sheet.merges.length > 0) {
+      const existingMergesSet = new Set<string>(
+        Array.isArray((ws as any).model?.merges) ? (ws as any).model.merges : []
+      );
       for (const m of sheet.merges) {
-        try {
-          ws.mergeCells(m.startRow + rowOffset, m.startCol + 1, m.endRow + rowOffset, m.endCol + 1);
-        } catch {}
+        const r1 = m.startRow + rowOffset;
+        const c1 = m.startCol + 1;
+        const r2 = m.endRow + rowOffset;
+        const c2 = m.endCol + 1;
+        const refRange = `${getExcelColLetter(m.startCol)}${r1}:${getExcelColLetter(m.endCol)}${r2}`;
+        if (!loadedFromRaw || !existingMergesSet.has(refRange)) {
+          try {
+            ws.mergeCells(r1, c1, r2, c2);
+          } catch {}
+        }
+        // Replicate master perimeter borders across merged rectangle so Excel desktop never drops right/bottom edges
+        const masterSt = sheet.cellStyles?.[`${m.startRow}-${m.startCol}`];
+        if (masterSt && (masterSt.borderTop || masterSt.borderRight || masterSt.borderBottom || masterSt.borderLeft)) {
+          const topSide = parseSide(masterSt.borderTop);
+          const rightSide = parseSide(masterSt.borderRight);
+          const bottomSide = parseSide(masterSt.borderBottom);
+          const leftSide = parseSide(masterSt.borderLeft);
+          for (let mr = r1; mr <= r2; mr++) {
+            for (let mc = c1; mc <= c2; mc++) {
+              const mCell = ws.getRow(mr).getCell(mc);
+              const nextBorder: Partial<ExcelJS.Borders> = { ...(mCell.border || {}) };
+              if (mr === r1 && topSide) nextBorder.top = topSide;
+              if (mr === r2 && bottomSide) nextBorder.bottom = bottomSide;
+              if (mc === c1 && leftSide) nextBorder.left = leftSide;
+              if (mc === c2 && rightSide) nextBorder.right = rightSide;
+              mCell.border = nextBorder;
+              if (masterSt.bgColor && !mCell.fill) {
+                mCell.fill = {
+                  type: 'pattern',
+                  pattern: 'solid',
+                  fgColor: { argb: hexToArgb(masterSt.bgColor) }
+                };
+              }
+            }
+          }
+        }
       }
     }
   });
@@ -1015,14 +1193,15 @@ export async function rebuildWorkbookBase64FromDocOffThread(doc: UploadedDocumen
 
 export function createSafeDocumentBlobUrl(doc: UploadedDocument): { url: string; mime: string } | null {
   if (!doc.rawBase64) return null;
-  const rawMime = doc.mimeType || inferMimeFromFile(doc.name);
+  const rawMime = (doc.mimeType || inferMimeFromFile(doc.name)).toLowerCase();
   const safePreviewAllowed =
     rawMime === 'application/pdf' ||
     /^image\/(png|jpeg|jpg|webp|gif|bmp)$/i.test(rawMime) ||
-    rawMime.startsWith('text/plain');
+    (rawMime.startsWith('text/') && !rawMime.includes('html') && !rawMime.includes('javascript')) ||
+    rawMime.startsWith('application/json');
   if (!safePreviewAllowed) return null;
   const bytes = base64ToUint8Array(doc.rawBase64);
-  const blob = new Blob([bytes], { type: rawMime });
+  const blob = new Blob([bytes], { type: doc.mimeType || inferMimeFromFile(doc.name) });
   return { url: URL.createObjectURL(blob), mime: rawMime };
 }
 

@@ -5,7 +5,7 @@ import type {
   UploadedDocument,
   UploadedDocumentSheet
 } from '../types';
-import { formatUtcDateValue, getExcelColLetter, isExcelDateNumFmt } from './excelEngine';
+import { excelSerialToUtcDate, formatUtcDateValue, getExcelColLetter, isExcelDateNumFmt } from './excelEngine';
 
 // Mapeo exacto entre CSS de borde (ExcelJS -> App) y códigos numéricos de borde de FortuneSheet
 // 1: thin, 3: dotted, 4: dashed, 7: double, 8: medium, 13: thick
@@ -328,7 +328,9 @@ export function fortuneSheetsToUploadedSheets(
   prevSheets?: UploadedDocumentSheet[]
 ): UploadedDocumentSheet[] {
   return (fortuneSheets || []).map((fs, sIdx) => {
-    const prevSheet = prevSheets?.[sIdx];
+    const prevSheet =
+      prevSheets?.find(ps => ps && fs.name && ps.name === fs.name) ||
+      prevSheets?.[sIdx];
 
     // Recolectar celdas desde `data` (matriz 2D activa en FortuneSheet) o `celldata`
     const cellMap = new Map<string, Cell>();
@@ -507,10 +509,18 @@ export function fortuneSheetsToUploadedSheets(
                 : inlineText !== undefined
                   ? inlineText
                   : '';
+          const cellDateFmt = cell.ct?.fa || prevSheet?.cellStyles?.[coord]?.numFmt;
+          const isNumericSerialDate =
+            typeof rawCellVal === 'number' &&
+            rawCellVal >= 1 &&
+            rawCellVal < 2958466 &&
+            (cell.ct?.t === 'd' || isExcelDateNumFmt(cellDateFmt));
           const normalizedVal: string | number | boolean | null =
             (rawCellVal as unknown) instanceof Date
               ? formatUtcDateValue(rawCellVal as unknown as Date)
-              : (rawCellVal as string | number | boolean | null);
+              : isNumericSerialDate
+                ? formatUtcDateValue(excelSerialToUtcDate(rawCellVal as number))
+                : (rawCellVal as string | number | boolean | null);
           rowArr.push(normalizedVal);
 
           const prevStyle = prevSheet?.cellStyles?.[coord];

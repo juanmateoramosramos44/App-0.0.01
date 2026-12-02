@@ -5383,7 +5383,7 @@ export const DailyRoundsView: React.FC = () => {
             <div className="bg-slate-950 p-4 rounded-2xl border border-slate-800 text-left space-y-2 text-xs text-slate-300 leading-relaxed">
               <p className="font-semibold text-white flex items-center gap-2">
                 <span className="w-2 h-2 rounded-full bg-emerald-400 inline-block shrink-0"></span>
-                <span>Tus 26 puntos y fotos comprimidas están 100% seguros</span>
+                <span>Tus {activeRound?.checkpoints?.length || roundTemplate?.length || 26} puntos y fotos comprimidas están 100% seguros</span>
               </p>
               <p>
                 Ningún registro fue descartado ni quedó guardado a medias. Todo permanece respaldado localmente y listo para enviarse en un solo paquete apenas tengas señal.

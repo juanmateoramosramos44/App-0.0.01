@@ -103,6 +103,31 @@ self.addEventListener('fetch', (event) => {
   );
 });
 
+const MAX_PUSH_AGE_MS = 5 * 60 * 1000;
+const DELIVERED_NOTIF_CACHE = 'delivered-notif-ids-v1';
+
+async function isPushAlreadyDelivered(dedupeKey) {
+  if (!dedupeKey) return false;
+  try {
+    const cache = await caches.open(DELIVERED_NOTIF_CACHE);
+    const reqUrl = new URL(`/__notif_dedupe/${encodeURIComponent(String(dedupeKey))}`, self.location.origin).href;
+    const hit = await cache.match(reqUrl);
+    if (hit) {
+      const tsHeader = Number(hit.headers.get('x-delivered-ts') || 0);
+      if (!tsHeader || (Date.now() - tsHeader) < 24 * 60 * 60 * 1000) {
+        return true;
+      }
+    }
+    await cache.put(
+      reqUrl,
+      new Response('1', {
+        headers: { 'x-delivered-ts': String(Date.now()) }
+      })
+    );
+  } catch (e) {}
+  return false;
+}
+
 // Manejador del evento PUSH
 self.addEventListener('push', (event) => {
   let data = {};
@@ -114,26 +139,136 @@ self.addEventListener('push', (event) => {
     }
   }
 
-  const title = data.title || 'Wake Maintenance';
-  const options = {
-    body: data.body || 'Nueva actualización del sistema',
-    icon: data.icon || '/pwa-192x192.png',
-    badge: data.badge || '/pwa-192x192.png',
-    image: data.image || undefined,
-    vibrate: [400, 120, 400, 120, 400],
-    tag: data.tag || ('maint-push-' + Date.now()),
-    data: data,
-    renotify: true,
-    requireInteraction: true,
-    silent: false,
-    dir: 'auto',
-    lang: 'es',
-    actions: [
-      { action: 'open', title: '👀 Ver en la App' }
-    ]
-  };
+  event.waitUntil((async () => {
+    const rawTs = data.timestamp || (data.data && data.data.timestamp);
+    if (rawTs) {
+      const tsMs = typeof rawTs === 'number' ? rawTs : new Date(rawTs).getTime();
+      if (tsMs && !isNaN(tsMs) && (Date.now() - tsMs) > MAX_PUSH_AGE_MS) {
+        return;
+      }
+    }
 
-  event.waitUntil(self.registration.showNotification(title, options));
+    const dedupeKey = data.id || (data.data && data.data.notificationId) || data.tag;
+    if (dedupeKey && await isPushAlreadyDelivered(dedupeKey)) {
+      return;
+    }
+
+    const title = data.title || 'Wake Maintenance';
+    const options = {
+      body: data.body || 'Nueva actualización del sistema',
+      icon: data.icon || '/pwa-192x192.png',
+      badge: data.badge || '/pwa-192x192.png',
+      image: data.image || undefined,
+      vibrate: [400, 120, 400, 120, 400],
+      tag: data.tag || data.id || ('maint-push-' + Date.now()),
+      data: data,
+      renotify: true,
+      requireInteraction: true,
+      silent: false,
+      dir: 'auto',
+      lang: 'es',
+      actions: [
+        { action: 'open', title: '👀 Ver en la App' }
+      ]
+    };
+
+    await self.registration.showNotification(title, options);
+  })());
+});
+
+// Background Sync para rondas pendientes almacenadas en IndexedDB cuando el técnico recupera señal
+function readIdbPendingRounds() {
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open('HotelMaintenanceIDB', 1);
+      req.onupgradeneeded = () => {
+        try {
+          if (!req.result.objectStoreNames.contains('keyval')) {
+            req.result.createObjectStore('keyval');
+          }
+        } catch (e) {}
+      };
+      req.onsuccess = () => {
+        try {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('keyval')) {
+            resolve([]);
+            return;
+          }
+          const tx = db.transaction('keyval', 'readonly');
+          const getReq = tx.objectStore('keyval').get('hotel_maint_pending_offline_rounds');
+          getReq.onsuccess = () => resolve(Array.isArray(getReq.result) ? getReq.result : []);
+          getReq.onerror = () => resolve([]);
+        } catch (e) {
+          resolve([]);
+        }
+      };
+      req.onerror = () => resolve([]);
+    } catch (e) {
+      resolve([]);
+    }
+  });
+}
+
+function writeIdbPendingRounds(list) {
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open('HotelMaintenanceIDB', 1);
+      req.onsuccess = () => {
+        try {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('keyval')) {
+            resolve();
+            return;
+          }
+          const tx = db.transaction('keyval', 'readwrite');
+          tx.objectStore('keyval').put(Array.isArray(list) ? list : [], 'hotel_maint_pending_offline_rounds');
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        } catch (e) {
+          resolve();
+        }
+      };
+      req.onerror = () => resolve();
+    } catch (e) {
+      resolve();
+    }
+  });
+}
+
+self.addEventListener('sync', (event) => {
+  if (event.tag === 'sync-pending-rounds') {
+    event.waitUntil((async () => {
+      const pending = await readIdbPendingRounds();
+      const remaining = [];
+      for (const round of pending) {
+        if (!round || !round.id) continue;
+        try {
+          const endpoint = round.status === 'completada' ? '/api/rounds/atomic' : '/api/rounds';
+          const res = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(round)
+          });
+          if (!res.ok) {
+            remaining.push(round);
+          } else {
+            const clientList = await clients.matchAll({ type: 'window', includeUncontrolled: true });
+            for (const c of clientList) {
+              c.postMessage({ type: 'ROUND_SYNCED_IN_BG', roundId: round.id });
+            }
+          }
+        } catch (e) {
+          remaining.push(round);
+        }
+      }
+      await writeIdbPendingRounds(remaining);
+      const clientList = await clients.matchAll({ type: 'window', includeUncontrolled: true });
+      for (const c of clientList) {
+        c.postMessage({ type: 'TRIGGER_FLUSH_PENDING_ROUNDS' });
+      }
+    })());
+  }
 });
 
 // Manejador del click en la notificación
@@ -159,3 +294,4 @@ self.addEventListener('notificationclick', (event) => {
     })
   );
 });
+
