@@ -49,6 +49,7 @@ import {
 interface OriginalDocumentViewerProps {
   documents: UploadedDocument[];
   activeDocId?: string;
+  viewerOpenTick?: number;
   onSelectDocument: (docId: string) => void;
   onUpdateDocument?: (doc: UploadedDocument, options?: { silent?: boolean; omitRawBase64?: boolean; skipGlobalSyncBadge?: boolean }) => Promise<boolean | void> | void;
   onMoveDocument?: (docId: string, folderId: string | null) => Promise<void> | void;
@@ -57,10 +58,6 @@ interface OriginalDocumentViewerProps {
   onTriggerUpload: () => void;
   onTriggerCreateExcel?: () => void;
   onQuickUploadFiles?: (files: File[]) => Promise<void>;
-  isAdmin: boolean;
-  onRequireAdminPin: (actionName: string, onSuccess: () => void) => void;
-  onCleanImportedEquipments?: () => void;
-  importedEquipmentsCount?: number;
   folders: DocumentFolder[];
   onCreateFolder: (name: string, color?: string, description?: string, parentFolderId?: string | null) => Promise<DocumentFolder | void> | void;
   onUpdateFolder?: (folderId: string, updates: Partial<DocumentFolder>) => Promise<void> | void;
@@ -399,6 +396,7 @@ const PrintableDocumentOverlay: React.FC<{ payload: PrintPayload | null }> = Rea
 export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   documents,
   activeDocId,
+  viewerOpenTick = 0,
   onSelectDocument,
   onUpdateDocument,
   onMoveDocument,
@@ -407,8 +405,6 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   onTriggerUpload,
   onTriggerCreateExcel,
   onQuickUploadFiles,
-  onCleanImportedEquipments,
-  importedEquipmentsCount = 0,
   folders = [],
   onCreateFolder,
   onUpdateFolder,
@@ -418,7 +414,14 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   canDeleteRecords = true
 }) => {
   const { notify, ensureUploadedDocumentLoaded, flushUploadedDocumentKeepalive, selectedTab } = useMaintenance();
+  const [isViewerModalOpen, setIsViewerModalOpen] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (viewerOpenTick > 0) {
+      setIsViewerModalOpen(true);
+    }
+  }, [viewerOpenTick]);
 
   // Folder modals
   const [isNewFolderModalOpen, setIsNewFolderModalOpen] = useState(false);
@@ -808,6 +811,14 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     }
     return snap;
   }, [onUpdateDocument, persistDocSnapshotToDb, captureLiveWorkbookSnapshot]);
+
+  const handleCloseViewerModal = useCallback(async () => {
+    if (isDirtyRef.current || autosaveTimerRef.current) {
+      await flushPendingAutosave();
+    }
+    setIsFullscreen(false);
+    setIsViewerModalOpen(false);
+  }, [flushPendingAutosave]);
 
   const flushOnLeaveKeepalive = useCallback(() => {
     if (autosaveTimerRef.current) {
@@ -1427,7 +1438,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       onDragOver={(e) => { e.preventDefault(); setIsDraggingFiles(true); }}
       onDragLeave={() => setIsDraggingFiles(false)}
       onDrop={handleDropFiles}
-      className={`space-y-4 ${isFullscreen ? 'fixed inset-0 z-[2100] bg-slate-100 p-4 sm:p-6 overflow-auto flex flex-col' : ''} ${
+      className={`space-y-4 ${
         isDraggingFiles ? 'ring-2 ring-emerald-500 rounded-2xl' : ''
       }`}
     >
@@ -1440,33 +1451,19 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <h3 className="text-sm font-bold text-slate-900">
-                Archivero de Carpetas y Editor Excel In-App
+                Archivero de Carpetas y Visor Interno
               </h3>
               <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 tabular-nums">
                 {documents.length} {documents.length === 1 ? 'archivo' : 'archivos'} • PostgreSQL
               </span>
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              Sube archivos Excel, PDF, Word, imágenes o cualquier documento. Edición Excel idéntica con autoguardado instantáneo.
+              Sube archivos Excel, PDF, Word, imágenes o cualquier documento. Haz clic en cualquier archivo para abrirlo dentro de la aplicación.
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {canDeleteRecords && importedEquipmentsCount > 0 && onCleanImportedEquipments && (
-            <button
-              type="button"
-              onClick={() => {
-                if (window.confirm(`¿Deseas eliminar los ${importedEquipmentsCount} equipos importados de Excel y restaurar el Parque de Bombas?`)) {
-                  onCleanImportedEquipments();
-                }
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5 text-amber-600" />
-              <span>Limpiar {importedEquipmentsCount} equipos</span>
-            </button>
-          )}
 
           {canDeleteRecords && documents.length > 0 && onClearAllDocuments && (
             <button
@@ -1902,7 +1899,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       )}
 
       {/* Files Grid in Current Directory */}
-      {!isFullscreen && currentFolderDocuments.length > 0 && (
+      {currentFolderDocuments.length > 0 && (
         <div className="bg-white rounded-2xl p-4 border border-slate-200 space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
             <div className="flex items-center gap-2">
@@ -1912,24 +1909,25 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
               </h4>
             </div>
             <span className="text-[11px] text-slate-500">
-              Haz clic en un archivo para editarlo o previsualizarlo al instante
+              Haz clic en cualquier archivo para abrirlo y editarlo dentro de la aplicación
             </span>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
             {currentFolderDocuments.map((doc) => {
-              const isSelected = currentDoc?.id === doc.id;
+              const isSelected = isViewerModalOpen && currentDoc?.id === doc.id;
               const vType = getDocVisualType(doc);
               return (
                 <div
                   key={doc.id}
                   onClick={() => {
                     onSelectDocument(doc.id);
+                    setIsViewerModalOpen(true);
                   }}
                   className={`p-3.5 rounded-xl border transition-all cursor-pointer flex flex-col justify-between gap-2.5 ${
                     isSelected
                       ? 'bg-emerald-50/60 border-emerald-500 ring-1 ring-emerald-500/30'
-                      : 'bg-slate-50/70 border-slate-200 hover:border-slate-300 hover:bg-white'
+                      : 'bg-slate-50/70 border-slate-200 hover:border-emerald-300 hover:bg-white'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
@@ -2124,11 +2122,60 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         </div>
       )}
 
-      {/* Main High-Fidelity Document Studio / Viewer */}
-      {currentDoc ? (
-        <div className={`bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col ${isFullscreen ? 'flex-1 min-h-0' : ''}`}>
-          {/* Document Header Bar */}
-          <div className="p-3.5 sm:p-4 border-b border-slate-200 bg-slate-50/70 flex flex-col xl:flex-row xl:items-center justify-between gap-3 shrink-0">
+      {/* Empty State when folder has no files */}
+      {currentFolderDocuments.length === 0 && (
+        <div className="bg-white rounded-2xl p-10 border border-slate-200 text-center space-y-4">
+          <div className="w-14 h-14 rounded-2xl bg-emerald-50 text-emerald-600 border border-emerald-200 flex items-center justify-center mx-auto">
+            <FileSpreadsheet className="w-7 h-7" />
+          </div>
+          <div className="max-w-md mx-auto">
+            <h3 className="text-base font-bold text-slate-900">
+              {activeFolder ? `Carpeta "${activeFolder.name}" vacía` : 'Sube o crea archivos aquí'}
+            </h3>
+            <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
+              Arrastra tus archivos Excel (.xlsx, .xls, .csv), PDF, Word, imágenes o manuales técnicos. Se guardan permanentemente en PostgreSQL con formato original y autoguardado al instante.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={onTriggerUpload}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors cursor-pointer"
+            >
+              <Upload className="w-4 h-4" />
+              <span>Subir Archivo desde Computador</span>
+            </button>
+            {onTriggerCreateExcel && (
+              <button
+                type="button"
+                onClick={onTriggerCreateExcel}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-colors cursor-pointer"
+              >
+                <FilePlus2 className="w-4 h-4 text-emerald-400" />
+                <span>Crear Nuevo Excel</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Main High-Fidelity Document Studio / Viewer Modal */}
+      {isViewerModalOpen && currentDoc && (
+        <div
+          onClick={() => { void handleCloseViewerModal(); }}
+          className="fixed inset-0 z-[2150] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-2 sm:p-5"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`bg-white border border-slate-200 shadow-2xl overflow-hidden flex flex-col ${
+              isFullscreen
+                ? 'w-full h-full rounded-none sm:rounded-2xl'
+                : 'w-full max-w-7xl max-h-[92vh] rounded-2xl'
+            }`}
+          >
+            {/* Document Header Bar */}
+            <div className="p-3.5 sm:p-4 border-b border-slate-200 bg-slate-50/70 flex flex-col xl:flex-row xl:items-center justify-between gap-3 shrink-0">
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
                 <h4 className="text-sm font-bold text-slate-900 truncate">{currentDoc.name}</h4>
@@ -2226,6 +2273,16 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
               >
                 {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
               </button>
+
+              <button
+                type="button"
+                onClick={() => { void handleCloseViewerModal(); }}
+                title="Cerrar visor interno"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-slate-700 hover:text-rose-700 hover:bg-rose-50 border border-slate-200 hover:border-rose-200 bg-white text-xs font-bold cursor-pointer transition-colors"
+              >
+                <X className="w-4 h-4" />
+                <span className="hidden sm:inline">Cerrar</span>
+              </button>
             </div>
           </div>
 
@@ -2236,7 +2293,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
               onInputCapture={handleEditorInputCapture}
               onBlurCapture={handleEditorBlurCapture}
               className={`w-full relative z-0 isolate overflow-hidden bg-white excel-precision-scroll ${
-                isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[660px]'
+                isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[460px]'
               }`}
             >
               {!isHydratingDoc && workbookSessionKey && workbookSeedSheets.length > 0 ? (
@@ -2256,7 +2313,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
               )}
             </div>
           ) : currentVisualType === 'pdf' && previewBlobUrl ? (
-            <div className={`w-full bg-slate-100 excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[660px]'}`}>
+            <div className={`w-full bg-slate-100 excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[75vh] min-h-[480px]'}`}>
               <object
                 data={previewBlobUrl}
                 type="application/pdf"
@@ -2271,7 +2328,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
               </object>
             </div>
           ) : currentVisualType === 'image' && previewBlobUrl ? (
-            <div className={`w-full bg-slate-950/5 flex items-center justify-center p-4 overflow-auto excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[560px]'}`}>
+            <div className={`w-full bg-slate-950/5 flex items-center justify-center p-4 overflow-auto excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[440px]'}`}>
               <img
                 src={previewBlobUrl}
                 alt={currentDoc.name}
@@ -2279,7 +2336,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
               />
             </div>
           ) : currentVisualType === 'word' ? (
-            <div className={`w-full bg-slate-50 overflow-auto p-6 excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[660px]'}`}>
+            <div className={`w-full bg-slate-50 overflow-auto p-6 excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[460px]'}`}>
               {isHydratingDoc || isDecodingPreview ? (
                 <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
                   <Loader2 className="w-5 h-5 animate-spin text-emerald-600" />
@@ -2297,7 +2354,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
               )}
             </div>
           ) : currentVisualType === 'text' ? (
-            <div className={`w-full bg-slate-900 text-slate-100 overflow-auto p-5 excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[620px]'}`}>
+            <div className={`w-full bg-slate-900 text-slate-100 overflow-auto p-5 excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[460px]'}`}>
               {isHydratingDoc ? (
                 <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-300">
                   <Loader2 className="w-5 h-5 animate-spin text-emerald-400" />
@@ -2333,41 +2390,6 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
               </button>
             </div>
           )}
-        </div>
-      ) : (
-        /* Empty State */
-        <div className="bg-white rounded-2xl p-10 border border-slate-200 text-center space-y-4">
-          <div className="w-14 h-14 rounded-2xl bg-emerald-50 text-emerald-600 border border-emerald-200 flex items-center justify-center mx-auto">
-            <FileSpreadsheet className="w-7 h-7" />
-          </div>
-          <div className="max-w-md mx-auto">
-            <h3 className="text-base font-bold text-slate-900">
-              {activeFolder ? `Carpeta "${activeFolder.name}" vacía` : 'Sube o crea archivos aquí'}
-            </h3>
-            <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
-              Arrastra tus archivos Excel (.xlsx, .xls, .csv), PDF, Word, imágenes o manuales técnicos. Se guardan permanentemente en PostgreSQL con formato original y autoguardado al instante.
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
-            <button
-              type="button"
-              onClick={onTriggerUpload}
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors cursor-pointer"
-            >
-              <Upload className="w-4 h-4" />
-              <span>Subir Archivo desde Computador</span>
-            </button>
-            {onTriggerCreateExcel && (
-              <button
-                type="button"
-                onClick={onTriggerCreateExcel}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-colors cursor-pointer"
-              >
-                <FilePlus2 className="w-4 h-4 text-emerald-400" />
-                <span>Crear Nuevo Excel</span>
-              </button>
-            )}
           </div>
         </div>
       )}

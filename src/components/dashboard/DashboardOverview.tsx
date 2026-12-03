@@ -27,26 +27,21 @@ import {
 
 interface DashboardOverviewProps {
   onStartRound: () => void;
-  onNewPumpInspection: (equipmentId?: string) => void;
 }
 
 export const DashboardOverview: React.FC<DashboardOverviewProps> = ({ 
-  onStartRound, 
-  onNewPumpInspection 
+  onStartRound
 }) => {
   const { 
-    equipments, 
     rounds, 
     activeRound, 
     inProgressRounds,
-    workOrders, 
-    pumpInspections, 
+    tasks,
+    requests,
     incidents,
     setSelectedTab,
     setIsIncidentModalOpen,
-    isCloudSynced,
     settings,
-    currentUser,
     isSectionAllowed,
     roundTemplate,
     isAdmin,
@@ -54,8 +49,8 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
   } = useMaintenance();
 
   const isRondasAllowed = isSectionAllowed('rondas');
-  const isBombasAllowed = isSectionAllowed('bombas');
-  const isPreventivoAllowed = isSectionAllowed('preventivo');
+  const isTareasAllowed = isSectionAllowed('tareas');
+  const isSolicitudesAllowed = isSectionAllowed('solicitudes');
   const isIncidenciasAllowed = isSectionAllowed('incidencias');
 
   // Inspección modal en vivo para el administrador en el módulo principal
@@ -68,27 +63,22 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
   }, [inspectingRoundId, rounds, inProgressRounds]);
 
   // Statistics calculation
-  const totalEquipments = equipments.length;
-  const operationalEquipments = equipments.filter(e => e.status === 'operativo').length;
-  const alertEquipments = equipments.filter(e => e.status === 'alerta').length;
-  const outOfServiceEquipments = equipments.filter(e => e.status === 'fuera_servicio').length;
+  const allTasks = tasks || [];
+  const activeTasks = allTasks.filter(t => t.status !== 'completada' && t.status !== 'cancelada');
+  const urgentTasks = activeTasks.filter(t => t.priority === 'urgente' || t.priority === 'alta');
+  const completedTasks = allTasks.filter(t => t.status === 'completada');
 
   const today = new Date().toISOString().split('T')[0];
   const todayRound = rounds.find(r => r.date === today);
 
-  const pendingWorkOrders = workOrders.filter(o => o.status === 'pendiente' || o.status === 'por_vencer');
-  const overdueWorkOrders = workOrders.filter(o => o.status === 'vencido');
-  const completedWorkOrders = workOrders.filter(o => o.status === 'completado');
+  const allRequests = requests || [];
+  const pendingRequests = allRequests.filter(r => r.status === 'pendiente' || r.status === 'en_proceso');
+  const urgentRequests = pendingRequests.filter(r => r.priority === 'urgente' || r.priority === 'alta');
+  const resolvedRequests = allRequests.filter(r => r.status === 'resuelto');
 
   // Count active incidents in real time
   const activeIncidents = incidents.filter(i => i.status !== 'solucionado');
   const urgentIncidents = incidents.filter(i => i.severity === 'urgente' && i.status !== 'solucionado');
-
-  // Latest critical equipment for quick metrics
-  const boosterPump1 = equipments.find(e => e.tag === 'BOM-PRES-01');
-  const acsBoiler = equipments.find(e => e.tag === 'CAL-ACS-01');
-  const fireJockey = equipments.find(e => e.tag === 'BOM-INC-JOK');
-  const poolPump = equipments.find(e => e.tag === 'BOM-PISC-01');
 
   // Latest readings from latest round or default
   const latestRound = rounds[0];
@@ -140,25 +130,25 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
               </button>
             )}
 
-            {isBombasAllowed && (
+            {isTareasAllowed && (
               <button
-                id="btn-quick-pump-insp"
-                onClick={() => onNewPumpInspection()}
+                id="btn-quick-tasks"
+                onClick={() => setSelectedTab('tareas')}
                 className="flex-1 sm:flex-initial inline-flex items-center justify-center space-x-2 px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold rounded-xl border border-slate-700 transition-all transform active:scale-95"
               >
-                <Gauge className="w-4 h-4 text-cyan-400" />
-                <span>Revisar Bomba</span>
+                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                <span>Ver Tareas</span>
               </button>
             )}
 
-            {isPreventivoAllowed && (
+            {isSolicitudesAllowed && (
               <button
-                id="btn-quick-preventive"
-                onClick={() => setSelectedTab('preventivo')}
+                id="btn-quick-requests"
+                onClick={() => setSelectedTab('solicitudes')}
                 className="flex-1 sm:flex-initial inline-flex items-center justify-center space-x-2 px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold rounded-xl border border-slate-700 transition-all transform active:scale-95"
               >
-                <CalendarCheck className="w-4 h-4 text-emerald-400" />
-                <span>Ver Preventivos</span>
+                <CalendarCheck className="w-4 h-4 text-amber-400" />
+                <span>Ver Solicitudes</span>
               </button>
             )}
           </div>
@@ -273,40 +263,34 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
       {/* 4 Summary Stat Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         
-        {/* Card 1: Equipment Status */}
+        {/* Card 1: Tareas Operativas */}
         <div 
-          onClick={() => setSelectedTab('bombas')}
+          onClick={() => setSelectedTab('tareas')}
           className="bg-white rounded-2xl p-5 border border-slate-200/90 shadow-xs hover:border-blue-300 transition-all cursor-pointer group"
         >
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Parque de Bombas & Equipos</span>
+            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Tareas Operativas</span>
             <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center group-hover:scale-105 transition-transform">
               <Cpu className="w-5 h-5" />
             </div>
           </div>
           <div className="mt-3 flex items-baseline space-x-2">
-            {!isInitialSyncDone && totalEquipments === 0 ? (
+            {!isInitialSyncDone && allTasks.length === 0 ? (
               <span className="h-8 w-16 rounded-lg bg-slate-200 animate-pulse inline-block" />
             ) : (
-              <span className="text-3xl font-extrabold text-slate-900">{totalEquipments}</span>
+              <span className="text-3xl font-extrabold text-slate-900">{activeTasks.length}</span>
             )}
-            <span className="text-xs text-slate-500">unidades registradas</span>
+            <span className="text-xs text-slate-500">tareas activas</span>
           </div>
           <div className="mt-3 flex items-center space-x-2 text-xs">
             <span className="inline-flex items-center text-emerald-700 font-medium">
               <span className="w-2 h-2 rounded-full bg-emerald-500 mr-1.5" />
-              {!isInitialSyncDone && totalEquipments === 0 ? '—' : `${operationalEquipments} OK`}
+              {!isInitialSyncDone && allTasks.length === 0 ? '—' : `${completedTasks.length} completadas`}
             </span>
-            {alertEquipments > 0 && (
+            {urgentTasks.length > 0 && (
               <span className="inline-flex items-center text-amber-700 font-medium ml-2">
                 <span className="w-2 h-2 rounded-full bg-amber-500 mr-1.5" />
-                {alertEquipments} en Alerta
-              </span>
-            )}
-            {outOfServiceEquipments > 0 && (
-              <span className="inline-flex items-center text-rose-700 font-medium ml-2">
-                <span className="w-2 h-2 rounded-full bg-rose-500 mr-1.5" />
-                {outOfServiceEquipments} Parado
+                {urgentTasks.length} prioritarias
               </span>
             )}
           </div>
@@ -375,58 +359,59 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
             </div>
           </div>
         ) : (
-          /* When user is NOT configured for rondas, show general technical reliability */
+          /* When user is NOT configured for rondas, show general task completion */
           <div 
-            className="bg-white rounded-2xl p-5 border border-slate-200/90 shadow-xs"
+            onClick={() => setSelectedTab('tareas')}
+            className="bg-white rounded-2xl p-5 border border-slate-200/90 shadow-xs cursor-pointer hover:border-blue-300 transition-all"
           >
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Disponibilidad Técnica</span>
+              <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Cumplimiento Operativo</span>
               <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
                 <ShieldCheck className="w-5 h-5" />
               </div>
             </div>
             <div className="mt-3 flex items-baseline space-x-2">
               <span className="text-xl font-bold text-slate-900">
-                {totalEquipments > 0 ? `${Math.round((operationalEquipments / totalEquipments) * 100)}%` : '100%'}
+                {allTasks.length > 0 ? `${Math.round((completedTasks.length / allTasks.length) * 100)}%` : '100%'}
               </span>
-              <span className="text-xs text-slate-500">operatividad global</span>
+              <span className="text-xs text-slate-500">avance de tareas</span>
             </div>
             <div className="mt-3 flex items-center justify-between text-xs text-slate-500">
               <span className="text-emerald-600 font-semibold flex items-center">
                 <CheckCircle2 className="w-3.5 h-3.5 mr-1 text-emerald-500" />
-                {operationalEquipments} de {totalEquipments} activos
+                {completedTasks.length} de {allTasks.length} tareas
               </span>
             </div>
           </div>
         )}
 
-        {/* Card 3: Preventives & Work Orders */}
+        {/* Card 3: Solicitudes de Servicio */}
         <div 
-          onClick={() => setSelectedTab('preventivo')}
+          onClick={() => setSelectedTab('solicitudes')}
           className="bg-white rounded-2xl p-5 border border-slate-200/90 shadow-xs hover:border-blue-300 transition-all cursor-pointer group"
         >
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Órdenes Preventivas</span>
+            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Solicitudes de Servicio</span>
             <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center group-hover:scale-105 transition-transform">
               <CalendarCheck className="w-5 h-5" />
             </div>
           </div>
           <div className="mt-3 flex items-baseline space-x-2">
-            {!isInitialSyncDone && workOrders.length === 0 ? (
+            {!isInitialSyncDone && allRequests.length === 0 ? (
               <span className="h-8 w-14 rounded-lg bg-slate-200 animate-pulse inline-block" />
             ) : (
-              <span className="text-3xl font-extrabold text-slate-900">{pendingWorkOrders.length}</span>
+              <span className="text-3xl font-extrabold text-slate-900">{pendingRequests.length}</span>
             )}
-            <span className="text-xs text-slate-500">OTs en cola</span>
+            <span className="text-xs text-slate-500">activas en cola</span>
           </div>
           <div className="mt-3 flex items-center space-x-3 text-xs">
             <span className="text-emerald-700 font-medium">
-              {!isInitialSyncDone && workOrders.length === 0 ? '—' : `${completedWorkOrders.length} completadas`}
+              {!isInitialSyncDone && allRequests.length === 0 ? '—' : `${resolvedRequests.length} resueltas`}
             </span>
-            {overdueWorkOrders.length > 0 ? (
-              <span className="text-rose-600 font-semibold">{overdueWorkOrders.length} vencidas</span>
+            {urgentRequests.length > 0 ? (
+              <span className="text-rose-600 font-semibold">{urgentRequests.length} prioritarias</span>
             ) : (
-              <span className="text-slate-400">0 vencidas</span>
+              <span className="text-slate-400">0 urgentes</span>
             )}
           </div>
         </div>
@@ -703,118 +688,125 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
         </div>
       </div>
 
-      {/* Two-Column Details: Critical Pumps Status & Recent Activities */}
+      {/* Two-Column Details: Recent Tasks & Active Service Requests */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         
-        {/* Left: Quick Equipment Health Watchlist */}
+        {/* Left: Tareas Operativas Recientes */}
         <div className="bg-white rounded-2xl p-6 border border-slate-200/90 shadow-xs">
           <div className="flex items-center justify-between mb-4">
             <div>
-              <h3 className="text-base font-bold text-slate-900">Estado de Bombas Principales</h3>
-              <p className="text-xs text-slate-500">Chequeo técnico rápido de las bombas del hotel</p>
+              <h3 className="text-base font-bold text-slate-900">Tareas Operativas Pendientes</h3>
+              <p className="text-xs text-slate-500">Seguimiento rápido de asignaciones al personal técnico</p>
             </div>
             <button 
-              onClick={() => setSelectedTab('bombas')}
+              onClick={() => setSelectedTab('tareas')}
               className="text-xs font-semibold text-blue-600 hover:text-blue-700"
             >
-              Ver todas ({equipments.length})
+              Ver todas ({allTasks.length})
             </button>
           </div>
 
           <div className="space-y-3">
-            {equipments.length === 0 ? (
+            {activeTasks.length === 0 ? (
               <div className="text-center py-8 text-slate-400 text-xs">
-                No hay equipos registrados actualmente en el inventario.
+                No hay tareas pendientes en este momento.
               </div>
             ) : (
-              equipments.slice(0, 5).map(eq => (
-              <div 
-                key={eq.id}
-                className="flex items-center justify-between p-3 rounded-xl bg-slate-50/70 border border-slate-200/80 hover:bg-slate-50 transition-colors"
-              >
-                <div className="flex items-center space-x-3 min-w-0">
-                  <div className={`w-3 h-3 rounded-full shrink-0 ${
-                    eq.status === 'operativo' ? 'bg-emerald-500' :
-                    eq.status === 'alerta' ? 'bg-amber-500 ring-2 ring-amber-200' :
-                    'bg-rose-500'
-                  }`} />
-                  <div className="truncate">
-                    <div className="flex items-center space-x-2">
-                      <span className="text-xs font-mono font-bold text-slate-900">{eq.tag}</span>
-                      <span className="text-xs text-slate-600 truncate">{eq.name}</span>
-                    </div>
-                    <p className="text-[11px] text-slate-400 truncate">{eq.area} • {eq.powerHp} HP • {eq.brand}</p>
-                  </div>
-                </div>
-
-                <div className="flex items-center space-x-2 shrink-0 ml-3">
-                  <button
-                    onClick={() => onNewPumpInspection(eq.id)}
-                    className="px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-white hover:bg-slate-100 rounded-lg border border-slate-200 shadow-2xs transition-colors"
+              activeTasks.slice(0, 5).map(task => {
+                const assigneeLabel = Array.isArray(task.assignedToNames) && task.assignedToNames.length > 0
+                  ? task.assignedToNames.join(', ')
+                  : (task.assignedToName || 'Todo el equipo (General)');
+                return (
+                  <div 
+                    key={task.id}
+                    onClick={() => setSelectedTab('tareas')}
+                    className="flex items-center justify-between p-3 rounded-xl bg-slate-50/70 border border-slate-200/80 hover:bg-slate-50 transition-colors cursor-pointer"
                   >
-                    Revisar
-                  </button>
-                </div>
-              </div>
-            )))}
+                    <div className="flex items-center space-x-3 min-w-0">
+                      <div className={`w-3 h-3 rounded-full shrink-0 ${
+                        task.priority === 'urgente' ? 'bg-rose-500 ring-2 ring-rose-200' :
+                        task.priority === 'alta' ? 'bg-amber-500' :
+                        'bg-blue-500'
+                      }`} />
+                      <div className="truncate">
+                        <div className="flex items-center space-x-2">
+                          <span className="text-xs font-bold text-slate-900 truncate">{task.title}</span>
+                        </div>
+                        <p className="text-[11px] text-slate-400 truncate">
+                          {task.area || 'Hotel General'} • 👤 {assigneeLabel}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center space-x-2 shrink-0 ml-3">
+                      <span className={`px-2 py-0.5 text-[10px] font-bold rounded-full uppercase ${
+                        task.status === 'en_progreso' ? 'bg-blue-100 text-blue-800' : 'bg-amber-100 text-amber-800'
+                      }`}>
+                        {task.status === 'en_progreso' ? 'En curso' : 'Pendiente'}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })
+            )}
           </div>
         </div>
 
-        {/* Right: Upcoming Preventive Orders & History */}
+        {/* Right: Active Service Requests */}
         <div className="bg-white rounded-2xl p-6 border border-slate-200/90 shadow-xs">
           <div className="flex items-center justify-between mb-4">
             <div>
-              <h3 className="text-base font-bold text-slate-900">Mantenimiento Preventivo Pendiente</h3>
-              <p className="text-xs text-slate-500">Órdenes de trabajo técnicas programadas</p>
+              <h3 className="text-base font-bold text-slate-900">Solicitudes de Servicio Activas</h3>
+              <p className="text-xs text-slate-500">Requerimientos recientes de áreas y habitaciones</p>
             </div>
             <button 
-              onClick={() => setSelectedTab('preventivo')}
+              onClick={() => setSelectedTab('solicitudes')}
               className="text-xs font-semibold text-blue-600 hover:text-blue-700"
             >
-              Gestionar OTs
+              Gestionar ({allRequests.length})
             </button>
           </div>
 
           <div className="space-y-3">
-            {pendingWorkOrders.length === 0 ? (
+            {pendingRequests.length === 0 ? (
               <div className="text-center py-8 text-slate-400 text-xs">
-                No hay órdenes preventivas pendientes en este momento.
+                No hay solicitudes pendientes en este momento.
               </div>
             ) : (
-              pendingWorkOrders.slice(0, 4).map(order => (
+              pendingRequests.slice(0, 4).map(req => (
                 <div 
-                  key={order.id}
+                  key={req.id}
                   className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60 hover:bg-slate-50 transition-colors"
                 >
                   <div className="flex items-start justify-between">
-                    <div>
+                    <div className="min-w-0 pr-2">
                       <div className="flex items-center space-x-2">
-                        <span className="text-xs font-mono font-bold text-blue-700">{order.equipmentTag}</span>
-                        <span className="text-xs font-medium text-slate-900">{order.title}</span>
+                        <span className="text-xs font-bold text-blue-700">{req.location || 'General'}</span>
+                        <span className="text-xs font-medium text-slate-900 truncate">{req.title}</span>
                       </div>
-                      <p className="text-[11px] text-slate-500 mt-0.5">
-                        Programada: {order.scheduledDate} • Asignado: {order.technicianAssigned}
+                      <p className="text-[11px] text-slate-500 mt-0.5 truncate">
+                        Solicitó: {req.requestedBy} • Asignado: {req.assignedTo || 'Sin asignar'}
                       </p>
                     </div>
 
-                    <span className={`px-2 py-0.5 text-[10px] font-bold rounded-full uppercase tracking-wider ${
-                      order.status === 'por_vencer' 
-                        ? 'bg-amber-100 text-amber-800' 
-                        : 'bg-blue-100 text-blue-800'
+                    <span className={`px-2 py-0.5 text-[10px] font-bold rounded-full uppercase tracking-wider shrink-0 ${
+                      req.status === 'en_proceso' 
+                        ? 'bg-blue-100 text-blue-800' 
+                        : 'bg-amber-100 text-amber-800'
                     }`}>
-                      {order.status === 'por_vencer' ? 'Próximo' : 'Pendiente'}
+                      {req.status === 'en_proceso' ? 'En Proceso' : 'Pendiente'}
                     </span>
                   </div>
 
                   <div className="mt-2.5 flex items-center justify-between pt-2 border-t border-slate-200/60 text-xs">
-                    <span className="text-slate-500 text-[11px]">
-                      {order.stepsCompleted.filter(s => s.completed).length} de {order.stepsCompleted.length} tareas realizadas
+                    <span className="text-slate-500 text-[11px] truncate max-w-[65%]">
+                      {req.description || 'Sin descripción adicional'}
                     </span>
                     <button
-                      onClick={() => setSelectedTab('preventivo')}
-                      className="text-blue-600 hover:text-blue-700 font-semibold text-[11px] flex items-center space-x-0.5"
+                      onClick={() => setSelectedTab('solicitudes')}
+                      className="text-blue-600 hover:text-blue-700 font-semibold text-[11px] flex items-center space-x-0.5 shrink-0"
                     >
-                      <span>Completar OT</span>
+                      <span>Abrir</span>
                       <ArrowRight className="w-3 h-3" />
                     </button>
                   </div>

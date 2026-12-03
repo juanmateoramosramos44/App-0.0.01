@@ -13,16 +13,13 @@ import { NotificationPermissionBanner } from './components/notifications/Notific
 import { PWAAutoPrompt } from './components/common/PWAAutoPrompt';
 
 const DailyRoundsView = lazy(() => import('./components/rondas/DailyRoundsView').then(m => ({ default: m.DailyRoundsView })));
-const EquipmentAndPumpsView = lazy(() => import('./components/equipos/EquipmentAndPumpsView').then(m => ({ default: m.EquipmentAndPumpsView })));
 const EquipmentResumeView = lazy(() => import('./components/hojasvida/EquipmentResumeView').then(m => ({ default: m.EquipmentResumeView })));
 const IncidentsLiveView = lazy(() => import('./components/incidencias/IncidentsLiveView').then(m => ({ default: m.IncidentsLiveView })));
-const PreventiveView = lazy(() => import('./components/preventivo/PreventiveView').then(m => ({ default: m.PreventiveView })));
 const RequestsView = lazy(() => import('./components/solicitudes/RequestsView').then(m => ({ default: m.RequestsView })));
 const TasksView = lazy(() => import('./components/tareas/TasksView').then(m => ({ default: m.TasksView })));
 const SettingsView = lazy(() => import('./components/configuracion/SettingsView').then(m => ({ default: m.SettingsView })));
 const UsersView = lazy(() => import('./components/usuarios/UsersView').then(m => ({ default: m.UsersView })));
 const TechnicianSchedulesView = lazy(() => import('./components/horarios/TechnicianSchedulesView').then(m => ({ default: m.TechnicianSchedulesView })));
-const CronogramaView = lazy(() => import('./components/cronograma/CronogramaView').then(m => ({ default: m.CronogramaView })));
 const MetersView = lazy(() => import('./components/contadores/MetersView').then(m => ({ default: m.MetersView })));
 const BitacoraTecnicaView = lazy(() => import('./components/bitacora/BitacoraTecnicaView').then(m => ({ default: m.BitacoraTecnicaView })));
 
@@ -31,13 +28,10 @@ const VALID_TAB_IDS = [
   'rondas',
   'bitacora',
   'contadores',
-  'bombas',
   'hojas_vida',
   'incidencias',
-  'preventivo',
   'solicitudes',
   'tareas',
-  'cronograma',
   'horarios',
   'usuarios',
   'configuraciones'
@@ -47,13 +41,10 @@ const MODULE_PRELOADERS: Record<string, () => Promise<unknown>> = {
   rondas: () => import('./components/rondas/DailyRoundsView'),
   bitacora: () => import('./components/bitacora/BitacoraTecnicaView'),
   contadores: () => import('./components/contadores/MetersView'),
-  bombas: () => import('./components/equipos/EquipmentAndPumpsView'),
   hojas_vida: () => import('./components/hojasvida/EquipmentResumeView'),
   incidencias: () => import('./components/incidencias/IncidentsLiveView'),
-  preventivo: () => import('./components/preventivo/PreventiveView'),
   solicitudes: () => import('./components/solicitudes/RequestsView'),
   tareas: () => import('./components/tareas/TasksView'),
-  cronograma: () => import('./components/cronograma/CronogramaView'),
   horarios: () => import('./components/horarios/TechnicianSchedulesView'),
   usuarios: () => import('./components/usuarios/UsersView'),
   configuraciones: () => import('./components/configuracion/SettingsView')
@@ -69,7 +60,6 @@ function AppContent() {
     hasNewAppVersion, 
     reloadAppForUpdate
   } = useMaintenance();
-  const [preselectedEquipmentId, setPreselectedEquipmentId] = useState<string | null>(null);
   const [isReloading, setIsReloading] = useState<boolean>(false);
 
   const effectiveTab = VALID_TAB_IDS.includes(selectedTab as any) && isSectionAllowed(selectedTab)
@@ -127,13 +117,6 @@ function AppContent() {
 
   const handleStartRoundFromDashboard = () => {
     setSelectedTab('rondas');
-  };
-
-  const handleNewPumpInspectionFromDashboard = (eqId?: string) => {
-    if (eqId) {
-      setPreselectedEquipmentId(eqId);
-    }
-    setSelectedTab('bombas');
   };
 
   return (
@@ -195,7 +178,6 @@ function AppContent() {
               <div className={effectiveTab === 'dashboard' ? 'block' : 'hidden'}>
                 <DashboardOverview 
                   onStartRound={handleStartRoundFromDashboard}
-                  onNewPumpInspection={handleNewPumpInspectionFromDashboard}
                 />
               </div>
             )}
@@ -218,15 +200,6 @@ function AppContent() {
               </div>
             )}
 
-            {(effectiveTab === 'bombas' || visitedTabs['bombas']) && isSectionAllowed('bombas') && (
-              <div className={effectiveTab === 'bombas' ? 'block' : 'hidden'}>
-                <EquipmentAndPumpsView 
-                  preselectedEquipmentId={preselectedEquipmentId}
-                  onClearPreselection={() => setPreselectedEquipmentId(null)}
-                />
-              </div>
-            )}
-
             {(effectiveTab === 'hojas_vida' || visitedTabs['hojas_vida']) && isSectionAllowed('hojas_vida') && (
               <div className={effectiveTab === 'hojas_vida' ? 'block' : 'hidden'}>
                 <EquipmentResumeView />
@@ -239,12 +212,6 @@ function AppContent() {
               </div>
             )}
 
-            {(effectiveTab === 'preventivo' || visitedTabs['preventivo']) && isSectionAllowed('preventivo') && (
-              <div className={effectiveTab === 'preventivo' ? 'block' : 'hidden'}>
-                <PreventiveView />
-              </div>
-            )}
-
             {(effectiveTab === 'solicitudes' || visitedTabs['solicitudes']) && isSectionAllowed('solicitudes') && (
               <div className={effectiveTab === 'solicitudes' ? 'block' : 'hidden'}>
                 <RequestsView />
@@ -254,12 +221,6 @@ function AppContent() {
             {(effectiveTab === 'tareas' || visitedTabs['tareas']) && isSectionAllowed('tareas') && (
               <div className={effectiveTab === 'tareas' ? 'block' : 'hidden'}>
                 <TasksView />
-              </div>
-            )}
-
-            {(effectiveTab === 'cronograma' || visitedTabs['cronograma']) && isSectionAllowed('cronograma') && (
-              <div className={effectiveTab === 'cronograma' ? 'block' : 'hidden'}>
-                <CronogramaView />
               </div>
             )}
 
@@ -296,9 +257,9 @@ function AppContent() {
           <div className="flex items-center space-x-4 text-slate-500">
             <span>Rondas Técnicas Diarias</span>
             <span>•</span>
-            <span>Supervisión de Bombas & Calderas</span>
+            <span>Control de Medidores</span>
             <span>•</span>
-            <span>Gestión Preventiva</span>
+            <span>Tareas & Solicitudes</span>
           </div>
         </div>
       </footer>

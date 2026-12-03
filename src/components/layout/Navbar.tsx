@@ -48,13 +48,10 @@ export const Navbar: React.FC = () => {
     activeRound,
     inProgressRounds,
     notification,
-    workOrders,
-    equipments,
     incidents,
     requests,
     tasks,
     schedules,
-    cronogramas,
     bitacora,
     users,
     dbSyncStatus,
@@ -112,7 +109,11 @@ export const Navbar: React.FC = () => {
         if (!activeDisplayUser) return true;
         const currentName = (activeDisplayUser.displayName || activeDisplayUser.name || '').toLowerCase().trim();
         const assignedName = (t.assignedToName || '').toLowerCase().trim();
+        const assignedIdsArr = Array.isArray(t.assignedToIds) ? t.assignedToIds : [];
+        const assignedNamesArr = Array.isArray(t.assignedToNames) ? t.assignedToNames.map(n => String(n || '').toLowerCase().trim()) : [];
         const isAssigned = (t.assignedToId && t.assignedToId === activeDisplayUser.id) ||
+                           assignedIdsArr.includes(activeDisplayUser.id) ||
+                           (currentName && assignedNamesArr.some(n => n === currentName || n.includes(currentName) || currentName.includes(n))) ||
                            (currentName && assignedName && (assignedName === currentName || assignedName.includes(currentName) || currentName.includes(assignedName))) ||
                            (t.createdById && t.createdById === activeDisplayUser.id);
         return isAssigned;
@@ -161,7 +162,6 @@ export const Navbar: React.FC = () => {
   };
 
   const currentShift = getShift();
-  const pendingOrdersCount = workOrders.filter(w => w.status !== 'completado').length;
   const pendingIncidentsCount = incidents.filter(w => w.status !== 'solucionado').length;
 
   const navigateTo = (tab: any) => {
@@ -213,15 +213,6 @@ export const Navbar: React.FC = () => {
       badgeColor: 'bg-cyan-500/30 text-cyan-200'
     },
     {
-      id: 'bombas',
-      label: 'Equipos & Bombas',
-      drawerLabel: 'Equipos & Bombas',
-      icon: Layers,
-      badge: equipments.length > 0 ? equipments.length : null,
-      color: 'text-indigo-400',
-      badgeColor: 'bg-slate-800 text-slate-400'
-    },
-    {
       id: 'hojas_vida',
       label: 'Hojas de Vida',
       drawerLabel: 'Hoja de Vida de Equipos',
@@ -241,15 +232,6 @@ export const Navbar: React.FC = () => {
       activeColor: 'bg-rose-600 text-white'
     },
     {
-      id: 'preventivo',
-      label: 'Preventivo',
-      drawerLabel: 'Mantenimiento Preventivo',
-      icon: CalendarCheck,
-      badge: pendingOrdersCount > 0 ? `${pendingOrdersCount} OTs` : null,
-      color: 'text-emerald-400',
-      badgeColor: 'bg-blue-500/30 text-blue-200'
-    },
-    {
       id: 'solicitudes',
       label: 'Solicitudes',
       drawerLabel: 'Solicitudes y Servicios',
@@ -266,15 +248,6 @@ export const Navbar: React.FC = () => {
       badge: pendingTasksCount > 0 ? `${pendingTasksCount} pend` : null,
       color: 'text-emerald-400',
       badgeColor: 'bg-emerald-500/30 text-emerald-200'
-    },
-    {
-      id: 'cronograma',
-      label: 'Cronogramas',
-      drawerLabel: 'Cronogramas Maestros',
-      icon: CalendarRange,
-      badge: (cronogramas && cronogramas.length > 0) ? `${cronogramas.length}` : null,
-      color: 'text-indigo-400',
-      badgeColor: 'bg-indigo-500/30 text-indigo-200'
     },
     {
       id: 'horarios',

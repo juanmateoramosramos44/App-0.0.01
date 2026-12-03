@@ -34,14 +34,13 @@ export const ReportIncidentModal: React.FC = () => {
     isIncidentModalOpen, 
     setIsIncidentModalOpen, 
     reportIncident, 
-    equipments, 
     settings,
     notify 
   } = useMaintenance();
 
   const [title, setTitle] = useState('');
   const [area, setArea] = useState(HOTEL_AREAS[0]);
-  const [equipmentId, setEquipmentId] = useState('');
+  const [equipmentRef, setEquipmentRef] = useState('');
   const [severity, setSeverity] = useState<'baja' | 'media' | 'alta' | 'urgente'>('media');
   const [description, setDescription] = useState('');
   const [photoUrl, setPhotoUrl] = useState('');
@@ -106,15 +105,13 @@ export const ReportIncidentModal: React.FC = () => {
     }
 
     setIsSubmitting(true);
-    const selectedEq = equipments.find(eq => eq.id === equipmentId);
 
     try {
       await reportIncident({
         title: title.trim(),
         description: description.trim(),
         area,
-        equipmentId: equipmentId || undefined,
-        equipmentTag: selectedEq ? selectedEq.tag : undefined,
+        equipmentTag: equipmentRef.trim() || undefined,
         severity,
         status: 'pendiente',
         registeredBy: reportedBy,
@@ -124,7 +121,7 @@ export const ReportIncidentModal: React.FC = () => {
       // Reset and close
       setTitle('');
       setDescription('');
-      setEquipmentId('');
+      setEquipmentRef('');
       setPhotoUrl('');
       setSeverity('media');
       setIsIncidentModalOpen(false);
@@ -208,19 +205,15 @@ export const ReportIncidentModal: React.FC = () => {
             </div>
 
             <div>
-              <CustomSelect
-                label="Equipo Asociado (Opcional)"
-                value={equipmentId}
-                onChange={(val) => setEquipmentId(val)}
-                options={[
-                  { value: '', label: 'Ninguno / Instalación General', color: 'slate' },
-                  ...equipments.map(eq => ({
-                    value: eq.id,
-                    label: `${eq.tag} - ${eq.name}`,
-                    description: eq.area,
-                    color: 'blue'
-                  }))
-                ]}
+              <label className="block font-semibold text-slate-700 mb-1">
+                Equipo o Punto de Referencia (Opcional)
+              </label>
+              <input
+                type="text"
+                placeholder="Ej. Caldera 1, Chiller Azotea, Hab. 304..."
+                value={equipmentRef}
+                onChange={(e) => setEquipmentRef(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-300 focus:ring-2 focus:ring-rose-500 focus:outline-none text-slate-900 text-xs"
               />
             </div>
           </div>

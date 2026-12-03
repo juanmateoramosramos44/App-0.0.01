@@ -3,126 +3,15 @@ export type NavigationTab =
   | 'rondas' 
   | 'bitacora'
   | 'contadores'
-  | 'bombas' 
   | 'hojas_vida' 
   | 'incidencias' 
-  | 'preventivo' 
   | 'solicitudes'
   | 'tareas'
-  | 'cronograma'
   | 'usuarios'
   | 'configuraciones'
   | 'horarios';
 
 export type RoleMode = 'tecnico' | 'admin';
-
-export type PumpCategory = 
-  | 'bomba_presion'      // Grupo de presión potable
-  | 'bomba_impulsion'    // Bomba de impulsión / elevación de agua
-  | 'bomba_acs'          // Recirculación agua caliente sanitaria
-  | 'bomba_piscina'      // Filtrado y recirculación alberca/jacuzzi
-  | 'bomba_achique'      // Fosas sépticas y cárcamos de sótano
-  | 'bomba_incendio'     // Sistema contra incendios (jockey / principal)
-  | 'bomba_chiller'      // Agua helada climatización
-  | 'caldera'            // Generador de calor / vapor
-  | 'chiller'            // Unidad enfriadora central
-  | 'condensador'        // Unidad condensadora / Condensador
-  | 'generador'          // Grupo electrógeno de emergencia
-  | 'subestacion'        // Subestación eléctrica / Transformador
-  | 'tanque_agua'        // Tanque de agua potable / Reserva / Cisterna
-  | 'combustible'        // Tanques de combustible / Diésel / ACPM
-  | 'bateria'            // Banco de baterías / UPS / Sistemas de respaldo
-  | 'sauna_cold_plunge'   // Sauna / Cold Plunge / Zona Húmeda / Spa
-  | 'otro';
-
-export type EquipmentStatus = 'operativo' | 'alerta' | 'fuera_servicio' | 'en_mantenimiento';
-
-export interface OperationalLimits {
-  minPressurePsi?: number;
-  maxPressurePsi?: number;
-  maxBearingTempC?: number;
-  maxAmperageL1?: number;
-  maxAmperageL2?: number;
-  maxAmperageL3?: number;
-  maxVibrationMmS?: number;
-}
-
-export interface Equipment {
-  id: string;
-  tag: string; // e.g., "BOM-PRES-01"
-  name: string;
-  category: PumpCategory;
-  area: string; // e.g., "Sótano 2 - Cuarto de Bombas Principal"
-  locationDetails: string;
-  brand: string;
-  model: string;
-  serialNumber: string;
-  powerHp: number;
-  powerKw?: number;
-  flowGpm?: number;
-  voltage: string; // e.g. "380V / 3F / 60Hz"
-  nominalAmps: number;
-  nominalPressurePsi: number;
-  suctionDiameterInches?: string;
-  dischargeDiameterInches?: string;
-  installationDate: string;
-  status: EquipmentStatus;
-  currentHours: number;
-  limits: OperationalLimits;
-  lastInspectionDate?: string;
-  lastPreventiveDate?: string;
-  nextPreventiveDate?: string;
-  notes?: string;
-  // Campos técnicos extendidos para Hoja de Vida
-  supplier?: string;
-  assetNumber?: string;
-  criticality?: 'alta' | 'media' | 'baja';
-  lubricationType?: string;
-  rpm?: number;
-  ipRating?: string;
-  warrantyExpiry?: string;
-  recommendedSpares?: string[];
-  maintenanceResponsible?: string;
-}
-
-export type InspectionCondition = 'optimo' | 'observacion' | 'critico';
-
-export interface PumpInspection {
-  id: string;
-  equipmentId: string;
-  equipmentTag: string;
-  equipmentName: string;
-  date: string; // YYYY-MM-DD HH:mm
-  technicianName: string;
-  
-  // Hidráulico
-  suctionPressurePsi: number;
-  dischargePressurePsi: number;
-  differentialPressurePsi: number;
-  flowEstimateGpm?: number;
-  
-  // Eléctrico
-  ampL1: number;
-  ampL2: number;
-  ampL3: number;
-  voltageMeasure: number;
-  currentUnbalancePercent: number; // calculated
-  
-  // Mecánico & Térmico
-  motorTempC: number;
-  pumpBearingTempC: number;
-  vibrationMmS: number;
-  mechanicalSealStatus: 'sin_goteo' | 'goteo_normal' | 'fuga_excesiva';
-  noiseLevel: 'normal' | 'leve_zumbido' | 'cavitacion' | 'golpeteo_fuerte';
-  couplingStatus: 'alineado' | 'desalineado_leve' | 'desgaste';
-  
-  // Operacional
-  hourMeter: number;
-  valvesCondition: 'correctas' | 'bloqueadas' | 'fugas';
-  overallCondition: InspectionCondition;
-  findings: string;
-  correctiveActionsNeeded?: string;
-}
 
 export type RoundShift = 'manana' | 'tarde' | 'noche';
 
@@ -263,57 +152,6 @@ export interface DailyRound {
   photoCount?: number;
 }
 
-export type PreventiveFrequency = 
-  | 'diario' 
-  | 'semanal' 
-  | 'quincenal' 
-  | 'mensual' 
-  | 'trimestral' 
-  | 'semestral' 
-  | 'anual';
-
-export interface PreventiveStep {
-  id: string;
-  description: string;
-  completed: boolean;
-  technicalNote?: string;
-}
-
-export interface PreventivePlan {
-  id: string;
-  equipmentId: string;
-  equipmentTag: string;
-  equipmentName: string;
-  title: string;
-  frequency: PreventiveFrequency;
-  estimatedMinutes: number;
-  steps: PreventiveStep[];
-  requiredMaterials: string[];
-  safetyInstructions: string[];
-  lastExecutedDate?: string;
-  nextDueDate: string; // YYYY-MM-DD
-  active: boolean;
-}
-
-export interface PreventiveWorkOrder {
-  id: string;
-  planId: string;
-  equipmentId: string;
-  equipmentTag: string;
-  equipmentName: string;
-  title: string;
-  frequency: PreventiveFrequency;
-  scheduledDate: string;
-  executionDate?: string;
-  status: 'pendiente' | 'por_vencer' | 'vencido' | 'en_ejecucion' | 'completado';
-  technicianAssigned: string;
-  technicianNotes?: string;
-  stepsCompleted: { id: string; description: string; completed: boolean }[];
-  usedMaterials: string[];
-  durationMinutes?: number;
-  approvedByAdmin?: boolean;
-}
-
 export interface HotelInfo {
   hotelName: string;
   propertyCode: string;
@@ -353,6 +191,7 @@ export interface UserPermissions {
   canEditSettings: boolean;
   canDeleteRecords: boolean;
   canManageUsers: boolean;
+  notificaciones_activas?: boolean; // Control maestro desde PostgreSQL para habilitar/deshabilitar notificaciones Push
   canStartRounds?: boolean;        // Permiso para iniciar/ejecutar nuevas rondas (botón Iniciar Nueva Ronda)
   notifyRoundInProgress?: boolean; // Permiso para recibir notificaciones cuando un compañero inicia o realiza una ronda
   notifyRounds?: boolean;          // Recibir notificaciones de Rondas
@@ -373,6 +212,7 @@ export interface User {
   permissions: UserPermissions;
   status: UserStatus;
   visibleSections: string[];
+  notificaciones_activas?: boolean;
   canStartRounds?: boolean;
   notifyRoundInProgress?: boolean;
   notifyRounds?: boolean;
@@ -515,7 +355,9 @@ export interface MaintenanceTask {
   title: string;
   description: string;
   assignedToId?: string;
+  assignedToIds?: string[];
   assignedToName: string;
+  assignedToNames?: string[];
   assignedToDepartment?: string;
   createdById: string;
   createdByName: string;
@@ -555,7 +397,7 @@ export interface AuditLogEntry {
   id: string;
   timestamp: string;
   type: AuditEventType;
-  entity: 'tasks' | 'workOrders' | 'incidents' | 'requests' | 'rounds' | 'equipments' | 'settings' | 'system';
+  entity: 'tasks' | 'incidents' | 'requests' | 'rounds' | 'settings' | 'system';
   entityId?: string;
   action: string;
   details: string;
@@ -613,63 +455,6 @@ export interface BulkScheduleParams {
   pattern: '6x1' | '5x2' | 'rotativo_3turnos' | 'fijo_manana' | 'fijo_tarde' | 'fijo_noche' | 'fijo_diurno';
   assignedAreas?: string[];
   overwriteExisting?: boolean;
-}
-
-export type CronogramaCategory = 
-  | 'mantenimiento_preventivo' 
-  | 'correctivo_mayor' 
-  | 'parada_tecnica' 
-  | 'auditoria_certificacion' 
-  | 'infraestructura_mejoras' 
-  | 'limpieza_desinfeccion' 
-  | 'seguridad_brigada' 
-  | 'otro';
-
-export type CronogramaStatus = 'planificado' | 'en_ejecucion' | 'pausado' | 'completado' | 'cancelado';
-export type CronogramaPriority = 'baja' | 'media' | 'alta' | 'critica';
-
-export interface CronogramaMilestone {
-  id: string;
-  title: string;
-  description?: string;
-  startDate: string; // YYYY-MM-DD
-  endDate: string;   // YYYY-MM-DD
-  assignedToName?: string;
-  assignedToId?: string;
-  equipmentTag?: string;
-  equipmentId?: string;
-  status: 'pendiente' | 'en_progreso' | 'completado' | 'atrasado';
-  progress: number; // 0 - 100
-  notes?: string;
-  budgetEstimated?: number;
-  budgetActual?: number;
-}
-
-export interface Cronograma {
-  id: string;
-  title: string;
-  description: string;
-  category: CronogramaCategory;
-  area: string;
-  startDate: string; // YYYY-MM-DD
-  endDate: string;   // YYYY-MM-DD
-  year: number;
-  month?: number;    // 1 - 12
-  status: CronogramaStatus;
-  priority: CronogramaPriority;
-  leaderName: string;
-  leaderId?: string;
-  leaderEmail?: string;
-  budgetEstimated?: number;
-  budgetActual?: number;
-  currency?: string; // 'COP' | 'USD'
-  milestones: CronogramaMilestone[];
-  tags?: string[];
-  completionPercentage?: number; // 0 - 100
-  createdAt: string;
-  updatedAt: string;
-  createdById?: string;
-  createdByName?: string;
 }
 
 export type MeterType = 'agua' | 'energia' | 'gas' | 'otro';

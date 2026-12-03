@@ -271,20 +271,49 @@ self.addEventListener('sync', (event) => {
   }
 });
 
+function sanitizeSwRelativeUrl(rawUrl, fallbackTaskId) {
+  let candidate = typeof rawUrl === 'string' ? rawUrl.trim() : '/';
+  if (!candidate.startsWith('/') || candidate.startsWith('//')) {
+    candidate = '/';
+  }
+  try {
+    const parsed = new URL(candidate, self.location.origin);
+    if (parsed.origin !== self.location.origin) {
+      return '/';
+    }
+    if (fallbackTaskId && !parsed.searchParams.get('taskId')) {
+      if (!parsed.searchParams.get('tab')) {
+        parsed.searchParams.set('tab', 'tareas');
+      }
+      parsed.searchParams.set('taskId', String(fallbackTaskId));
+    }
+    return parsed.pathname + parsed.search;
+  } catch (e) {
+    return '/';
+  }
+}
+
 // Manejador del click en la notificación
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl = (event.notification.data && event.notification.data.url) ? event.notification.data.url : '/';
+  const rawData = event.notification.data || {};
+  const nestedData = (rawData.data && typeof rawData.data === 'object') ? rawData.data : {};
+  const fallbackTaskId = rawData.taskId || nestedData.taskId || (String(rawData.url || '').includes('tab=tareas') ? nestedData.id : null) || null;
+  const targetUrl = sanitizeSwRelativeUrl(rawData.url || nestedData.url || '/', fallbackTaskId);
+  let resolvedTaskId = fallbackTaskId;
+  try {
+    const parsedTarget = new URL(targetUrl, self.location.origin);
+    if (parsedTarget.searchParams.get('taskId')) {
+      resolvedTaskId = parsedTarget.searchParams.get('taskId');
+    }
+  } catch (e) {}
 
   event.waitUntil(
     clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
       for (let i = 0; i < clientList.length; i++) {
         const client = clientList[i];
         if ('focus' in client) {
-          if (client.navigate && targetUrl && targetUrl !== '/') {
-            client.navigate(targetUrl).catch(() => {});
-          }
-          client.postMessage({ type: 'NAVIGATE_TAB', url: targetUrl });
+          client.postMessage({ type: 'NAVIGATE_TAB', url: targetUrl, taskId: resolvedTaskId || null });
           return client.focus();
         }
       }

@@ -25,7 +25,6 @@ import {
 } from 'lucide-react';
 import { CustomSelect } from '../common/CustomSelect';
 import { SelectorStyle } from '../common/ListSelectorShowcaseModal';
-import { EquipmentManagementPanel } from './EquipmentManagementPanel';
 import { AuditLogPanel } from './AuditLogPanel';
 
 export const SettingsView: React.FC = () => {
@@ -381,9 +380,6 @@ export const SettingsView: React.FC = () => {
           </div>
         </div>
       </div>
-
-      {/* GESTIÓN E INVENTARIO DE EQUIPOS Y MAQUINARIA */}
-      <EquipmentManagementPanel />
 
       {/* PANEL DE AUDITORÍA & TRAZABILIDAD DEL SISTEMA */}
       <AuditLogPanel />
@@ -777,7 +773,7 @@ export const SettingsView: React.FC = () => {
               Copias de Seguridad (Exportación e Importación)
             </h4>
             <p className="text-[11px] text-slate-500">
-              Descargue un archivo JSON con todos los equipos, rondas pasadas, mediciones de bombas y órdenes preventivas para auditorías hoteleras.
+              Descargue un archivo JSON con todas las rondas pasadas, tareas, solicitudes y registros operativos para auditorías hoteleras.
             </p>
 
             <div className="flex flex-wrap gap-2.5">

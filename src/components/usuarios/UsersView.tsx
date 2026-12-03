@@ -45,13 +45,10 @@ const AVAILABLE_MODULES = [
   { id: 'rondas', label: 'Rondas Diarias', icon: Clock, desc: 'Toma de lecturas e inspecciones' },
   { id: 'bitacora', label: 'Bitácora Técnica', icon: BookOpen, desc: 'Registro operativo de novedades, trabajos y entregas de turno' },
   { id: 'contadores', label: 'Lectura de Contadores', icon: Gauge, desc: 'Control de agua, energía eléctrica y gas' },
-  { id: 'bombas', label: 'Equipos & Bombas', icon: Layers, desc: 'Inventario y bitácora técnica' },
-  { id: 'hojas_vida', label: 'Hojas de Vida', icon: FileSpreadsheet, desc: 'Historial y documentación' },
+  { id: 'hojas_vida', label: 'Hojas de Vida', icon: FileSpreadsheet, desc: 'Archivero de carpetas, Excel y documentación técnica' },
   { id: 'incidencias', label: 'Inconvenientes en Vivo', icon: AlertTriangle, desc: 'Reportes y alertas inmediatas' },
-  { id: 'preventivo', label: 'Mantenimiento Preventivo', icon: CalendarCheck, desc: 'Planes y órdenes de trabajo' },
   { id: 'solicitudes', label: 'Solicitudes', icon: ClipboardList, desc: 'Solicitudes y reportes de servicios del hotel' },
   { id: 'tareas', label: 'Tareas para compañeros', icon: CheckSquare, desc: 'Gestión y asignación de tareas operativas' },
-  { id: 'cronograma', label: 'Cronogramas Maestros', icon: CalendarRange, desc: 'Planificación anual, proyectos y paradas técnicas' },
   { id: 'horarios', label: 'Horarios & Turnos Técnicos', icon: Calendar, desc: 'Turnos, cuadrantes y horarios del personal' },
   { id: 'usuarios', label: 'Creación de usuarios', icon: Users, desc: 'Gestión y creación de personal' },
   { id: 'configuraciones', label: 'Configuraciones & Ajustes', icon: Settings, desc: 'Ajustes del sistema y umbrales' },
@@ -76,14 +73,16 @@ export const UsersView: React.FC = () => {
   const [formRole, setFormRole] = useState<UserRole>('técnico');
   const [formDepartment, setFormDepartment] = useState('');
   const [formSections, setFormSections] = useState<string[]>([
-    'dashboard', 'rondas', 'bombas', 'hojas_vida', 'incidencias', 'preventivo'
+    'dashboard', 'rondas', 'hojas_vida', 'incidencias', 'solicitudes', 'tareas'
   ]);
+  const [formNotifyActive, setFormNotifyActive] = useState<boolean>(true);
   const [formPermissions, setFormPermissions] = useState<UserPermissions>({
     canEditSettings: false,
     canDeleteRecords: false,
     canManageUsers: false,
     canStartRounds: true,
-    notifyRoundInProgress: false
+    notifyRoundInProgress: false,
+    notificaciones_activas: true
   });
   const [formStatus, setFormStatus] = useState<'active' | 'inactive'>('active');
   const [formError, setFormError] = useState('');
@@ -106,7 +105,8 @@ export const UsersView: React.FC = () => {
     setShowPasswordModal(false);
     setFormRole('técnico');
     setFormDepartment('');
-    setFormSections(['dashboard', 'rondas', 'bombas', 'hojas_vida', 'incidencias', 'preventivo']);
+    setFormSections(['dashboard', 'rondas', 'hojas_vida', 'incidencias', 'solicitudes', 'tareas']);
+    setFormNotifyActive(true);
     setFormPermissions({
       canEditSettings: false,
       canDeleteRecords: false,
@@ -116,7 +116,8 @@ export const UsersView: React.FC = () => {
       notifyRounds: false,
       notifyRequests: true,
       notifyTasks: true,
-      notifyIncidents: true
+      notifyIncidents: true,
+      notificaciones_activas: true
     });
     setFormStatus('active');
     setFormError('');
@@ -132,22 +133,25 @@ export const UsersView: React.FC = () => {
     setFormRole(user.role);
     setFormDepartment(user.department || '');
 
-    // Normalize any legacy section IDs in visibleSections
+    const validIdsSet = new Set(AVAILABLE_MODULES.map(m => m.id));
     const rawSections = user.visibleSections || (user.role === 'admin'
       ? AVAILABLE_MODULES.map(m => m.id)
       : user.role === 'housekeeping'
         ? ['dashboard', 'rondas', 'incidencias']
-        : ['dashboard', 'rondas', 'bombas', 'hojas_vida', 'incidencias', 'preventivo']);
+        : ['dashboard', 'rondas', 'hojas_vida', 'incidencias', 'solicitudes', 'tareas']);
 
     const normalizedSections = Array.from(new Set(rawSections.map(s => {
-      if (s === 'equipos') return 'bombas';
-      if (s === 'preventivos') return 'preventivo';
       if (s === 'hojasvida') return 'hojas_vida';
       if (s === 'ajustes' || s === 'settings') return 'configuraciones';
       return s;
-    })));
+    }))).filter(s => validIdsSet.has(s));
+
+    const isMasterNotifyOn = user.notificaciones_activas !== undefined
+      ? user.notificaciones_activas !== false
+      : user.permissions?.notificaciones_activas !== false;
 
     setFormSections(normalizedSections);
+    setFormNotifyActive(isMasterNotifyOn);
     setFormPermissions({
       canEditSettings: !!user.permissions?.canEditSettings,
       canDeleteRecords: !!user.permissions?.canDeleteRecords,
@@ -169,7 +173,8 @@ export const UsersView: React.FC = () => {
         : (user.notifyTasks !== undefined ? !!user.notifyTasks : true),
       notifyIncidents: user.permissions?.notifyIncidents !== undefined
         ? !!user.permissions.notifyIncidents
-        : (user.notifyIncidents !== undefined ? !!user.notifyIncidents : true)
+        : (user.notifyIncidents !== undefined ? !!user.notifyIncidents : true),
+      notificaciones_activas: isMasterNotifyOn
     });
     setFormStatus(user.status);
     setFormError('');
@@ -178,6 +183,7 @@ export const UsersView: React.FC = () => {
 
   const handleRoleChange = (role: UserRole) => {
     setFormRole(role);
+    setFormNotifyActive(true);
     if (role === 'admin') {
       setFormSections(AVAILABLE_MODULES.map(m => m.id));
       setFormPermissions({
@@ -189,10 +195,11 @@ export const UsersView: React.FC = () => {
         notifyRounds: true,
         notifyRequests: true,
         notifyTasks: true,
-        notifyIncidents: true
+        notifyIncidents: true,
+        notificaciones_activas: true
       });
     } else if (role === 'técnico') {
-      setFormSections(['dashboard', 'rondas', 'bitacora', 'bombas', 'hojas_vida', 'incidencias', 'preventivo', 'solicitudes', 'tareas', 'horarios', 'cronograma']);
+      setFormSections(['dashboard', 'rondas', 'bitacora', 'contadores', 'hojas_vida', 'incidencias', 'solicitudes', 'tareas', 'horarios']);
       setFormPermissions({
         canEditSettings: false,
         canDeleteRecords: false,
@@ -202,7 +209,8 @@ export const UsersView: React.FC = () => {
         notifyRounds: false,
         notifyRequests: true,
         notifyTasks: true,
-        notifyIncidents: true
+        notifyIncidents: true,
+        notificaciones_activas: true
       });
     } else if (role === 'housekeeping') {
       setFormSections(['dashboard', 'rondas', 'incidencias', 'solicitudes', 'tareas']);
@@ -215,10 +223,11 @@ export const UsersView: React.FC = () => {
         notifyRounds: false,
         notifyRequests: true,
         notifyTasks: true,
-        notifyIncidents: true
+        notifyIncidents: true,
+        notificaciones_activas: true
       });
     } else {
-      setFormSections(['dashboard', 'rondas', 'bombas', 'hojas_vida', 'incidencias', 'solicitudes', 'tareas']);
+      setFormSections(['dashboard', 'rondas', 'hojas_vida', 'incidencias', 'solicitudes', 'tareas']);
       setFormPermissions({
         canEditSettings: false,
         canDeleteRecords: false,
@@ -228,7 +237,8 @@ export const UsersView: React.FC = () => {
         notifyRounds: false,
         notifyRequests: true,
         notifyTasks: true,
-        notifyIncidents: true
+        notifyIncidents: true,
+        notificaciones_activas: true
       });
     }
   };
@@ -294,7 +304,8 @@ export const UsersView: React.FC = () => {
       notifyRounds: formPermissions.notifyRounds !== undefined ? Boolean(formPermissions.notifyRounds) : (formRole === 'admin'),
       notifyRequests: formPermissions.notifyRequests !== undefined ? Boolean(formPermissions.notifyRequests) : true,
       notifyTasks: formPermissions.notifyTasks !== undefined ? Boolean(formPermissions.notifyTasks) : true,
-      notifyIncidents: formPermissions.notifyIncidents !== undefined ? Boolean(formPermissions.notifyIncidents) : true
+      notifyIncidents: formPermissions.notifyIncidents !== undefined ? Boolean(formPermissions.notifyIncidents) : true,
+      notificaciones_activas: Boolean(formNotifyActive)
     };
 
     const finalSections = [...formSections];
@@ -317,6 +328,7 @@ export const UsersView: React.FC = () => {
           notifyRequests: finalPermissions.notifyRequests,
           notifyTasks: finalPermissions.notifyTasks,
           notifyIncidents: finalPermissions.notifyIncidents,
+          notificaciones_activas: Boolean(formNotifyActive),
           status: formStatus
         } as any);
       } else {
@@ -336,6 +348,7 @@ export const UsersView: React.FC = () => {
           notifyRequests: finalPermissions.notifyRequests,
           notifyTasks: finalPermissions.notifyTasks,
           notifyIncidents: finalPermissions.notifyIncidents,
+          notificaciones_activas: Boolean(formNotifyActive),
           status: formStatus
         } as any;
 
@@ -726,6 +739,16 @@ export const UsersView: React.FC = () => {
                       {(user.permissions?.canStartRounds !== undefined ? !!user.permissions.canStartRounds : (user.canStartRounds !== undefined ? !!user.canStartRounds : (user.role === 'técnico' || (user.role === 'admin' && user.id !== 'usr-1790639954575-671'))))
                         ? '+ Iniciar Ronda' 
                         : 'Solo Ver'}
+                    </span>
+                    <span 
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                        (user.notificaciones_activas !== false && user.permissions?.notificaciones_activas !== false)
+                          ? 'bg-sky-50 text-sky-700 border border-sky-200' 
+                          : 'bg-rose-50 text-rose-700 border border-rose-200'
+                      }`}
+                      title="Interruptor Maestro de Notificaciones Push"
+                    >
+                      {(user.notificaciones_activas !== false && user.permissions?.notificaciones_activas !== false) ? 'Push ON' : 'Push OFF'}
                     </span>
                     <span 
                       className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
@@ -1141,15 +1164,46 @@ export const UsersView: React.FC = () => {
 
                 {/* Configuración de Notificaciones del Sistema (Push) */}
                 <div className="pt-3 border-t border-slate-100 space-y-3">
-                  <label className="text-xs font-bold text-slate-800 uppercase flex items-center space-x-1.5">
-                    <Bell className="w-3.5 h-3.5 text-blue-500" />
-                    <span>Canales de Notificaciones Push Activas</span>
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-bold text-slate-800 uppercase flex items-center space-x-1.5">
+                      <Bell className="w-3.5 h-3.5 text-blue-500" />
+                      <span>Canales de Notificaciones Push Activas</span>
+                    </label>
+                  </div>
+
+                  {/* Interruptor Maestro Push (notificaciones_activas) */}
+                  <div
+                    onClick={() => setFormNotifyActive(v => !v)}
+                    className={`p-3.5 rounded-2xl border transition-all cursor-pointer flex items-center justify-between gap-3 ${
+                      formNotifyActive
+                        ? 'bg-sky-50 border-sky-300 ring-1 ring-sky-400/20'
+                        : 'bg-rose-50/70 border-rose-200'
+                    }`}
+                  >
+                    <div>
+                      <p className="text-xs font-extrabold text-slate-900">
+                        Notificaciones Push Habilitadas (Interruptor Maestro)
+                      </p>
+                      <p className="text-[10px] text-slate-600 mt-0.5">
+                        {formNotifyActive
+                          ? 'El usuario recibirá notificaciones Push según los canales habilitados abajo.'
+                          : 'Desactivado globalmente: el servidor omitirá envíos Push a este usuario.'}
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={formNotifyActive}
+                      onChange={(e) => setFormNotifyActive(e.target.checked)}
+                      onClick={(e) => e.stopPropagation()}
+                      className="rounded text-sky-600 focus:ring-sky-500 w-5 h-5 cursor-pointer shrink-0"
+                    />
+                  </div>
+
                   <p className="text-[11px] text-slate-500">
                     Selecciona qué alertas deseas enviar directamente al teléfono o dispositivo de este usuario:
                   </p>
                   
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div className={`grid grid-cols-1 md:grid-cols-2 gap-3 ${!formNotifyActive ? 'opacity-50 pointer-events-none' : ''}`}>
                     {/* Canal Rondas */}
                     <div 
                       onClick={() => setFormPermissions(prev => ({ ...prev, notifyRounds: !prev.notifyRounds }))}

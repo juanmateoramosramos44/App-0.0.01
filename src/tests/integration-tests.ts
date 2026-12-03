@@ -44,7 +44,6 @@ async function runIntegrationTests() {
     const serverData = await resData.json();
     const hasRequiredCollections = 
       Array.isArray(serverData.rounds) &&
-      Array.isArray(serverData.equipments) &&
       Array.isArray(serverData.incidents) &&
       Array.isArray(serverData.requests) &&
       Array.isArray(serverData.tasks) &&
@@ -52,7 +51,7 @@ async function runIntegrationTests() {
 
     assert(
       resData.status === 200 && hasRequiredCollections,
-      'Endpoint /api/data sincroniza colecciones de Rondas, Equipos, Inconvenientes, Solicitudes, Tareas y Usuarios'
+      'Endpoint /api/data sincroniza colecciones de Rondas, Inconvenientes, Solicitudes, Tareas y Usuarios'
     );
 
     // 1.3 Test de Despacho Push /api/push/send
@@ -113,23 +112,19 @@ async function runIntegrationTests() {
   }
 
   // --------------------------------------------------------------------------
-  // INTEGRATION SUITE 3: Integración de Seguridad y Reglas Firestore
+  // INTEGRATION SUITE 3: Persistencia PostgreSQL
   // --------------------------------------------------------------------------
-  console.log('\n🔒 GRUPO 3: Integración de Seguridad y Reglas de Base de Datos Firestore');
+  console.log('\n🐘 GRUPO 3: Configuración de Backend PostgreSQL');
   {
-    const rulesPath = path.resolve(process.cwd(), 'firestore.rules');
-    const rulesExist = fs.existsSync(rulesPath);
-    let rulesContent = '';
-    if (rulesExist) {
-      rulesContent = fs.readFileSync(rulesPath, 'utf-8');
-    }
-
-    assert(rulesExist, 'Archivo firestore.rules existe y está configurado');
+    const serverPath = path.resolve(process.cwd(), 'server.ts');
+    const serverExists = fs.existsSync(serverPath);
+    const serverContent = serverExists ? fs.readFileSync(serverPath, 'utf-8') : '';
+    assert(serverExists, 'Archivo backend server.ts existe y está configurado');
     assert(
-      rulesContent.includes('match /requests/{reqId}') &&
-      rulesContent.includes('match /tasks/{taskId}') &&
-      rulesContent.includes('match /rounds/{roundId}'),
-      'Reglas de Firestore protegen las colecciones de Solicitudes, Tareas y Rondas'
+      serverContent.includes('app.post(\'/api/tasks\'') &&
+      serverContent.includes('app.post(\'/api/requests\'') &&
+      serverContent.includes('dispatchPushNotificationServer'),
+      'Backend PostgreSQL implementa endpoints transaccionales con disparo Push post-COMMIT'
     );
   }
 

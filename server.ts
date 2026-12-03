@@ -217,11 +217,6 @@ async function initPostgresSchema() {
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
         CREATE INDEX IF NOT EXISTS idx_round_photos_round_id ON round_photos(round_id);
-        CREATE TABLE IF NOT EXISTS equipments (
-          id VARCHAR(255) PRIMARY KEY,
-          data JSONB NOT NULL,
-          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
         CREATE TABLE IF NOT EXISTS incidents (
           id VARCHAR(255) PRIMARY KEY,
           data JSONB NOT NULL,
@@ -238,6 +233,8 @@ async function initPostgresSchema() {
           id VARCHAR(255) PRIMARY KEY,
           data JSONB NOT NULL,
           status VARCHAR(50),
+          assigned_to_ids JSONB DEFAULT '[]'::jsonb,
+          assigned_to_names JSONB DEFAULT '[]'::jsonb,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS schedules (
@@ -253,11 +250,6 @@ async function initPostgresSchema() {
           status VARCHAR(50),
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
-        CREATE TABLE IF NOT EXISTS cronogramas (
-          id VARCHAR(255) PRIMARY KEY,
-          data JSONB NOT NULL,
-          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
         CREATE TABLE IF NOT EXISTS meters (
           id VARCHAR(255) PRIMARY KEY,
           data JSONB NOT NULL,
@@ -269,22 +261,6 @@ async function initPostgresSchema() {
           data JSONB NOT NULL,
           meter_id VARCHAR(255),
           date VARCHAR(50),
-          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS pump_inspections (
-          id VARCHAR(255) PRIMARY KEY,
-          data JSONB NOT NULL,
-          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS preventive_plans (
-          id VARCHAR(255) PRIMARY KEY,
-          data JSONB NOT NULL,
-          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS work_orders (
-          id VARCHAR(255) PRIMARY KEY,
-          data JSONB NOT NULL,
-          status VARCHAR(50),
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS uploaded_documents (
@@ -302,6 +278,14 @@ async function initPostgresSchema() {
           data JSONB NOT NULL,
           email VARCHAR(255),
           role VARCHAR(50),
+          notificaciones_activas BOOLEAN DEFAULT TRUE,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS push_subscriptions (
+          endpoint TEXT PRIMARY KEY,
+          subscription JSONB NOT NULL,
+          user_data JSONB,
+          user_id VARCHAR(255),
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS app_data (
@@ -335,9 +319,55 @@ async function initPostgresSchema() {
         );
       `);
       try {
-        await client.query(`ALTER TABLE document_folders ADD COLUMN IF NOT EXISTS parent_folder_id TEXT;`);
+        await client.query(`
+          DO $$
+          DECLARE r RECORD;
+          BEGIN
+            FOR r IN (
+              SELECT tc.table_schema, tc.table_name, tc.constraint_name
+              FROM information_schema.table_constraints tc
+              JOIN information_schema.constraint_column_usage ccu
+                ON tc.constraint_name = ccu.constraint_name
+               AND tc.constraint_schema = ccu.constraint_schema
+              WHERE tc.constraint_type = 'FOREIGN KEY'
+                AND ccu.table_name IN ('equipments', 'cronogramas', 'pump_inspections', 'preventive_plans', 'work_orders')
+            ) LOOP
+              EXECUTE format('ALTER TABLE %I.%I DROP CONSTRAINT IF EXISTS %I', r.table_schema, r.table_name, r.constraint_name);
+            END LOOP;
+          END $$;
+          DROP TABLE IF EXISTS pump_inspections, work_orders, preventive_plans, cronogramas, equipments;
+        `);
+      } catch (dropErr) {
+        console.warn("[PostgreSQL] Notice dropping removed module tables:", (dropErr as any)?.message || dropErr);
+      }
+      try {
+        await client.query(`
+          ALTER TABLE document_folders ADD COLUMN IF NOT EXISTS parent_folder_id TEXT;
+          ALTER TABLE tasks ADD COLUMN IF NOT EXISTS assigned_to_ids JSONB DEFAULT '[]'::jsonb;
+          ALTER TABLE tasks ADD COLUMN IF NOT EXISTS assigned_to_names JSONB DEFAULT '[]'::jsonb;
+          ALTER TABLE users ADD COLUMN IF NOT EXISTS notificaciones_activas BOOLEAN DEFAULT TRUE;
+          UPDATE tasks
+          SET assigned_to_ids = CASE
+                WHEN jsonb_typeof(data->'assignedToIds') = 'array' THEN data->'assignedToIds'
+                WHEN COALESCE(data->>'assignedToId', '') <> '' THEN jsonb_build_array(data->>'assignedToId')
+                ELSE '[]'::jsonb
+              END,
+              assigned_to_names = CASE
+                WHEN jsonb_typeof(data->'assignedToNames') = 'array' THEN data->'assignedToNames'
+                WHEN COALESCE(data->>'assignedToName', '') <> ''
+                     AND LOWER(data->>'assignedToName') NOT LIKE '%todo el equipo%'
+                     AND LOWER(data->>'assignedToName') NOT LIKE '%sin asignar%'
+                  THEN jsonb_build_array(data->>'assignedToName')
+                ELSE '[]'::jsonb
+              END
+          WHERE (assigned_to_ids IS NULL OR assigned_to_ids = '[]'::jsonb)
+            AND (assigned_to_names IS NULL OR assigned_to_names = '[]'::jsonb);
+          UPDATE users
+          SET notificaciones_activas = COALESCE((data->>'notificaciones_activas')::boolean, TRUE)
+          WHERE notificaciones_activas IS NULL;
+        `);
       } catch (alterErr) {
-        console.warn("[PostgreSQL] Notice ensuring parent_folder_id column:", (alterErr as any)?.message || alterErr);
+        console.warn("[PostgreSQL] Notice ensuring evolved columns:", (alterErr as any)?.message || alterErr);
       }
       pgAvailable = true;
       console.log("[PostgreSQL] All tables verified / created successfully.");
@@ -356,16 +386,11 @@ async function initPostgresSchema() {
 function createEmptyMemoryStore() {
   return {
     rounds: [],
-    equipments: [],
     incidents: [],
     requests: [],
     tasks: [],
-    pumpInspections: [],
-    preventivePlans: [],
-    workOrders: [],
     schedules: [],
     shiftSwaps: [],
-    cronogramas: [],
     bitacora: [],
     meters: [],
     meterReadingsLog: [],
@@ -373,6 +398,7 @@ function createEmptyMemoryStore() {
     uploadedDocuments: [],
     documentFolders: [],
     users: [],
+    pushSubscriptions: [],
     roundTemplate: [],
     deletedIds: [],
     pmsData: {
@@ -630,8 +656,9 @@ function buildInitialSeedData() {
         displayName: 'Juan Mateo Ramos',
         role: 'admin',
         department: 'Mantenimiento e Ingeniería',
-        visibleSections: ['dashboard', 'rondas', 'bombas', 'hojas_vida', 'incidencias', 'preventivo', 'usuarios', 'configuraciones', 'solicitudes', 'tareas'],
+        visibleSections: ['dashboard', 'rondas', 'hojas_vida', 'incidencias', 'usuarios', 'configuraciones', 'solicitudes', 'tareas', 'horarios'],
         permissions: { canEditSettings: true, canDeleteRecords: true, canManageUsers: true, notifyRoundInProgress: true },
+        notificaciones_activas: true,
         status: 'active',
         createdAt: '2026-09-12T16:31:23.226Z'
       },
@@ -641,8 +668,9 @@ function buildInitialSeedData() {
         displayName: 'Ferney Machado',
         role: 'técnico',
         department: 'Mantenimiento e Ingeniería',
-        visibleSections: ['dashboard', 'rondas', 'bombas', 'hojas_vida', 'incidencias', 'preventivo', 'solicitudes', 'tareas'],
+        visibleSections: ['dashboard', 'rondas', 'hojas_vida', 'incidencias', 'solicitudes', 'tareas'],
         permissions: { canEditSettings: false, canDeleteRecords: false, canManageUsers: false, notifyRoundInProgress: false },
+        notificaciones_activas: true,
         status: 'active',
         createdAt: '2026-09-12T16:32:00.000Z'
       },
@@ -652,8 +680,9 @@ function buildInitialSeedData() {
         displayName: 'Carlos Manuel',
         role: 'técnico',
         department: 'Mantenimiento e Ingeniería',
-        visibleSections: ['dashboard', 'rondas', 'bombas', 'hojas_vida', 'incidencias', 'preventivo', 'solicitudes', 'tareas'],
+        visibleSections: ['dashboard', 'rondas', 'hojas_vida', 'incidencias', 'solicitudes', 'tareas'],
         permissions: { canEditSettings: false, canDeleteRecords: false, canManageUsers: false, notifyRoundInProgress: false },
+        notificaciones_activas: true,
         status: 'active',
         createdAt: '2026-09-12T16:33:00.000Z'
       },
@@ -663,8 +692,9 @@ function buildInitialSeedData() {
         displayName: 'Ferney Alonso',
         role: 'técnico',
         department: 'Mantenimiento e Ingeniería',
-        visibleSections: ['dashboard', 'rondas', 'bombas', 'hojas_vida', 'incidencias', 'preventivo', 'solicitudes', 'tareas'],
+        visibleSections: ['dashboard', 'rondas', 'hojas_vida', 'incidencias', 'solicitudes', 'tareas'],
         permissions: { canEditSettings: false, canDeleteRecords: false, canManageUsers: false, notifyRoundInProgress: false },
+        notificaciones_activas: true,
         status: 'active',
         createdAt: '2026-09-12T16:34:00.000Z'
       },
@@ -674,8 +704,9 @@ function buildInitialSeedData() {
         displayName: 'Mauricio',
         role: 'admin',
         department: 'Recepción & Operaciones',
-        visibleSections: ['dashboard', 'rondas', 'bombas', 'hojas_vida', 'incidencias', 'preventivo', 'usuarios', 'configuraciones', 'solicitudes', 'tareas', 'horarios'],
+        visibleSections: ['dashboard', 'rondas', 'hojas_vida', 'incidencias', 'usuarios', 'configuraciones', 'solicitudes', 'tareas', 'horarios'],
         permissions: { canEditSettings: true, canDeleteRecords: false, canManageUsers: false, notifyRoundInProgress: false },
+        notificaciones_activas: true,
         status: 'active',
         createdAt: '2026-09-14T10:00:00.000Z'
       }
@@ -692,9 +723,8 @@ function buildInitialSeedData() {
 async function syncMemoryToPostgresIfEmpty(client: any) {
   try {
     const tablesToCheck = [
-      'rounds', 'users', 'equipments', 'tasks', 'incidents', 'requests', 'meters',
-      'meter_readings_log', 'schedules', 'shift_swaps', 'cronogramas', 'bitacora_tecnica',
-      'pump_inspections', 'preventive_plans', 'work_orders',
+      'rounds', 'users', 'tasks', 'incidents', 'requests', 'meters',
+      'meter_readings_log', 'schedules', 'shift_swaps', 'bitacora_tecnica',
       'uploaded_documents', 'document_folders', 'settings', 'app_data', 'deleted_ids'
     ];
     let totalExistingRecords = 0;
@@ -724,19 +754,14 @@ async function seedPostgresFromData(data: any, client: any) {
   if (!data || typeof data !== 'object') return;
   const collections: Array<{ name: string; items: any[] }> = [
     { name: 'rounds', items: Array.isArray(data.rounds) ? data.rounds : [] },
-    { name: 'equipments', items: Array.isArray(data.equipments) ? data.equipments : [] },
     { name: 'incidents', items: Array.isArray(data.incidents) ? data.incidents : [] },
     { name: 'requests', items: Array.isArray(data.requests) ? data.requests : [] },
     { name: 'tasks', items: Array.isArray(data.tasks) ? data.tasks : [] },
     { name: 'schedules', items: Array.isArray(data.schedules) ? data.schedules : [] },
     { name: 'shift_swaps', items: Array.isArray(data.shiftSwaps) ? data.shiftSwaps : [] },
-    { name: 'cronogramas', items: Array.isArray(data.cronogramas) ? data.cronogramas : [] },
     { name: 'bitacora_tecnica', items: Array.isArray(data.bitacora) ? data.bitacora : [] },
     { name: 'meters', items: Array.isArray(data.meters) ? data.meters : [] },
     { name: 'meter_readings_log', items: Array.isArray(data.meterReadingsLog) ? data.meterReadingsLog : [] },
-    { name: 'pump_inspections', items: Array.isArray(data.pumpInspections) ? data.pumpInspections : [] },
-    { name: 'preventive_plans', items: Array.isArray(data.preventivePlans) ? data.preventivePlans : [] },
-    { name: 'work_orders', items: Array.isArray(data.workOrders) ? data.workOrders : [] },
     { name: 'uploaded_documents', items: Array.isArray(data.uploadedDocuments) ? data.uploadedDocuments : [] },
     { name: 'document_folders', items: Array.isArray(data.documentFolders) ? data.documentFolders : [] },
     { name: 'users', items: Array.isArray(data.users) ? data.users : [] }
@@ -785,19 +810,14 @@ async function loadPostgresIntoMemory(client: any) {
   try {
     const tables = [
       { name: 'rounds', key: 'rounds' },
-      { name: 'equipments', key: 'equipments' },
       { name: 'incidents', key: 'incidents' },
       { name: 'requests', key: 'requests' },
       { name: 'tasks', key: 'tasks' },
       { name: 'schedules', key: 'schedules' },
       { name: 'shift_swaps', key: 'shiftSwaps' },
-      { name: 'cronogramas', key: 'cronogramas' },
       { name: 'bitacora_tecnica', key: 'bitacora' },
       { name: 'meters', key: 'meters' },
       { name: 'meter_readings_log', key: 'meterReadingsLog' },
-      { name: 'pump_inspections', key: 'pumpInspections' },
-      { name: 'preventive_plans', key: 'preventivePlans' },
-      { name: 'work_orders', key: 'workOrders' },
       { name: 'uploaded_documents', key: 'uploadedDocuments' },
       { name: 'document_folders', key: 'documentFolders' },
       { name: 'users', key: 'users' }
@@ -808,7 +828,7 @@ async function loadPostgresIntoMemory(client: any) {
     const delQ = await client.query('SELECT id FROM deleted_ids');
     const deletedSet = new Set<string>((delQ.rows || []).map((r: any) => r.id).filter(Boolean));
 
-    const [tableResults, setQ, tplQ, schedCfgQ] = await Promise.all([
+    const [tableResults, setQ, tplQ, schedCfgQ, subsQ] = await Promise.all([
       Promise.all(
         tables.map(async (t) => ({
           t,
@@ -817,7 +837,8 @@ async function loadPostgresIntoMemory(client: any) {
       ),
       client.query('SELECT data FROM settings WHERE id = $1', ['app_settings']),
       client.query('SELECT data FROM app_data WHERE id = $1', ['round_template']),
-      client.query('SELECT data FROM app_data WHERE id = $1', ['schedule_config'])
+      client.query('SELECT data FROM app_data WHERE id = $1', ['schedule_config']),
+      client.query('SELECT endpoint, subscription, user_data, updated_at FROM push_subscriptions').catch(() => ({ rows: [] }))
     ]);
 
     for (const { t, q } of tableResults) {
@@ -825,6 +846,9 @@ async function loadPostgresIntoMemory(client: any) {
         memoryCache[t.key] = q.rows
           .map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null)
           .filter((d: any) => d && d.id && !deletedSet.has(d.id));
+        if (t.key === 'tasks') {
+          memoryCache[t.key] = memoryCache[t.key].map(normalizeTaskAssigneesServer);
+        }
         for (const item of memoryCache[t.key]) {
           deletedSet.delete(item.id);
         }
@@ -833,6 +857,17 @@ async function loadPostgresIntoMemory(client: any) {
       }
     }
     memoryCache.deletedIds = Array.from(deletedSet);
+
+    if (subsQ && Array.isArray(subsQ.rows)) {
+      memoryCache.pushSubscriptions = subsQ.rows
+        .filter((r: any) => r && r.subscription && r.subscription.endpoint)
+        .map((r: any) => ({
+          ...r.subscription,
+          endpoint: r.endpoint || r.subscription.endpoint,
+          user: r.user_data || null,
+          updatedAt: r.updated_at ? new Date(r.updated_at).getTime() : Date.now()
+        }));
+    }
 
     if (setQ.rows.length > 0) {
       memoryCache.settings = setQ.rows[0].data;
@@ -984,9 +1019,38 @@ function findMatchingCheckpointIndexServer(
   );
 }
 
+function normalizeTaskAssigneesServer(task: any) {
+  if (!task || typeof task !== 'object') return task;
+  const rawIds = Array.isArray(task.assignedToIds)
+    ? task.assignedToIds
+    : (task.assignedToId ? [task.assignedToId] : []);
+  const assignedToIds = Array.from(
+    new Set(rawIds.map((x: any) => String(x || '').trim()).filter(Boolean))
+  );
+
+  const isGeneralPlaceholder = (s: string) => {
+    const low = s.toLowerCase();
+    return !s || low.includes('todo el equipo') || low === 'todos' || low === 'general' || low === 'sin asignar';
+  };
+  const rawNames = Array.isArray(task.assignedToNames)
+    ? task.assignedToNames
+    : (task.assignedToName ? [task.assignedToName] : []);
+  const assignedToNames = Array.from(
+    new Set(rawNames.map((x: any) => String(x || '').trim()).filter((x) => !isGeneralPlaceholder(x)))
+  );
+
+  const next = { ...task };
+  next.assignedToIds = assignedToIds;
+  next.assignedToNames = assignedToNames;
+  next.assignedToId = assignedToIds[0] || '';
+  next.assignedToName = assignedToNames.length > 0 ? assignedToNames.join(', ') : 'Todo el equipo (General)';
+  return next;
+}
+
 async function pgUpsert(table: string, id: string, data: any, clearDeletion: boolean = false): Promise<boolean> {
   if (!pgPool) return true;
-  const payloadJson = JSON.stringify(data);
+  const normalizedData = table === 'tasks' ? normalizeTaskAssigneesServer(data) : data;
+  const payloadJson = JSON.stringify(normalizedData);
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       if (!clearDeletion && table !== 'settings' && table !== 'app_data') {
@@ -996,13 +1060,41 @@ async function pgUpsert(table: string, id: string, data: any, clearDeletion: boo
         }
       }
       if (table === 'document_folders') {
-        const parentFolderId = data && data.parentFolderId ? String(data.parentFolderId) : null;
+        const parentFolderId = normalizedData && normalizedData.parentFolderId ? String(normalizedData.parentFolderId) : null;
         await pgPool.query(
           `INSERT INTO document_folders (id, data, parent_folder_id, updated_at) 
            VALUES ($1, $2, $3, CURRENT_TIMESTAMP) 
            ON CONFLICT (id) 
            DO UPDATE SET data = EXCLUDED.data, parent_folder_id = EXCLUDED.parent_folder_id, updated_at = CURRENT_TIMESTAMP`,
           [id, payloadJson, parentFolderId]
+        );
+      } else if (table === 'tasks') {
+        await pgPool.query(
+          `INSERT INTO tasks (id, data, status, assigned_to_ids, assigned_to_names, updated_at)
+           VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, CURRENT_TIMESTAMP)
+           ON CONFLICT (id)
+           DO UPDATE SET data = EXCLUDED.data, status = EXCLUDED.status, assigned_to_ids = EXCLUDED.assigned_to_ids, assigned_to_names = EXCLUDED.assigned_to_names, updated_at = CURRENT_TIMESTAMP`,
+          [
+            id,
+            payloadJson,
+            normalizedData?.status ? String(normalizedData.status) : 'pendiente',
+            JSON.stringify(normalizedData.assignedToIds || []),
+            JSON.stringify(normalizedData.assignedToNames || [])
+          ]
+        );
+      } else if (table === 'users') {
+        await pgPool.query(
+          `INSERT INTO users (id, data, email, role, notificaciones_activas, updated_at)
+           VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)
+           ON CONFLICT (id)
+           DO UPDATE SET data = EXCLUDED.data, email = EXCLUDED.email, role = EXCLUDED.role, notificaciones_activas = EXCLUDED.notificaciones_activas, updated_at = CURRENT_TIMESTAMP`,
+          [
+            id,
+            payloadJson,
+            normalizedData?.email ? String(normalizedData.email).toLowerCase().trim() : null,
+            normalizedData?.role ? String(normalizedData.role) : 'técnico',
+            normalizedData?.notificaciones_activas !== false
+          ]
         );
       } else {
         await pgPool.query(
@@ -1076,19 +1168,14 @@ async function persistMemoryToPostgres(incoming: any) {
     const deletedSet = await getAuthoritativeDeletedIdsSet();
     const mappings: Array<{ key: string; table: string }> = [
       { key: 'rounds', table: 'rounds' },
-      { key: 'equipments', table: 'equipments' },
       { key: 'incidents', table: 'incidents' },
       { key: 'requests', table: 'requests' },
       { key: 'tasks', table: 'tasks' },
       { key: 'schedules', table: 'schedules' },
       { key: 'shiftSwaps', table: 'shift_swaps' },
-      { key: 'cronogramas', table: 'cronogramas' },
       { key: 'bitacora', table: 'bitacora_tecnica' },
       { key: 'meters', table: 'meters' },
       { key: 'meterReadingsLog', table: 'meter_readings_log' },
-      { key: 'pumpInspections', table: 'pump_inspections' },
-      { key: 'preventivePlans', table: 'preventive_plans' },
-      { key: 'workOrders', table: 'work_orders' },
       { key: 'uploadedDocuments', table: 'uploaded_documents' },
       { key: 'documentFolders', table: 'document_folders' },
       { key: 'users', table: 'users' }
@@ -1159,20 +1246,16 @@ function getCachedData() {
 
     // Guarantee array keys exist even if older data.json omitted them
     if (!Array.isArray(memoryCache.rounds)) memoryCache.rounds = [];
-    if (!Array.isArray(memoryCache.equipments)) memoryCache.equipments = [];
     if (!Array.isArray(memoryCache.incidents)) memoryCache.incidents = [];
     if (!Array.isArray(memoryCache.requests)) memoryCache.requests = [];
     if (!Array.isArray(memoryCache.tasks)) memoryCache.tasks = [];
-    if (!Array.isArray(memoryCache.pumpInspections)) memoryCache.pumpInspections = [];
-    if (!Array.isArray(memoryCache.preventivePlans)) memoryCache.preventivePlans = [];
-    if (!Array.isArray(memoryCache.workOrders)) memoryCache.workOrders = [];
     if (!Array.isArray(memoryCache.uploadedDocuments)) memoryCache.uploadedDocuments = [];
     if (!Array.isArray(memoryCache.documentFolders)) memoryCache.documentFolders = [];
-    if (!Array.isArray(memoryCache.cronogramas)) memoryCache.cronogramas = [];
     if (!Array.isArray(memoryCache.bitacora)) memoryCache.bitacora = [];
     if (!Array.isArray(memoryCache.meters)) memoryCache.meters = [];
     if (!Array.isArray(memoryCache.meterReadingsLog)) memoryCache.meterReadingsLog = [];
     if (!Array.isArray(memoryCache.users)) memoryCache.users = [];
+    if (!Array.isArray(memoryCache.pushSubscriptions)) memoryCache.pushSubscriptions = [];
     if (!Array.isArray(memoryCache.schedules)) memoryCache.schedules = [];
     if (!Array.isArray(memoryCache.shiftSwaps)) memoryCache.shiftSwaps = [];
     if (!Array.isArray(memoryCache.deletedIds)) memoryCache.deletedIds = [];
@@ -1185,17 +1268,12 @@ function getCachedData() {
     if (deletedIdsSet.size > 0) {
       const arrayKeys = [
         'rounds',
-        'equipments',
         'incidents',
         'requests',
         'tasks',
-        'pumpInspections',
-        'preventivePlans',
-        'workOrders',
         'users',
         'schedules',
         'shiftSwaps',
-        'cronogramas',
         'bitacora',
         'meters',
         'meterReadingsLog',
@@ -1493,40 +1571,10 @@ function performServerStateAudit(data: any): { isConsistent: boolean; totalCorre
     data.tasks = cleanTasks;
   }
 
-  // 2. Audit Work Orders
-  if (Array.isArray(data.workOrders)) {
-    const cleanOrders: any[] = [];
-    const seenOrderIds = new Set<string>();
-    const todayStr = new Date().toISOString().split('T')[0];
-    for (const raw of data.workOrders) {
-      if (!raw || typeof raw !== 'object' || !raw.id || deletedSet.has(raw.id)) continue;
-      if (seenOrderIds.has(raw.id)) {
-        corrections.push({ entity: 'workOrders', id: raw.id, reason: 'Duplicado omitido' });
-        continue;
-      }
-      seenOrderIds.add(raw.id);
-      const order = { ...raw };
-      if (order.status !== 'completado' && order.status !== 'en_ejecucion' && order.scheduledDate) {
-        let expected: 'pendiente' | 'por_vencer' | 'vencido' = 'pendiente';
-        if (order.scheduledDate < todayStr) expected = 'vencido';
-        else {
-          const diffDays = Math.ceil((new Date(order.scheduledDate).getTime() - new Date(todayStr).getTime()) / (1000 * 60 * 60 * 24));
-          if (diffDays >= 0 && diffDays <= 3) expected = 'por_vencer';
-        }
-        if (order.status !== expected) {
-          order.status = expected;
-          corrections.push({ entity: 'workOrders', id: order.id, field: 'status', correctedTo: expected });
-        }
-      }
-      cleanOrders.push(order);
-    }
-    data.workOrders = cleanOrders;
-  }
-
-  // 3. Incidents & Rounds Anomalies
+  // 2. Incidents & Rounds Anomalies
   syncRoundAnomaliesToIncidents(data);
 
-  // 4. Audit Requests
+  // 3. Audit Requests
   if (Array.isArray(data.requests)) {
     const cleanReqs: any[] = [];
     const seenReqIds = new Set<string>();
@@ -1550,7 +1598,7 @@ function performServerStateAudit(data: any): { isConsistent: boolean; totalCorre
     data.requests = cleanReqs;
   }
 
-  // 5. Audit Rounds
+  // 4. Audit Rounds
   if (Array.isArray(data.rounds)) {
     const cleanRounds: any[] = [];
     const seenRndIds = new Set<string>();
@@ -1574,7 +1622,6 @@ function performServerStateAudit(data: any): { isConsistent: boolean; totalCorre
     report: {
       auditedAt: new Date().toISOString(),
       tasksCount: (data.tasks || []).length,
-      workOrdersCount: (data.workOrders || []).length,
       incidentsCount: (data.incidents || []).length,
       requestsCount: (data.requests || []).length,
       roundsCount: (data.rounds || []).length,
@@ -1857,28 +1904,7 @@ function mergeAppData(incoming: any) {
     current.rounds = deduped;
   }
 
-  // 4. Equipments (Timestamp-aware non-destructive merge by ID)
-  if (Array.isArray(incoming.equipments)) {
-    const existingEqMap = new Map<string, any>();
-    for (const cur of (current.equipments || [])) {
-      if (!cur || !cur.id || deletedIdsSet.has(cur.id)) continue;
-      existingEqMap.set(cur.id, cur);
-    }
-    for (const eqItem of incoming.equipments) {
-      if (!eqItem || !eqItem.id || deletedIdsSet.has(eqItem.id)) continue;
-      const existing = existingEqMap.get(eqItem.id);
-      if (!existing) {
-        existingEqMap.set(eqItem.id, eqItem);
-      } else {
-        const tExisting = new Date(existing.updatedAt || existing.lastUpdated || existing.createdAt || 0).getTime() || 0;
-        const tIncoming = new Date(eqItem.updatedAt || eqItem.lastUpdated || eqItem.createdAt || 0).getTime() || 0;
-        existingEqMap.set(eqItem.id, tIncoming >= tExisting ? { ...existing, ...eqItem } : { ...eqItem, ...existing });
-      }
-    }
-    current.equipments = Array.from(existingEqMap.values());
-  }
-
-  // 5. Tasks (Non-destructive merge by ID and timestamp)
+  // 4. Tasks (Non-destructive merge by ID and timestamp)
   if (Array.isArray(incoming.tasks)) {
     const existingTasksMap = new Map<string, any>();
     for (const cur of (current.tasks || [])) {
@@ -1893,7 +1919,8 @@ function mergeAppData(incoming: any) {
       'pendiente': 1,
       'asignada': 1
     };
-    for (const tItem of incoming.tasks) {
+    for (const rawTaskItem of incoming.tasks) {
+      const tItem = normalizeTaskAssigneesServer(rawTaskItem);
       if (!tItem || !tItem.id || deletedIdsSet.has(tItem.id)) continue;
       const existing = existingTasksMap.get(tItem.id);
       if (!existing) {
@@ -1918,7 +1945,7 @@ function mergeAppData(incoming: any) {
           if (existing.completedBy || tItem.completedBy) merged.completedBy = tItem.completedBy || existing.completedBy;
         }
         if (existing.resolutionNotes || tItem.resolutionNotes) merged.resolutionNotes = tItem.resolutionNotes || existing.resolutionNotes;
-        existingTasksMap.set(tItem.id, merged);
+        existingTasksMap.set(tItem.id, normalizeTaskAssigneesServer(merged));
       }
     }
     const mergedTasks = Array.from(existingTasksMap.values());
@@ -1930,11 +1957,8 @@ function mergeAppData(incoming: any) {
     current.tasks = mergedTasks;
   }
 
-  // 6. Other collections (Timestamp-safe merge so stale clients never revert newer PostgreSQL records)
+  // 5. Other collections (Timestamp-safe merge so stale clients never revert newer PostgreSQL records)
   const otherArrayKeys = [
-    'pumpInspections',
-    'preventivePlans',
-    'workOrders',
     'users',
     'schedules',
     'shiftSwaps',
@@ -2045,27 +2069,6 @@ function mergeAppData(incoming: any) {
       tplMeta.deletedCheckpointIds,
       tplMeta.clearedByUser
     );
-  }
-
-  // Cronogramas (Master Schedules)
-  if (Array.isArray(incoming.cronogramas)) {
-    const existingCronMap = new Map<string, any>();
-    for (const cur of (current.cronogramas || [])) {
-      if (!cur || !cur.id || deletedIdsSet.has(cur.id)) continue;
-      existingCronMap.set(cur.id, cur);
-    }
-    for (const item of incoming.cronogramas) {
-      if (!item || !item.id || deletedIdsSet.has(item.id)) continue;
-      const existing = existingCronMap.get(item.id);
-      if (!existing) {
-        existingCronMap.set(item.id, item);
-      } else {
-        const tExisting = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
-        const tIncoming = new Date(item.updatedAt || item.createdAt || 0).getTime();
-        existingCronMap.set(item.id, tIncoming >= tExisting ? { ...existing, ...item } : { ...item, ...existing });
-      }
-    }
-    current.cronogramas = Array.from(existingCronMap.values());
   }
 
   // Bitácora Técnica (Permanent union merge by ID)
@@ -2218,13 +2221,8 @@ app.get("/api/data", async (req, res) => {
         qMeters,
         qReadings,
         qUsers,
-        qEquipments,
         qSchedules,
-        qCronogramas,
         qShiftSwaps,
-        qPreventivePlans,
-        qWorkOrders,
-        qPumpInspections,
         qUploadedDocuments,
         qDocumentFolders,
         qBitacora,
@@ -2240,13 +2238,8 @@ app.get("/api/data", async (req, res) => {
         pgPool.query('SELECT id, data FROM meters ORDER BY updated_at DESC').catch(() => null),
         pgPool.query('SELECT id, data FROM meter_readings_log ORDER BY updated_at DESC').catch(() => null),
         pgPool.query('SELECT id, data FROM users ORDER BY updated_at DESC').catch(() => null),
-        pgPool.query('SELECT id, data FROM equipments ORDER BY updated_at DESC').catch(() => null),
         pgPool.query('SELECT id, data FROM schedules ORDER BY updated_at DESC').catch(() => null),
-        pgPool.query('SELECT id, data FROM cronogramas ORDER BY updated_at DESC').catch(() => null),
         pgPool.query('SELECT id, data FROM shift_swaps ORDER BY updated_at DESC').catch(() => null),
-        pgPool.query('SELECT id, data FROM preventive_plans ORDER BY updated_at DESC').catch(() => null),
-        pgPool.query('SELECT id, data FROM work_orders ORDER BY updated_at DESC').catch(() => null),
-        pgPool.query('SELECT id, data FROM pump_inspections ORDER BY updated_at DESC').catch(() => null),
         pgPool.query('SELECT id, data FROM uploaded_documents ORDER BY updated_at DESC').catch(() => null),
         pgPool.query('SELECT id, data FROM document_folders ORDER BY updated_at DESC').catch(() => null),
         pgPool.query('SELECT id, data FROM bitacora_tecnica ORDER BY updated_at DESC').catch(() => null),
@@ -2276,18 +2269,14 @@ app.get("/api/data", async (req, res) => {
       const pgRounds = mapPgRows(qRounds);
       const pgIncidents = mapPgRows(qIncidents);
       const pgRequests = mapPgRows(qRequests);
-      const pgTasks = mapPgRows(qTasks);
+      const pgTasksRaw = mapPgRows(qTasks);
+      const pgTasks = pgTasksRaw ? pgTasksRaw.map(normalizeTaskAssigneesServer) : null;
       const pgMeters = mapPgRows(qMeters, true);
       const pgReadingsRaw = mapPgRows(qReadings);
       const pgReadings = pgReadingsRaw ? pgReadingsRaw.filter((r: any) => !r.meterId || !allDeleted.has(r.meterId)) : null;
       const pgUsers = mapPgRows(qUsers);
-      const pgEquipments = mapPgRows(qEquipments);
       const pgSchedules = mapPgRows(qSchedules);
-      const pgCronogramas = mapPgRows(qCronogramas);
       const pgShiftSwaps = mapPgRows(qShiftSwaps);
-      const pgPreventivePlans = mapPgRows(qPreventivePlans);
-      const pgWorkOrders = mapPgRows(qWorkOrders);
-      const pgPumpInspections = mapPgRows(qPumpInspections);
       const pgUploadedDocuments = mapPgRows(qUploadedDocuments);
       const pgDocumentFolders = mapPgRows(qDocumentFolders);
       const pgBitacora = (qBitacora && Array.isArray(qBitacora.rows))
@@ -2301,13 +2290,8 @@ app.get("/api/data", async (req, res) => {
       if (pgMeters) data.meters = pgMeters;
       if (pgReadings) data.meterReadingsLog = pgReadings;
       if (pgUsers) data.users = pgUsers;
-      if (pgEquipments) data.equipments = pgEquipments;
       if (pgSchedules) data.schedules = pgSchedules;
-      if (pgCronogramas) data.cronogramas = pgCronogramas;
       if (pgShiftSwaps) data.shiftSwaps = pgShiftSwaps;
-      if (pgPreventivePlans) data.preventivePlans = pgPreventivePlans;
-      if (pgWorkOrders) data.workOrders = pgWorkOrders;
-      if (pgPumpInspections) data.pumpInspections = pgPumpInspections;
       if (pgUploadedDocuments) data.uploadedDocuments = pgUploadedDocuments;
       if (pgDocumentFolders) data.documentFolders = pgDocumentFolders;
       if (pgBitacora) data.bitacora = pgBitacora;
@@ -2444,7 +2428,358 @@ app.get("/api/push/public-key", (req, res) => {
   res.json({ publicKey: store.vapidKeys?.publicKey || '' });
 });
 
-app.post("/api/push/subscribe", (req, res) => {
+function sanitizeRelativePushUrlServer(rawUrl?: string, fallback: string = '/'): string {
+  const candidate = String(rawUrl || fallback || '/').trim();
+  if (!candidate.startsWith('/') || candidate.startsWith('//')) {
+    return fallback.startsWith('/') && !fallback.startsWith('//') ? fallback : '/';
+  }
+  try {
+    const parsed = new URL(candidate, 'https://local.invalid');
+    if (parsed.origin !== 'https://local.invalid') return '/';
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return '/';
+  }
+}
+
+async function dispatchPushNotificationServer(params: {
+  category: 'rondas' | 'incidencias' | 'solicitudes' | 'tareas' | string;
+  targetDepartment?: string;
+  targetUserId?: string;
+  title?: string;
+  body?: string;
+  icon?: string;
+  badge?: string;
+  tag?: string;
+  url?: string;
+  data?: any;
+  excludeUserId?: string;
+  excludeEmail?: string;
+  excludeEndpoint?: string;
+  timestamp?: number;
+}) {
+  initWebPush();
+  const {
+    category,
+    targetUserId,
+    title,
+    body,
+    icon,
+    badge,
+    tag,
+    url,
+    data,
+    excludeUserId,
+    excludeEmail,
+    excludeEndpoint,
+    timestamp
+  } = params || {};
+
+  const store = getCachedData();
+  const safeUrl = sanitizeRelativePushUrlServer(url, '/');
+  const notifTimestamp = typeof timestamp === 'number' && !isNaN(timestamp) ? timestamp : Date.now();
+  const notifId = `notif-${notifTimestamp}-${Math.random().toString(36).substr(2, 6)}`;
+  const enrichedData = {
+    ...(data && typeof data === 'object' ? data : {}),
+    url: safeUrl,
+    notificationId: notifId,
+    timestamp: notifTimestamp,
+    ...(excludeUserId ? { excludeUserId } : {}),
+    ...(excludeEmail ? { excludeEmail } : {})
+  };
+  const notifItem = {
+    id: notifId,
+    category: category || 'general',
+    title: title || 'Mantenimiento Hotelero',
+    body: body || 'Nueva actualización del sistema',
+    url: safeUrl,
+    tag: tag || notifId,
+    data: enrichedData,
+    targetUserId: targetUserId || null,
+    excludeUserId: excludeUserId || null,
+    excludeEmail: excludeEmail || null,
+    timestamp: notifTimestamp
+  };
+
+  if (!store.notificationsQueue) store.notificationsQueue = [];
+  store.notificationsQueue.push(notifItem);
+  if (store.notificationsQueue.length > 200) {
+    store.notificationsQueue = store.notificationsQueue.slice(-200);
+  }
+
+  let liveUsers: any[] = Array.isArray(store.users) ? store.users : [];
+  let subscriptions: any[] = Array.isArray(store.pushSubscriptions) ? store.pushSubscriptions : [];
+
+  if (pgPool) {
+    pgPool.query(
+      `INSERT INTO notifications_queue (id, category, title, body, url, data, target_user_id, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)`,
+      [notifId, notifItem.category, notifItem.title, notifItem.body, notifItem.url, JSON.stringify(enrichedData), notifItem.targetUserId]
+    ).catch(() => {});
+
+    try {
+      const [uRes, sRes] = await Promise.all([
+        pgPool.query('SELECT id, data, notificaciones_activas FROM users'),
+        pgPool.query('SELECT endpoint, subscription, user_data, updated_at FROM push_subscriptions')
+      ]);
+      if (Array.isArray(uRes?.rows)) {
+        liveUsers = uRes.rows
+          .map((r: any) => (r && r.data && typeof r.data === 'object')
+            ? {
+                ...r.data,
+                id: r.data.id || r.id,
+                notificaciones_activas: r.notificaciones_activas !== undefined ? r.notificaciones_activas : r.data.notificaciones_activas
+              }
+            : null)
+          .filter(Boolean);
+        store.users = liveUsers;
+      }
+      if (Array.isArray(sRes?.rows) && sRes.rows.length > 0) {
+        const pgSubsMap = new Map<string, any>();
+        for (const s of subscriptions) {
+          if (s && s.endpoint) pgSubsMap.set(s.endpoint, s);
+        }
+        for (const r of sRes.rows) {
+          if (r && r.subscription && r.subscription.endpoint) {
+            pgSubsMap.set(r.endpoint || r.subscription.endpoint, {
+              ...r.subscription,
+              endpoint: r.endpoint || r.subscription.endpoint,
+              user: r.user_data || null,
+              updatedAt: r.updated_at ? new Date(r.updated_at).getTime() : Date.now()
+            });
+          }
+        }
+        subscriptions = Array.from(pgSubsMap.values());
+        store.pushSubscriptions = subscriptions;
+      }
+    } catch (pgReadErr) {
+      console.warn('[Push] Fallback to memory cache reading users/subscriptions:', (pgReadErr as any)?.message || pgReadErr);
+    }
+  }
+
+  if (!Array.isArray(subscriptions) || subscriptions.length === 0) {
+    return { sentCount: 0, total: 0, status: "queued_no_push_subscribers", notificationId: notifId };
+  }
+
+  const payload = JSON.stringify({
+    id: notifId,
+    timestamp: notifTimestamp,
+    title: notifItem.title,
+    body: notifItem.body,
+    icon: icon || '/pwa-192x192.png',
+    badge: badge || '/pwa-192x192.png',
+    tag: tag || `push-${notifTimestamp}`,
+    url: safeUrl,
+    data: enrichedData
+  });
+
+  const normalizePushStr = (s?: string) => (s || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+  const deadEndpoints: string[] = [];
+  let sentCount = 0;
+
+  const taskAssignedIds = new Set<string>([
+    ...(Array.isArray(data?.assignedToIds) ? data.assignedToIds.map((x: any) => String(x || '').trim()).filter(Boolean) : []),
+    ...(data?.assignedToId ? [String(data.assignedToId).trim()] : [])
+  ]);
+  const taskAssignedNames: string[] = Array.from(new Set([
+    ...(Array.isArray(data?.assignedToNames) ? data.assignedToNames.map((x: any) => normalizePushStr(x)).filter(Boolean) : []),
+    ...(data?.assignedToName ? [normalizePushStr(data.assignedToName)] : []),
+    ...(data?.assignedTo ? [normalizePushStr(data.assignedTo)] : [])
+  ])).filter((n) => n && !n.includes('todo el equipo') && n !== 'todos' && n !== 'general' && n !== 'sin asignar');
+
+  const pushPromises = subscriptions.map(async (sub: any) => {
+    if (!sub || !sub.endpoint || !sub.keys) return;
+
+    if (excludeEndpoint && sub.endpoint === excludeEndpoint) {
+      return;
+    }
+
+    const liveUser = (liveUsers || []).find((u: any) =>
+      (sub.user?.id && u.id === sub.user.id) ||
+      (sub.user?.email && u.email && u.email.toLowerCase().trim() === sub.user.email.toLowerCase().trim())
+    ) || sub.user || {};
+
+    // Global per-user master notification preference check from PostgreSQL
+    if (liveUser.notificaciones_activas === false || liveUser.permissions?.notificaciones_activas === false) {
+      return;
+    }
+
+    if (!excludeEndpoint) {
+      const subUName = normalizePushStr(liveUser.displayName || sub.user?.displayName);
+      const isExplicitTarget = Boolean(
+        (targetUserId && (sub.user?.id === targetUserId || liveUser.id === targetUserId)) ||
+        (sub.user?.id && taskAssignedIds.has(sub.user.id)) ||
+        (liveUser.id && taskAssignedIds.has(liveUser.id)) ||
+        (subUName && taskAssignedNames.some((n) => n === subUName || n.includes(subUName) || subUName.includes(n)))
+      );
+
+      if (!isExplicitTarget) {
+        if (excludeUserId && (sub.user?.id === excludeUserId || liveUser.id === excludeUserId)) {
+          return;
+        }
+        if (excludeEmail && (liveUser.email || sub.user?.email || '').toLowerCase().trim() === excludeEmail.toLowerCase().trim()) {
+          return;
+        }
+      }
+    }
+
+    const notifyRounds = liveUser.permissions?.notifyRounds !== undefined
+      ? liveUser.permissions.notifyRounds
+      : (liveUser.notifyRounds !== undefined ? liveUser.notifyRounds : (sub.user?.notifyRounds !== undefined ? sub.user.notifyRounds : true));
+    const notifyIncidents = liveUser.permissions?.notifyIncidents !== undefined
+      ? liveUser.permissions.notifyIncidents
+      : (liveUser.notifyIncidents !== undefined ? liveUser.notifyIncidents : (sub.user?.notifyIncidents !== undefined ? sub.user.notifyIncidents : true));
+    const notifyRequests = liveUser.permissions?.notifyRequests !== undefined
+      ? liveUser.permissions.notifyRequests
+      : (liveUser.notifyRequests !== undefined ? liveUser.notifyRequests : (sub.user?.notifyRequests !== undefined ? sub.user.notifyRequests : true));
+    const notifyTasks = liveUser.permissions?.notifyTasks !== undefined
+      ? liveUser.permissions.notifyTasks
+      : (liveUser.notifyTasks !== undefined ? liveUser.notifyTasks : (sub.user?.notifyTasks !== undefined ? sub.user.notifyTasks : true));
+
+    const uRole = normalizePushStr(liveUser.role || sub.user?.role);
+    const uEmail = (liveUser.email || sub.user?.email || '').toLowerCase().trim();
+    const uId = liveUser.id || sub.user?.id || '';
+    const isAdminUser = uRole === 'admin' || uRole === 'administrador' ||
+                        uEmail === 'juanmateoramosramos44@gmail.com' ||
+                        uEmail === 'mauricio.marin@wake.com.co' ||
+                        uEmail === 'carlos.fernández@wake.com.co' ||
+                        uId === 'usr-admin-master' ||
+                        uId === 'usr-1789230683226' ||
+                        uId === 'usr-1789488926722' ||
+                        Boolean(liveUser.permissions?.canManageUsers || liveUser.permissions?.canEditSettings);
+
+    if (category === 'rondas') {
+      if (notifyRounds === false) return;
+      if (!isAdminUser) return;
+    }
+
+    if (category === 'incidencias') {
+      if (notifyIncidents === false) return;
+    }
+
+    if (category === 'tareas') {
+      if (notifyTasks === false) return;
+
+      const subName = normalizePushStr(liveUser.displayName || sub.user?.displayName);
+      const isSpecificAssignment = taskAssignedIds.size > 0 || taskAssignedNames.length > 0;
+
+      if (isSpecificAssignment) {
+        const isTargetUser = Boolean(
+          (targetUserId && uId === targetUserId) ||
+          (uId && taskAssignedIds.has(uId)) ||
+          (subName && taskAssignedNames.some((n) => n === subName || n.includes(subName) || subName.includes(n))) ||
+          (uEmail && taskAssignedNames.some((n) => n === uEmail || n.includes(uEmail) || uEmail.includes(n)))
+        );
+
+        const isCreator = Boolean(
+          (data?.createdById && uId === data.createdById) ||
+          (data?.createdByName && subName && (normalizePushStr(data.createdByName) === subName || subName.includes(normalizePushStr(data.createdByName))))
+        );
+
+        if (!isTargetUser && !isAdminUser && !isCreator) {
+          return;
+        }
+      }
+    }
+
+    if (category === 'solicitudes') {
+      if (notifyRequests === false) return;
+
+      const isReminder = Boolean(tag && tag.includes('req-remind'));
+      const isStatusUpdate = data?.status === 'en_proceso' || data?.status === 'resuelto' ||
+        (tag && (tag.includes('req-progress') || tag.includes('req-resolved')));
+
+      const subName = normalizePushStr(liveUser.displayName || sub.user?.displayName);
+      const subEmail = (liveUser.email || sub.user?.email || '').toLowerCase().trim();
+      const subDept = normalizePushStr(liveUser.department || sub.user?.department);
+      const assignName = normalizePushStr(data?.assignedTo);
+
+      if (isReminder) {
+        const isExactAssignedUser = Boolean(
+          (targetUserId && uId === targetUserId) ||
+          (data?.assignedToId && uId === data.assignedToId) ||
+          (assignName && subName && (assignName === subName || assignName.includes(subName) || subName.includes(assignName))) ||
+          (assignName && subEmail && (assignName === subEmail || assignName.includes(subEmail) || subEmail.includes(assignName))) ||
+          (assignName && subDept && (assignName.includes(subDept) || subDept.includes(assignName)))
+        );
+
+        const isCreator = Boolean(
+          (data?.requestedById && uId === data.requestedById) ||
+          (data?.requestedByEmail && subEmail === data.requestedByEmail.toLowerCase().trim()) ||
+          (data?.requestedBy && subName && (normalizePushStr(data.requestedBy) === subName || subName.includes(normalizePushStr(data.requestedBy))))
+        );
+
+        if (!isExactAssignedUser || (isCreator && assignName && !assignName.includes(subName))) {
+          return;
+        }
+      } else if (isStatusUpdate) {
+        let isRequester = false;
+        if (data?.requestedById && uId === data.requestedById) {
+          isRequester = true;
+        }
+        if (!isRequester && data?.requestedByEmail && subEmail) {
+          if (subEmail === data.requestedByEmail.toLowerCase().trim()) {
+            isRequester = true;
+          }
+        }
+        if (!isRequester && data?.requestedBy) {
+          const reqName = normalizePushStr(data.requestedBy);
+          if (subName && (reqName === subName || reqName.includes(subName) || subName.includes(reqName))) {
+            isRequester = true;
+          } else if (subEmail && (reqName === subEmail || reqName.includes(subEmail) || subEmail.includes(reqName))) {
+            isRequester = true;
+          }
+        }
+        if (!isRequester && !isAdminUser) {
+          return;
+        }
+      } else {
+        const isTargetUser = Boolean(
+          (targetUserId && uId === targetUserId) ||
+          (data?.assignedToId && uId === data.assignedToId) ||
+          (assignName && subName && (assignName === subName || assignName.includes(subName) || subName.includes(assignName))) ||
+          (assignName && subEmail && (assignName === subEmail || assignName.includes(subEmail) || subEmail.includes(assignName))) ||
+          (assignName && subDept && (assignName.includes(subDept) || subDept.includes(assignName)))
+        );
+        const isTechStaff = uRole === 'tecnico' || uRole === 'técnico' || uRole === 'mantenimiento';
+        if (!isTargetUser && !isAdminUser && !isTechStaff) {
+          return;
+        }
+      }
+    }
+
+    try {
+      await webpush.sendNotification({
+        endpoint: sub.endpoint,
+        keys: sub.keys
+      }, payload, {
+        TTL: 86400,
+        urgency: 'high'
+      });
+      sentCount++;
+    } catch (err: any) {
+      if (err.statusCode === 404 || err.statusCode === 410) {
+        deadEndpoints.push(sub.endpoint);
+      } else {
+        console.warn('Push delivery warning:', err?.message || err);
+      }
+    }
+  });
+
+  await Promise.allSettled(pushPromises);
+
+  if (deadEndpoints.length > 0) {
+    store.pushSubscriptions = subscriptions.filter((s: any) => !deadEndpoints.includes(s.endpoint));
+    scheduleSaveToDisk();
+    if (pgPool) {
+      pgPool.query('DELETE FROM push_subscriptions WHERE endpoint = ANY($1::text[])', [deadEndpoints]).catch(() => {});
+    }
+  }
+
+  return { sentCount, total: subscriptions.length, status: "success", notificationId: notifId };
+}
+
+app.post("/api/push/subscribe", async (req, res) => {
   initWebPush();
   const { subscription, user } = req.body;
   if (!subscription || !subscription.endpoint) {
@@ -2454,15 +2789,29 @@ app.post("/api/push/subscribe", (req, res) => {
   if (!Array.isArray(store.pushSubscriptions)) {
     store.pushSubscriptions = [];
   }
-  // Remove duplicate or outdated subscription for this endpoint
   store.pushSubscriptions = store.pushSubscriptions.filter((s: any) => s.endpoint !== subscription.endpoint);
   store.pushSubscriptions.push({
     ...subscription,
     user: user || null,
     updatedAt: Date.now()
   });
+
+  if (pgPool) {
+    try {
+      await pgPool.query(
+        `INSERT INTO push_subscriptions (endpoint, subscription, user_data, user_id, updated_at)
+         VALUES ($1, $2::jsonb, $3::jsonb, $4, CURRENT_TIMESTAMP)
+         ON CONFLICT (endpoint)
+         DO UPDATE SET subscription = EXCLUDED.subscription, user_data = EXCLUDED.user_data, user_id = EXCLUDED.user_id, updated_at = CURRENT_TIMESTAMP`,
+        [subscription.endpoint, JSON.stringify(subscription), user ? JSON.stringify(user) : null, user?.id ? String(user.id) : null]
+      );
+    } catch (pgErr) {
+      console.warn('[PostgreSQL] Notice persisting push subscription:', (pgErr as any)?.message || pgErr);
+    }
+  }
+
   scheduleSaveToDisk();
-  console.log(`[Push] Nueva suscripción registrada. Total de dispositivos activos: ${store.pushSubscriptions.length}`);
+  console.log(`[Push] Suscripción registrada. Total de dispositivos activos: ${store.pushSubscriptions.length}`);
   res.json({ status: "subscribed", total: store.pushSubscriptions.length });
 });
 
@@ -2472,11 +2821,17 @@ app.get("/api/push/subscribers-count", (req, res) => {
   res.json({ count: subscriptions.length });
 });
 
-app.post("/api/push/check-subscription", (req, res) => {
+app.post("/api/push/check-subscription", async (req, res) => {
   const { endpoint } = req.body || {};
   const store = getCachedData();
-  const subscriptions = store.pushSubscriptions || [];
-  const isSubscribed = subscriptions.some((s: any) => s.endpoint === endpoint);
+  let subscriptions = store.pushSubscriptions || [];
+  let isSubscribed = subscriptions.some((s: any) => s.endpoint === endpoint);
+  if (pgPool && endpoint) {
+    try {
+      const q = await pgPool.query('SELECT 1 FROM push_subscriptions WHERE endpoint = $1 LIMIT 1', [endpoint]);
+      if (q.rows && q.rows.length > 0) isSubscribed = true;
+    } catch {}
+  }
   res.json({
     subscribed: isSubscribed,
     totalSubscribers: subscriptions.length
@@ -2525,308 +2880,8 @@ app.get("/api/notifications/pending", async (req, res) => {
 });
 
 app.post("/api/push/send", async (req, res) => {
-  initWebPush();
-  const { category, targetDepartment, targetUserId, title, body, icon, badge, tag, url, data, excludeUserId, excludeEmail, excludeEndpoint, timestamp } = req.body;
-  const store = getCachedData();
-
-  // 1. Queue notification in persistent store and PostgreSQL notifications_queue (Offline-First)
-  const notifTimestamp = typeof timestamp === 'number' && !isNaN(timestamp) ? timestamp : Date.now();
-  const notifId = `notif-${notifTimestamp}-${Math.random().toString(36).substr(2, 6)}`;
-  const enrichedData = {
-    ...(data && typeof data === 'object' ? data : {}),
-    notificationId: notifId,
-    timestamp: notifTimestamp,
-    ...(excludeUserId ? { excludeUserId } : {}),
-    ...(excludeEmail ? { excludeEmail } : {})
-  };
-  const notifItem = {
-    id: notifId,
-    category: category || 'general',
-    title: title || 'Mantenimiento Hotelero',
-    body: body || 'Nueva actualización del sistema',
-    url: url || '/',
-    tag: tag || notifId,
-    data: enrichedData,
-    targetUserId: targetUserId || null,
-    excludeUserId: excludeUserId || null,
-    excludeEmail: excludeEmail || null,
-    timestamp: notifTimestamp
-  };
-
-  if (!store.notificationsQueue) store.notificationsQueue = [];
-  store.notificationsQueue.push(notifItem);
-  if (store.notificationsQueue.length > 200) {
-    store.notificationsQueue = store.notificationsQueue.slice(-200);
-  }
-
-  if (pgPool) {
-    pgPool.query(
-      `INSERT INTO notifications_queue (id, category, title, body, url, data, target_user_id, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)`,
-      [notifId, notifItem.category, notifItem.title, notifItem.body, notifItem.url, JSON.stringify(enrichedData), notifItem.targetUserId]
-    ).catch(() => {});
-  }
-
-  const subscriptions = store.pushSubscriptions || [];
-
-  if (!Array.isArray(subscriptions) || subscriptions.length === 0) {
-    return res.json({ sentCount: 0, total: 0, status: "queued_no_push_subscribers", notificationId: notifId });
-  }
-
-  const payload = JSON.stringify({
-    id: notifId,
-    timestamp: notifTimestamp,
-    title: title || 'Mantenimiento Hotelero',
-    body: body || 'Nueva actualización del sistema',
-    icon: icon || '/pwa-192x192.png',
-    badge: badge || '/pwa-192x192.png',
-    tag: tag || `push-${notifTimestamp}`,
-    url: url || '/',
-    data: enrichedData
-  });
-
-  const deadEndpoints: string[] = [];
-  let sentCount = 0;
-
-  const pushPromises = subscriptions.map(async (sub: any) => {
-    if (!sub || !sub.endpoint || !sub.keys) return;
-
-    // 1. If an exact device endpoint is excluded (the browser tab that triggered the action), skip only that tab.
-    // This guarantees that other devices belonging to the same user (e.g. their phone) DO receive the push!
-    if (excludeEndpoint && sub.endpoint === excludeEndpoint) {
-      return;
-    }
-
-    // 2. If no excludeEndpoint is provided, fallback to excludeUserId / excludeEmail, EXCEPT when the notification
-    // is specifically assigned or targeted to this user
-    if (!excludeEndpoint) {
-      const isExplicitTarget = Boolean(
-        (targetUserId && sub.user?.id && sub.user.id === targetUserId) ||
-        (data?.assignedToId && sub.user?.id && sub.user.id === data.assignedToId) ||
-        (data?.assignedTo && sub.user?.displayName && (
-          data.assignedTo.toLowerCase().includes(sub.user.displayName.toLowerCase()) ||
-          sub.user.displayName.toLowerCase().includes(data.assignedTo.toLowerCase())
-        ))
-      );
-
-      if (!isExplicitTarget) {
-        if (excludeUserId && sub.user?.id && sub.user.id === excludeUserId) {
-          return;
-        }
-        if (excludeEmail && sub.user?.email && sub.user.email.toLowerCase().trim() === excludeEmail.toLowerCase().trim()) {
-          return;
-        }
-      }
-    }
-
-    const liveUser = (store.users || []).find((u: any) => 
-      (sub.user?.id && u.id === sub.user.id) ||
-      (sub.user?.email && u.email && u.email.toLowerCase().trim() === sub.user.email.toLowerCase().trim())
-    ) || sub.user || {};
-
-    const notifyRounds = liveUser.permissions?.notifyRounds !== undefined
-      ? liveUser.permissions.notifyRounds
-      : (liveUser.notifyRounds !== undefined ? liveUser.notifyRounds : (sub.user?.notifyRounds !== undefined ? sub.user.notifyRounds : true));
-    const notifyIncidents = liveUser.permissions?.notifyIncidents !== undefined
-      ? liveUser.permissions.notifyIncidents
-      : (liveUser.notifyIncidents !== undefined ? liveUser.notifyIncidents : (sub.user?.notifyIncidents !== undefined ? sub.user.notifyIncidents : true));
-    const notifyRequests = liveUser.permissions?.notifyRequests !== undefined
-      ? liveUser.permissions.notifyRequests
-      : (liveUser.notifyRequests !== undefined ? liveUser.notifyRequests : (sub.user?.notifyRequests !== undefined ? sub.user.notifyRequests : true));
-    const notifyTasks = liveUser.permissions?.notifyTasks !== undefined
-      ? liveUser.permissions.notifyTasks
-      : (liveUser.notifyTasks !== undefined ? liveUser.notifyTasks : (sub.user?.notifyTasks !== undefined ? sub.user.notifyTasks : true));
-
-    const uRole = (liveUser.role || sub.user?.role || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
-    const uDept = (liveUser.department || sub.user?.department || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
-    const isAdminUser = uRole === 'admin' || uRole === 'administrador' || 
-                        (liveUser.email && (
-                          liveUser.email.toLowerCase().trim() === 'juanmateoramosramos44@gmail.com' ||
-                          liveUser.email.toLowerCase().trim() === 'mauricio.marin@wake.com.co' ||
-                          liveUser.email.toLowerCase().trim() === 'carlos.fernández@wake.com.co'
-                        )) ||
-                        (liveUser.id === 'usr-admin-master' || liveUser.id === 'usr-1789230683226' || liveUser.id === 'usr-1789488926722') ||
-                        (liveUser.permissions?.canManageUsers || liveUser.permissions?.canEditSettings);
-
-    // RULE 1: Rondas e Incidencias de Rondas
-    if (category === 'rondas') {
-      if (notifyRounds === false) {
-        return; // El usuario desactivó explícitamente las rondas en su configuración
-      }
-      // A los técnicos NO les tiene que aparecer esa notificación cuando un compañero hace una ronda, pero a los administradores SÍ.
-      if (!isAdminUser) {
-        return;
-      }
-    }
-
-    if (category === 'incidencias') {
-      if (notifyIncidents === false) {
-        return; // El usuario desactivó explícitamente las notificaciones de incidencias/inconvenientes
-      }
-    }
-
-    // RULE 2A: TAREAS -> Notificar al usuario asignado específicamente, al creador, o al administrador
-    if (category === 'tareas') {
-      if (notifyTasks === false) {
-        return; // El usuario desactivó notificaciones de tareas
-      }
-
-      const normalizePushStr = (s?: string) => (s || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
-      const subName = normalizePushStr(liveUser.displayName || sub.user?.displayName);
-      const subEmail = (liveUser.email || sub.user?.email || '').toLowerCase().trim();
-      const assignName = normalizePushStr(data?.assignedToName || data?.assignedTo);
-      const isSpecificAssignment = Boolean(
-        data?.assignedToId || 
-        (assignName && !assignName.includes('todo el equipo') && !assignName.includes('todos') && !assignName.includes('general') && !assignName.includes('sin asignar'))
-      );
-
-      if (isSpecificAssignment) {
-        const isTargetUser = Boolean(
-          (targetUserId && (sub.user?.id === targetUserId || liveUser.id === targetUserId)) ||
-          (data?.assignedToId && (sub.user?.id === data.assignedToId || liveUser.id === data.assignedToId)) ||
-          (assignName && subName && (assignName === subName || assignName.includes(subName) || subName.includes(assignName))) ||
-          (assignName && subEmail && (assignName === subEmail || assignName.includes(subEmail) || subEmail.includes(assignName)))
-        );
-
-        const isCreator = Boolean(
-          (data?.createdById && (sub.user?.id === data.createdById || liveUser.id === data.createdById)) ||
-          (data?.createdByName && subName && (normalizePushStr(data.createdByName) === subName || subName.includes(normalizePushStr(data.createdByName))))
-        );
-
-        // Si la tarea está asignada específicamente a un usuario, omitir para otros técnicos que no sean el asignado, admin o creador
-        if (!isTargetUser && !isAdminUser && !isCreator) {
-          return;
-        }
-      }
-    }
-
-    // RULE 2B: SOLICITUDES -> Notificaciones para Iniciar Proceso ('en_proceso'), Marcar Resuelto ('resuelto') o Recordatorio Pendiente ('req-remind') o NUEVA SOLICITUD
-    if (category === 'solicitudes') {
-      if (notifyRequests === false) {
-        return; // El usuario desactivó notificaciones de solicitudes
-      }
-
-      const isReminder = Boolean(tag && tag.includes('req-remind'));
-      const isStatusUpdate = data?.status === 'en_proceso' || data?.status === 'resuelto' ||
-        (tag && (tag.includes('req-progress') || tag.includes('req-resolved')));
-
-      const isAdminUser = uRole === 'admin' || uRole === 'administrador' || 
-                          (sub.user?.email && (
-                            sub.user.email.toLowerCase().trim() === 'juanmateoramosramos44@gmail.com' ||
-                            sub.user.email.toLowerCase().trim() === 'mauricio.marin@wake.com.co' ||
-                            sub.user.email.toLowerCase().trim() === 'carlos.fernández@wake.com.co'
-                          )) ||
-                          (sub.user?.id === 'usr-admin-master' || sub.user?.id === 'usr-1789230683226' || sub.user?.id === 'usr-1789488926722') ||
-                          (sub.user?.permissions?.canManageUsers || sub.user?.permissions?.canEditSettings);
-
-      const normalizePushStr = (s?: string) => (s || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
-      const subName = normalizePushStr(sub.user?.displayName);
-      const subEmail = (sub.user?.email || '').toLowerCase().trim();
-      const subDept = normalizePushStr(sub.user?.department);
-      const assignName = normalizePushStr(data?.assignedTo);
-
-      if (isReminder) {
-        // En recordatorios de solicitud pendiente:
-        // Notificar EXCLUSIVAMENTE a la persona o área a quien le enviaron/asignaron la solicitud.
-        // NUNCA notificar al creador/solicitante de la solicitud (incluso si es administrador).
-        const isExactAssignedUser = Boolean(
-          (targetUserId && sub.user?.id && sub.user.id === targetUserId) ||
-          (data?.assignedToId && sub.user?.id && sub.user.id === data.assignedToId) ||
-          (assignName && subName && (assignName === subName || assignName.includes(subName) || subName.includes(assignName))) ||
-          (assignName && subEmail && (assignName === subEmail || assignName.includes(subEmail) || subEmail.includes(assignName))) ||
-          (assignName && subDept && (assignName.includes(subDept) || subDept.includes(assignName)))
-        );
-
-        // Si el usuario suscrito es quien creó la solicitud, NUNCA enviarle recordatorio
-        const isCreator = Boolean(
-          (data?.requestedById && sub.user?.id && sub.user.id === data.requestedById) ||
-          (data?.requestedByEmail && sub.user?.email && sub.user.email.toLowerCase().trim() === data.requestedByEmail.toLowerCase().trim()) ||
-          (data?.requestedBy && subName && (normalizePushStr(data.requestedBy) === subName || subName.includes(normalizePushStr(data.requestedBy))))
-        );
-
-        if (!isExactAssignedUser || (isCreator && assignName && !assignName.includes(subName))) {
-          return; // Omitir: los recordatorios son ÚNICAMENTE para el destinatario asignado
-        }
-      } else if (isStatusUpdate) {
-        // En cambios de estado (Iniciar Proceso o Resuelto):
-        // 1. Debe llegarle SIEMPRE a la persona que mandó la solicitud
-        // 2. El Administrador (admin) también recibe todas estas notificaciones
-        // 3. Los demás perfiles que no sean el solicitante ni admin no deben recibirla
-        let isRequester = false;
-
-        // A) Match por ID del solicitante
-        if (data?.requestedById && sub.user?.id && sub.user.id === data.requestedById) {
-          isRequester = true;
-        }
-
-        // B) Match por Email del solicitante
-        if (!isRequester && data?.requestedByEmail && sub.user?.email) {
-          if (sub.user.email.toLowerCase().trim() === data.requestedByEmail.toLowerCase().trim()) {
-            isRequester = true;
-          }
-        }
-
-        // C) Match por Nombre/DisplayName del solicitante (normalizado, sin tildes)
-        if (!isRequester && data?.requestedBy) {
-          const reqName = normalizePushStr(data.requestedBy);
-          if (subName && (reqName === subName || reqName.includes(subName) || subName.includes(reqName))) {
-            isRequester = true;
-          } else if (subEmail && (reqName === subEmail || reqName.includes(subEmail) || subEmail.includes(reqName))) {
-            isRequester = true;
-          }
-        }
-
-        // Si NO es el solicitante que mandó la solicitud y NO es administrador, OMITIR
-        if (!isRequester && !isAdminUser) {
-          return;
-        }
-      } else {
-        // Notificación de NUEVA solicitud creada:
-        // 1. Debe llegarle al usuario o área asignada (ej. Mauricio, Ferney, Housekeeping, Recepción, etc.)
-        // 2. Debe llegarle a los administradores
-        // 3. Debe llegarle al personal técnico / mantenimiento
-        const isTargetUser = Boolean(
-          (targetUserId && sub.user?.id && sub.user.id === targetUserId) ||
-          (data?.assignedToId && sub.user?.id && sub.user.id === data.assignedToId) ||
-          (assignName && subName && (assignName === subName || assignName.includes(subName) || subName.includes(assignName))) ||
-          (assignName && subEmail && (assignName === subEmail || assignName.includes(subEmail) || subEmail.includes(assignName))) ||
-          (assignName && subDept && (assignName.includes(subDept) || subDept.includes(assignName)))
-        );
-
-        const isTechStaff = uRole === 'técnico' || uRole === 'mantenimiento';
-
-        if (!isTargetUser && !isAdminUser && !isTechStaff) {
-          return;
-        }
-      }
-    }
-
-    try {
-      await webpush.sendNotification({
-        endpoint: sub.endpoint,
-        keys: sub.keys
-      }, payload, {
-        TTL: 86400,
-        urgency: 'high'
-      });
-      sentCount++;
-    } catch (err: any) {
-      if (err.statusCode === 404 || err.statusCode === 410) {
-        deadEndpoints.push(sub.endpoint);
-      } else {
-        console.warn('Push delivery warning:', err?.message || err);
-      }
-    }
-  });
-
-  await Promise.allSettled(pushPromises);
-
-  if (deadEndpoints.length > 0) {
-    store.pushSubscriptions = subscriptions.filter((s: any) => !deadEndpoints.includes(s.endpoint));
-    scheduleSaveToDisk();
-  }
-
-  res.json({ sentCount, total: subscriptions.length, status: "success" });
+  const result = await dispatchPushNotificationServer(req.body || {});
+  res.json(result);
 });
 
 app.post("/api/push/test", async (req, res) => {
@@ -2969,17 +3024,12 @@ function registerDeletion(id: string) {
 
   const arrayKeys = [
     'rounds',
-    'equipments',
     'incidents',
     'requests',
     'tasks',
-    'pumpInspections',
-    'preventivePlans',
-    'workOrders',
     'users',
     'schedules',
     'shiftSwaps',
-    'cronogramas',
     'meters',
     'meterReadingsLog',
     'uploadedDocuments',
@@ -3010,26 +3060,6 @@ app.delete("/api/schedules/:id", async (req, res) => {
   broadcastSse({
     type: 'schedule_deleted',
     scheduleId: id,
-    clientId,
-    time: Date.now()
-  });
-  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
-  res.json({ status: "deleted", id });
-});
-
-app.delete("/api/cronogramas/:id", async (req, res) => {
-  const { id } = req.params;
-  const clientId = req.headers['x-client-id'] || null;
-  registerDeletion(id);
-  const cache = getCachedData();
-  if (Array.isArray(cache.cronogramas)) {
-    cache.cronogramas = cache.cronogramas.filter((c: any) => c.id !== id);
-  }
-  await pgDelete('cronogramas', id);
-  scheduleSaveToDisk();
-  broadcastSse({
-    type: 'cronograma_deleted',
-    cronogramaId: id,
     clientId,
     time: Date.now()
   });
@@ -3081,28 +3111,97 @@ app.post("/api/tasks", async (req, res) => {
   const current = getCachedData();
   if (!Array.isArray(current.tasks)) current.tasks = [];
   const clientId = req.headers['x-client-id'] || null;
-  const deletedSet = await getAuthoritativeDeletedIdsSet();
-
   const savedTasks: any[] = [];
-  for (const task of validTasks) {
-    if (deletedSet.has(task.id) && !task.forceRestore) {
-      continue;
+  const postCommitPushJobs: any[] = [];
+
+  if (pgPool) {
+    const client = await pgPool.connect();
+    try {
+      await client.query('BEGIN');
+      for (const rawTask of validTasks) {
+        const pushMeta = rawTask._pushMeta && typeof rawTask._pushMeta === 'object' ? rawTask._pushMeta : null;
+        const cleanTaskInput: Record<string, any> = {};
+        for (const k of Object.keys(rawTask)) {
+          if (rawTask[k] !== undefined && k !== '_pushMeta' && k !== 'forceRestore') {
+            cleanTaskInput[k] = rawTask[k];
+          }
+        }
+        const forceRestore = Boolean(rawTask.forceRestore);
+        if (!forceRestore) {
+          const delCheck = await client.query('SELECT 1 FROM deleted_ids WHERE id = $1 LIMIT 1', [rawTask.id]);
+          if (delCheck.rows && delCheck.rows.length > 0) continue;
+        } else {
+          await client.query('DELETE FROM deleted_ids WHERE id = $1', [rawTask.id]);
+          unregisterDeletion(rawTask.id);
+        }
+
+        const existingRes = await client.query('SELECT data FROM tasks WHERE id = $1 FOR UPDATE', [rawTask.id]);
+        const idx = current.tasks.findIndex((t: any) => t && t.id === rawTask.id);
+        const existing = existingRes.rows[0]?.data || (idx >= 0 ? current.tasks[idx] : null);
+        const savedTask = normalizeTaskAssigneesServer({
+          ...(existing || {}),
+          ...cleanTaskInput,
+          id: rawTask.id,
+          updatedAt: monotonicUpdatedAt(existing, cleanTaskInput.updatedAt)
+        });
+
+        await client.query(
+          `INSERT INTO tasks (id, data, status, assigned_to_ids, assigned_to_names, updated_at)
+           VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, CURRENT_TIMESTAMP)
+           ON CONFLICT (id)
+           DO UPDATE SET data = EXCLUDED.data, status = EXCLUDED.status, assigned_to_ids = EXCLUDED.assigned_to_ids, assigned_to_names = EXCLUDED.assigned_to_names, updated_at = CURRENT_TIMESTAMP`,
+          [
+            savedTask.id,
+            JSON.stringify(savedTask),
+            savedTask.status ? String(savedTask.status) : 'pendiente',
+            JSON.stringify(savedTask.assignedToIds || []),
+            JSON.stringify(savedTask.assignedToNames || [])
+          ]
+        );
+        savedTasks.push(savedTask);
+        if (pushMeta && pushMeta.skipPush !== true) {
+          postCommitPushJobs.push({ savedTask, pushMeta });
+        }
+      }
+      await client.query('COMMIT');
+    } catch (txErr: any) {
+      await client.query('ROLLBACK').catch(() => {});
+      console.error('[PostgreSQL ROLLBACK] Error en POST /api/tasks:', txErr?.message || txErr);
+      return res.status(503).json({ error: 'PostgreSQL save failed for task', rolledBack: true });
+    } finally {
+      client.release();
     }
-    if (task.forceRestore) {
-      unregisterDeletion(task.id);
-      delete task.forceRestore;
+  } else {
+    const deletedSet = await getAuthoritativeDeletedIdsSet();
+    for (const rawTask of validTasks) {
+      const pushMeta = rawTask._pushMeta && typeof rawTask._pushMeta === 'object' ? rawTask._pushMeta : null;
+      const cleanTaskInput: Record<string, any> = {};
+      for (const k of Object.keys(rawTask)) {
+        if (rawTask[k] !== undefined && k !== '_pushMeta' && k !== 'forceRestore') {
+          cleanTaskInput[k] = rawTask[k];
+        }
+      }
+      if (deletedSet.has(rawTask.id) && !rawTask.forceRestore) continue;
+      if (rawTask.forceRestore) unregisterDeletion(rawTask.id);
+      const idx = current.tasks.findIndex((t: any) => t && t.id === rawTask.id);
+      const existing = idx >= 0 ? current.tasks[idx] : null;
+      const savedTask = normalizeTaskAssigneesServer({
+        ...(existing || {}),
+        ...cleanTaskInput,
+        id: rawTask.id,
+        updatedAt: monotonicUpdatedAt(existing, cleanTaskInput.updatedAt)
+      });
+      savedTasks.push(savedTask);
+      if (pushMeta && pushMeta.skipPush !== true) {
+        postCommitPushJobs.push({ savedTask, pushMeta });
+      }
     }
-    const idx = current.tasks.findIndex((t: any) => t && t.id === task.id);
-    let savedTask: any;
-    if (idx >= 0) {
-      savedTask = { ...current.tasks[idx], ...task };
-      current.tasks[idx] = savedTask;
-    } else {
-      savedTask = { ...task };
-      current.tasks.unshift(savedTask);
-    }
-    savedTasks.push(savedTask);
-    await pgUpsert('tasks', savedTask.id, savedTask, true);
+  }
+
+  for (const savedTask of savedTasks) {
+    const idx = current.tasks.findIndex((t: any) => t && t.id === savedTask.id);
+    if (idx >= 0) current.tasks[idx] = savedTask;
+    else current.tasks.unshift(savedTask);
     broadcastSse({
       type: 'task_updated',
       task: savedTask,
@@ -3113,6 +3212,27 @@ app.post("/api/tasks", async (req, res) => {
 
   scheduleSaveToDisk();
   broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
+
+  // Strict post-COMMIT push dispatch (eliminates deep-link race condition)
+  for (const { savedTask, pushMeta } of postCommitPushJobs) {
+    const targetUrl = sanitizeRelativePushUrlServer(
+      pushMeta.url || `/?tab=tareas&taskId=${encodeURIComponent(savedTask.id)}`,
+      `/?tab=tareas&taskId=${encodeURIComponent(savedTask.id)}`
+    );
+    dispatchPushNotificationServer({
+      category: 'tareas',
+      title: pushMeta.title || `📋 Nueva Tarea: ${savedTask.title}`,
+      body: pushMeta.body || `${savedTask.assignedToName || 'Todo el equipo'} • ${savedTask.area || 'General'}`,
+      url: targetUrl,
+      tag: pushMeta.tag || `task-new-${savedTask.id}`,
+      targetUserId: pushMeta.targetUserId || savedTask.assignedToId,
+      excludeUserId: pushMeta.excludeUserId,
+      excludeEmail: pushMeta.excludeEmail,
+      excludeEndpoint: pushMeta.excludeEndpoint,
+      data: savedTask
+    }).catch((err) => console.warn('[Push post-COMMIT task error]:', err));
+  }
+
   res.json({ status: "success", tasks: savedTasks });
 });
 
@@ -4150,46 +4270,6 @@ app.delete("/api/incidents/:id", async (req, res) => {
   res.json({ status: "deleted", id });
 });
 
-const handleUpdateEquipmentRoute = async (req: express.Request, res: express.Response) => {
-  const { id } = req.params;
-  if (!id) return res.status(400).json({ error: "Equipment ID is required" });
-  if (await isIdDeletedInServer(id)) {
-    return res.status(410).json({ error: "Deleted", id });
-  }
-  const store = getCachedData();
-  if (!Array.isArray(store.equipments)) store.equipments = [];
-  const idx = store.equipments.findIndex((e: any) => e && e.id === id);
-  const existing = idx >= 0 ? store.equipments[idx] : (pgPool ? await pgGet('equipments', id) : null);
-  const item = { ...(existing || {}), ...(req.body || {}), id, updatedAt: monotonicUpdatedAt(existing, req.body?.updatedAt) };
-  const pgOk = await pgUpsert('equipments', id, item, false);
-  if (pgPool && !pgOk) return res.status(503).json({ error: "PostgreSQL save failed for equipment" });
-  if (idx >= 0) store.equipments[idx] = item;
-  else store.equipments.unshift(item);
-  scheduleSaveToDisk();
-  const clientId = req.headers['x-client-id'] || null;
-  broadcastSse({ type: 'equipment_updated', equipment: item, clientId, time: Date.now() });
-  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
-  res.json({ status: "success", equipment: item });
-};
-app.put("/api/equipments/:id", handleUpdateEquipmentRoute);
-app.patch("/api/equipments/:id", handleUpdateEquipmentRoute);
-
-app.delete("/api/equipments/:id", async (req, res) => {
-  const { id } = req.params;
-  const clientId = req.headers['x-client-id'] || null;
-  registerDeletion(id);
-  await pgDelete('equipments', id);
-  scheduleSaveToDisk();
-  broadcastSse({
-    type: 'equipment_deleted',
-    equipmentId: id,
-    clientId,
-    time: Date.now()
-  });
-  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
-  res.json({ status: "deleted", id });
-});
-
 app.delete("/api/users/:id", async (req, res) => {
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
@@ -4220,201 +4300,6 @@ app.delete("/api/users/:id", async (req, res) => {
     clientId,
     time: Date.now()
   });
-  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
-  res.json({ status: "deleted", id });
-});
-
-// Preventive Plans
-app.get("/api/preventive-plans", async (_req, res) => {
-  const store = getCachedData();
-  if (pgPool) {
-    try {
-      const q = await pgPool.query('SELECT id, data FROM preventive_plans ORDER BY updated_at DESC');
-      const pgPlans = (q.rows || []).map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null).filter(Boolean);
-      store.preventivePlans = pgPlans;
-      return res.json(pgPlans);
-    } catch (e) {
-      console.warn("[PostgreSQL] Notice loading preventive plans from DB:", (e as any)?.message || e);
-    }
-  }
-  res.json(store.preventivePlans || []);
-});
-app.post("/api/preventive-plans", async (req, res) => {
-  const item = req.body;
-  if (!item || !item.id) return res.status(400).json({ error: "Invalid preventive plan" });
-  if (await isIdDeletedInServer(item.id) && !item.forceRestore) {
-    return res.status(410).json({ error: "Deleted", id: item.id });
-  }
-  const store = getCachedData();
-  if (!Array.isArray(store.preventivePlans)) store.preventivePlans = [];
-  const idx = store.preventivePlans.findIndex((p: any) => p.id === item.id);
-  if (idx >= 0) store.preventivePlans[idx] = { ...store.preventivePlans[idx], ...item };
-  else store.preventivePlans.push(item);
-  await pgUpsert('preventive_plans', item.id, item, Boolean(item.forceRestore));
-  scheduleSaveToDisk();
-  const clientId = req.headers['x-client-id'] || null;
-  broadcastSse({ type: 'preventive_plan_updated', plan: item, clientId, time: Date.now() });
-  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
-  res.json({ status: "success", plan: item });
-});
-const handleUpdatePreventivePlanRoute = async (req: express.Request, res: express.Response) => {
-  const { id } = req.params;
-  if (!id) return res.status(400).json({ error: "Plan ID is required" });
-  if (await isIdDeletedInServer(id)) return res.status(410).json({ error: "Deleted", id });
-  const store = getCachedData();
-  if (!Array.isArray(store.preventivePlans)) store.preventivePlans = [];
-  const idx = store.preventivePlans.findIndex((p: any) => p && p.id === id);
-  const existing = idx >= 0 ? store.preventivePlans[idx] : (pgPool ? await pgGet('preventive_plans', id) : null);
-  const item = { ...(existing || {}), ...(req.body || {}), id, updatedAt: monotonicUpdatedAt(existing, req.body?.updatedAt) };
-  const pgOk = await pgUpsert('preventive_plans', id, item, false);
-  if (pgPool && !pgOk) return res.status(503).json({ error: "PostgreSQL save failed for preventive plan" });
-  if (idx >= 0) store.preventivePlans[idx] = item;
-  else store.preventivePlans.push(item);
-  scheduleSaveToDisk();
-  const clientId = req.headers['x-client-id'] || null;
-  broadcastSse({ type: 'preventive_plan_updated', plan: item, clientId, time: Date.now() });
-  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
-  res.json({ status: "success", plan: item });
-};
-app.put("/api/preventive-plans/:id", handleUpdatePreventivePlanRoute);
-app.patch("/api/preventive-plans/:id", handleUpdatePreventivePlanRoute);
-app.delete("/api/preventive-plans/:id", async (req, res) => {
-  const { id } = req.params;
-  const clientId = req.headers['x-client-id'] || null;
-  registerDeletion(id);
-  await pgDelete('preventive_plans', id);
-  scheduleSaveToDisk();
-  broadcastSse({ type: 'preventive_plan_deleted', planId: id, clientId, time: Date.now() });
-  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
-  res.json({ status: "deleted", id });
-});
-
-// Work Orders
-app.get("/api/work-orders", async (_req, res) => {
-  const store = getCachedData();
-  if (pgPool) {
-    try {
-      const q = await pgPool.query('SELECT id, data FROM work_orders ORDER BY updated_at DESC');
-      const pgOrders = (q.rows || []).map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null).filter(Boolean);
-      store.workOrders = pgOrders;
-      return res.json(pgOrders);
-    } catch (e) {
-      console.warn("[PostgreSQL] Notice loading work orders from DB:", (e as any)?.message || e);
-    }
-  }
-  res.json(store.workOrders || []);
-});
-app.post("/api/work-orders", async (req, res) => {
-  const item = req.body;
-  if (!item || !item.id) return res.status(400).json({ error: "Invalid work order" });
-  if (await isIdDeletedInServer(item.id) && !item.forceRestore) {
-    return res.status(410).json({ error: "Deleted", id: item.id });
-  }
-  const store = getCachedData();
-  if (!Array.isArray(store.workOrders)) store.workOrders = [];
-  const idx = store.workOrders.findIndex((w: any) => w.id === item.id);
-  if (idx >= 0) store.workOrders[idx] = { ...store.workOrders[idx], ...item };
-  else store.workOrders.push(item);
-  await pgUpsert('work_orders', item.id, item, Boolean(item.forceRestore));
-  scheduleSaveToDisk();
-  const clientId = req.headers['x-client-id'] || null;
-  broadcastSse({ type: 'work_order_updated', workOrder: item, clientId, time: Date.now() });
-  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
-  res.json({ status: "success", workOrder: item });
-});
-const handleUpdateWorkOrderRoute = async (req: express.Request, res: express.Response) => {
-  const { id } = req.params;
-  if (!id) return res.status(400).json({ error: "Work Order ID is required" });
-  if (await isIdDeletedInServer(id)) return res.status(410).json({ error: "Deleted", id });
-  const store = getCachedData();
-  if (!Array.isArray(store.workOrders)) store.workOrders = [];
-  const idx = store.workOrders.findIndex((w: any) => w && w.id === id);
-  const existing = idx >= 0 ? store.workOrders[idx] : (pgPool ? await pgGet('work_orders', id) : null);
-  const item = { ...(existing || {}), ...(req.body || {}), id, updatedAt: monotonicUpdatedAt(existing, req.body?.updatedAt) };
-  const pgOk = await pgUpsert('work_orders', id, item, false);
-  if (pgPool && !pgOk) return res.status(503).json({ error: "PostgreSQL save failed for work order" });
-  if (idx >= 0) store.workOrders[idx] = item;
-  else store.workOrders.push(item);
-  scheduleSaveToDisk();
-  const clientId = req.headers['x-client-id'] || null;
-  broadcastSse({ type: 'work_order_updated', workOrder: item, clientId, time: Date.now() });
-  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
-  res.json({ status: "success", workOrder: item });
-};
-app.put("/api/work-orders/:id", handleUpdateWorkOrderRoute);
-app.patch("/api/work-orders/:id", handleUpdateWorkOrderRoute);
-app.delete("/api/work-orders/:id", async (req, res) => {
-  const { id } = req.params;
-  const clientId = req.headers['x-client-id'] || null;
-  registerDeletion(id);
-  await pgDelete('work_orders', id);
-  scheduleSaveToDisk();
-  broadcastSse({ type: 'work_order_deleted', workOrderId: id, clientId, time: Date.now() });
-  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
-  res.json({ status: "deleted", id });
-});
-
-// Pump Inspections
-app.get("/api/pump-inspections", async (_req, res) => {
-  const store = getCachedData();
-  if (pgPool) {
-    try {
-      const q = await pgPool.query('SELECT id, data FROM pump_inspections ORDER BY updated_at DESC');
-      const pgInsp = (q.rows || []).map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null).filter(Boolean);
-      store.pumpInspections = pgInsp;
-      return res.json(pgInsp);
-    } catch (e) {
-      console.warn("[PostgreSQL] Notice loading pump inspections from DB:", (e as any)?.message || e);
-    }
-  }
-  res.json(store.pumpInspections || []);
-});
-app.post("/api/pump-inspections", async (req, res) => {
-  const item = req.body;
-  if (!item || !item.id) return res.status(400).json({ error: "Invalid pump inspection" });
-  if (await isIdDeletedInServer(item.id) && !item.forceRestore) {
-    return res.status(410).json({ error: "Deleted", id: item.id });
-  }
-  const store = getCachedData();
-  if (!Array.isArray(store.pumpInspections)) store.pumpInspections = [];
-  const idx = store.pumpInspections.findIndex((p: any) => p.id === item.id);
-  if (idx >= 0) store.pumpInspections[idx] = { ...store.pumpInspections[idx], ...item };
-  else store.pumpInspections.push(item);
-  await pgUpsert('pump_inspections', item.id, item, Boolean(item.forceRestore));
-  scheduleSaveToDisk();
-  const clientId = req.headers['x-client-id'] || null;
-  broadcastSse({ type: 'pump_inspection_updated', inspection: item, clientId, time: Date.now() });
-  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
-  res.json({ status: "success", inspection: item });
-});
-const handleUpdatePumpInspectionRoute = async (req: express.Request, res: express.Response) => {
-  const { id } = req.params;
-  if (!id) return res.status(400).json({ error: "Inspection ID is required" });
-  if (await isIdDeletedInServer(id)) return res.status(410).json({ error: "Deleted", id });
-  const store = getCachedData();
-  if (!Array.isArray(store.pumpInspections)) store.pumpInspections = [];
-  const idx = store.pumpInspections.findIndex((p: any) => p && p.id === id);
-  const existing = idx >= 0 ? store.pumpInspections[idx] : (pgPool ? await pgGet('pump_inspections', id) : null);
-  const item = { ...(existing || {}), ...(req.body || {}), id, updatedAt: monotonicUpdatedAt(existing, req.body?.updatedAt) };
-  const pgOk = await pgUpsert('pump_inspections', id, item, false);
-  if (pgPool && !pgOk) return res.status(503).json({ error: "PostgreSQL save failed for pump inspection" });
-  if (idx >= 0) store.pumpInspections[idx] = item;
-  else store.pumpInspections.push(item);
-  scheduleSaveToDisk();
-  const clientId = req.headers['x-client-id'] || null;
-  broadcastSse({ type: 'pump_inspection_updated', inspection: item, clientId, time: Date.now() });
-  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
-  res.json({ status: "success", inspection: item });
-};
-app.put("/api/pump-inspections/:id", handleUpdatePumpInspectionRoute);
-app.patch("/api/pump-inspections/:id", handleUpdatePumpInspectionRoute);
-app.delete("/api/pump-inspections/:id", async (req, res) => {
-  const { id } = req.params;
-  const clientId = req.headers['x-client-id'] || null;
-  registerDeletion(id);
-  await pgDelete('pump_inspections', id);
-  scheduleSaveToDisk();
-  broadcastSse({ type: 'pump_inspection_deleted', inspectionId: id, clientId, time: Date.now() });
   broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
   res.json({ status: "deleted", id });
 });
@@ -5214,43 +5099,168 @@ app.get("/api/requests", async (_req, res) => {
   res.json((store.requests || []).filter((r: any) => r && r.id && !deletedSet.has(r.id)));
 });
 app.post("/api/requests", async (req, res) => {
-  const item = req.body;
-  if (!item || !item.id) return res.status(400).json({ error: "Invalid request data" });
-  if (await isIdDeletedInServer(item.id) && !item.forceRestore) {
-    return res.status(410).json({ error: "Deleted", id: item.id });
+  const rawItem = req.body;
+  if (!rawItem || !rawItem.id) return res.status(400).json({ error: "Invalid request data" });
+  const pushMeta = rawItem._pushMeta && typeof rawItem._pushMeta === 'object' ? rawItem._pushMeta : null;
+  const item: Record<string, any> = {};
+  for (const k of Object.keys(rawItem)) {
+    if (rawItem[k] !== undefined && k !== '_pushMeta' && k !== 'forceRestore') {
+      item[k] = rawItem[k];
+    }
   }
+  const forceRestore = Boolean(rawItem.forceRestore);
+
   const store = getCachedData();
   if (!Array.isArray(store.requests)) store.requests = [];
-  const idx = store.requests.findIndex((r: any) => r.id === item.id);
-  const existing = idx >= 0 ? store.requests[idx] : null;
-  const savedReq = { ...(existing || {}), ...item, updatedAt: monotonicUpdatedAt(existing, item.updatedAt) };
+  let savedReq: any = null;
+
+  if (pgPool) {
+    const client = await pgPool.connect();
+    try {
+      await client.query('BEGIN');
+      if (!forceRestore) {
+        const delCheck = await client.query('SELECT 1 FROM deleted_ids WHERE id = $1 LIMIT 1', [rawItem.id]);
+        if (delCheck.rows && delCheck.rows.length > 0) {
+          await client.query('ROLLBACK');
+          return res.status(410).json({ error: "Deleted", id: rawItem.id });
+        }
+      } else {
+        await client.query('DELETE FROM deleted_ids WHERE id = $1', [rawItem.id]);
+        unregisterDeletion(rawItem.id);
+      }
+      const existingRes = await client.query('SELECT data FROM requests WHERE id = $1 FOR UPDATE', [rawItem.id]);
+      const idx = store.requests.findIndex((r: any) => r.id === rawItem.id);
+      const existing = existingRes.rows[0]?.data || (idx >= 0 ? store.requests[idx] : null);
+      savedReq = { ...(existing || {}), ...item, id: rawItem.id, updatedAt: monotonicUpdatedAt(existing, item.updatedAt) };
+      await client.query(
+        `INSERT INTO requests (id, data, status, updated_at)
+         VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+         ON CONFLICT (id)
+         DO UPDATE SET data = EXCLUDED.data, status = EXCLUDED.status, updated_at = CURRENT_TIMESTAMP`,
+        [savedReq.id, JSON.stringify(savedReq), savedReq.status ? String(savedReq.status) : 'pendiente']
+      );
+      await client.query('COMMIT');
+    } catch (txErr: any) {
+      await client.query('ROLLBACK').catch(() => {});
+      console.error('[PostgreSQL ROLLBACK] Error en POST /api/requests:', txErr?.message || txErr);
+      return res.status(503).json({ error: "PostgreSQL save failed" });
+    } finally {
+      client.release();
+    }
+  } else {
+    if (await isIdDeletedInServer(rawItem.id) && !forceRestore) {
+      return res.status(410).json({ error: "Deleted", id: rawItem.id });
+    }
+    if (forceRestore) unregisterDeletion(rawItem.id);
+    const idx = store.requests.findIndex((r: any) => r.id === rawItem.id);
+    const existing = idx >= 0 ? store.requests[idx] : null;
+    savedReq = { ...(existing || {}), ...item, id: rawItem.id, updatedAt: monotonicUpdatedAt(existing, item.updatedAt) };
+  }
+
+  const idx = store.requests.findIndex((r: any) => r.id === savedReq.id);
   if (idx >= 0) store.requests[idx] = savedReq;
   else store.requests.unshift(savedReq);
-  const pgOk = await pgUpsert('requests', savedReq.id, savedReq, Boolean(item.forceRestore));
-  if (pgPool && !pgOk) return res.status(503).json({ error: "PostgreSQL save failed" });
   scheduleSaveToDisk();
+
   const clientId = req.headers['x-client-id'] || null;
   broadcastSse({ type: 'request_updated', request: savedReq, clientId, time: Date.now() });
   broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
+
+  if (pushMeta && pushMeta.skipPush !== true) {
+    dispatchPushNotificationServer({
+      category: 'solicitudes',
+      title: pushMeta.title || `🛎️ Nueva Solicitud: ${savedReq.title}`,
+      body: pushMeta.body || `${savedReq.requestedBy} (${savedReq.department}) • Prioridad: ${(savedReq.priority || 'media').toUpperCase()}`,
+      url: sanitizeRelativePushUrlServer(pushMeta.url || '/?tab=solicitudes', '/?tab=solicitudes'),
+      tag: pushMeta.tag || `req-new-${savedReq.id}`,
+      targetUserId: pushMeta.targetUserId || savedReq.assignedToId,
+      targetDepartment: pushMeta.targetDepartment || savedReq.assignedTo,
+      excludeUserId: pushMeta.excludeUserId,
+      excludeEmail: pushMeta.excludeEmail,
+      excludeEndpoint: pushMeta.excludeEndpoint,
+      data: savedReq
+    }).catch((err) => console.warn('[Push post-COMMIT request error]:', err));
+  }
+
   res.json({ status: "success", request: savedReq });
 });
+
 const handleUpdateRequestRoute = async (req: express.Request, res: express.Response) => {
   const { id } = req.params;
   if (!id) return res.status(400).json({ error: "Request ID is required" });
-  if (await isIdDeletedInServer(id)) return res.status(410).json({ error: "Deleted", id });
+  const rawBody = req.body || {};
+  const pushMeta = rawBody._pushMeta && typeof rawBody._pushMeta === 'object' ? rawBody._pushMeta : null;
+  const cleanUpdates: Record<string, any> = {};
+  for (const k of Object.keys(rawBody)) {
+    if (rawBody[k] !== undefined && k !== '_pushMeta') {
+      cleanUpdates[k] = rawBody[k];
+    }
+  }
+
   const store = getCachedData();
   if (!Array.isArray(store.requests)) store.requests = [];
+  let item: any = null;
+
+  if (pgPool) {
+    const client = await pgPool.connect();
+    try {
+      await client.query('BEGIN');
+      const delCheck = await client.query('SELECT 1 FROM deleted_ids WHERE id = $1 LIMIT 1', [id]);
+      if (delCheck.rows && delCheck.rows.length > 0) {
+        await client.query('ROLLBACK');
+        return res.status(410).json({ error: "Deleted", id });
+      }
+      const existingRes = await client.query('SELECT data FROM requests WHERE id = $1 FOR UPDATE', [id]);
+      const idx = store.requests.findIndex((r: any) => r && r.id === id);
+      const existing = existingRes.rows[0]?.data || (idx >= 0 ? store.requests[idx] : null);
+      item = { ...(existing || {}), ...cleanUpdates, id, updatedAt: monotonicUpdatedAt(existing, cleanUpdates.updatedAt) };
+      await client.query(
+        `INSERT INTO requests (id, data, status, updated_at)
+         VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+         ON CONFLICT (id)
+         DO UPDATE SET data = EXCLUDED.data, status = EXCLUDED.status, updated_at = CURRENT_TIMESTAMP`,
+        [id, JSON.stringify(item), item.status ? String(item.status) : 'pendiente']
+      );
+      await client.query('COMMIT');
+    } catch (txErr: any) {
+      await client.query('ROLLBACK').catch(() => {});
+      console.error(`[PostgreSQL ROLLBACK] Error updating request ${id}:`, txErr?.message || txErr);
+      return res.status(503).json({ error: "PostgreSQL save failed" });
+    } finally {
+      client.release();
+    }
+  } else {
+    if (await isIdDeletedInServer(id)) return res.status(410).json({ error: "Deleted", id });
+    const idx = store.requests.findIndex((r: any) => r && r.id === id);
+    const existing = idx >= 0 ? store.requests[idx] : null;
+    item = { ...(existing || {}), ...cleanUpdates, id, updatedAt: monotonicUpdatedAt(existing, cleanUpdates.updatedAt) };
+  }
+
   const idx = store.requests.findIndex((r: any) => r && r.id === id);
-  const existing = idx >= 0 ? store.requests[idx] : (pgPool ? await pgGet('requests', id) : null);
-  const item = { ...(existing || {}), ...(req.body || {}), id, updatedAt: monotonicUpdatedAt(existing, req.body?.updatedAt) };
-  const pgOk = await pgUpsert('requests', id, item, false);
-  if (pgPool && !pgOk) return res.status(503).json({ error: "PostgreSQL save failed" });
   if (idx >= 0) store.requests[idx] = item;
   else store.requests.unshift(item);
   scheduleSaveToDisk();
+
   const clientId = req.headers['x-client-id'] || null;
   broadcastSse({ type: 'request_updated', request: item, clientId, time: Date.now() });
   broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
+
+  if (pushMeta && pushMeta.skipPush !== true) {
+    dispatchPushNotificationServer({
+      category: 'solicitudes',
+      title: pushMeta.title || `🛎️ Actualización de Solicitud: ${item.title}`,
+      body: pushMeta.body || `Estado: ${item.status}`,
+      url: sanitizeRelativePushUrlServer(pushMeta.url || '/?tab=solicitudes', '/?tab=solicitudes'),
+      tag: pushMeta.tag || `req-update-${id}-${Date.now()}`,
+      targetUserId: pushMeta.targetUserId || item.requestedById,
+      targetDepartment: pushMeta.targetDepartment || item.department,
+      excludeUserId: pushMeta.excludeUserId,
+      excludeEmail: pushMeta.excludeEmail,
+      excludeEndpoint: pushMeta.excludeEndpoint,
+      data: item
+    }).catch((err) => console.warn('[Push post-COMMIT request update error]:', err));
+  }
+
   res.json({ status: "success", request: item });
 };
 app.put("/api/requests/:id", handleUpdateRequestRoute);
@@ -5262,7 +5272,9 @@ app.get("/api/tasks", async (_req, res) => {
   if (pgPool) {
     try {
       const q = await pgPool.query('SELECT id, data FROM tasks ORDER BY updated_at DESC');
-      const pgTasks = (q.rows || []).map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null).filter(Boolean);
+      const pgTasks = (q.rows || [])
+        .map((r: any) => (r && r.data && typeof r.data === 'object') ? normalizeTaskAssigneesServer({ ...r.data, id: r.data.id || r.id }) : null)
+        .filter(Boolean);
       store.tasks = pgTasks;
       return res.json(pgTasks);
     } catch (e) {
@@ -5270,25 +5282,101 @@ app.get("/api/tasks", async (_req, res) => {
     }
   }
   const deletedSet = new Set(store.deletedIds || []);
-  res.json((store.tasks || []).filter((t: any) => t && t.id && !deletedSet.has(t.id)));
+  res.json((store.tasks || []).filter((t: any) => t && t.id && !deletedSet.has(t.id)).map(normalizeTaskAssigneesServer));
 });
+
 const handleUpdateTaskRoute = async (req: express.Request, res: express.Response) => {
   const { id } = req.params;
   if (!id) return res.status(400).json({ error: "Task ID is required" });
-  if (await isIdDeletedInServer(id)) return res.status(410).json({ error: "Deleted", id });
+  const rawBody = req.body || {};
+  const pushMeta = rawBody._pushMeta && typeof rawBody._pushMeta === 'object' ? rawBody._pushMeta : null;
+  const cleanUpdates: Record<string, any> = {};
+  for (const k of Object.keys(rawBody)) {
+    if (rawBody[k] !== undefined && k !== '_pushMeta') {
+      cleanUpdates[k] = rawBody[k];
+    }
+  }
+
   const store = getCachedData();
   if (!Array.isArray(store.tasks)) store.tasks = [];
+  let item: any = null;
+
+  if (pgPool) {
+    const client = await pgPool.connect();
+    try {
+      await client.query('BEGIN');
+      const delCheck = await client.query('SELECT 1 FROM deleted_ids WHERE id = $1 LIMIT 1', [id]);
+      if (delCheck.rows && delCheck.rows.length > 0) {
+        await client.query('ROLLBACK');
+        return res.status(410).json({ error: "Deleted", id });
+      }
+      const existingRes = await client.query('SELECT data FROM tasks WHERE id = $1 FOR UPDATE', [id]);
+      const idx = store.tasks.findIndex((t: any) => t && t.id === id);
+      const existing = existingRes.rows[0]?.data || (idx >= 0 ? store.tasks[idx] : null);
+      item = normalizeTaskAssigneesServer({
+        ...(existing || {}),
+        ...cleanUpdates,
+        id,
+        updatedAt: monotonicUpdatedAt(existing, cleanUpdates.updatedAt)
+      });
+      await client.query(
+        `INSERT INTO tasks (id, data, status, assigned_to_ids, assigned_to_names, updated_at)
+         VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, CURRENT_TIMESTAMP)
+         ON CONFLICT (id)
+         DO UPDATE SET data = EXCLUDED.data, status = EXCLUDED.status, assigned_to_ids = EXCLUDED.assigned_to_ids, assigned_to_names = EXCLUDED.assigned_to_names, updated_at = CURRENT_TIMESTAMP`,
+        [
+          id,
+          JSON.stringify(item),
+          item.status ? String(item.status) : 'pendiente',
+          JSON.stringify(item.assignedToIds || []),
+          JSON.stringify(item.assignedToNames || [])
+        ]
+      );
+      await client.query('COMMIT');
+    } catch (txErr: any) {
+      await client.query('ROLLBACK').catch(() => {});
+      console.error(`[PostgreSQL ROLLBACK] Error updating task ${id}:`, txErr?.message || txErr);
+      return res.status(503).json({ error: "PostgreSQL save failed" });
+    } finally {
+      client.release();
+    }
+  } else {
+    if (await isIdDeletedInServer(id)) return res.status(410).json({ error: "Deleted", id });
+    const idx = store.tasks.findIndex((t: any) => t && t.id === id);
+    const existing = idx >= 0 ? store.tasks[idx] : null;
+    item = normalizeTaskAssigneesServer({
+      ...(existing || {}),
+      ...cleanUpdates,
+      id,
+      updatedAt: monotonicUpdatedAt(existing, cleanUpdates.updatedAt)
+    });
+  }
+
   const idx = store.tasks.findIndex((t: any) => t && t.id === id);
-  const existing = idx >= 0 ? store.tasks[idx] : (pgPool ? await pgGet('tasks', id) : null);
-  const item = { ...(existing || {}), ...(req.body || {}), id, updatedAt: monotonicUpdatedAt(existing, req.body?.updatedAt) };
-  const pgOk = await pgUpsert('tasks', id, item, false);
-  if (pgPool && !pgOk) return res.status(503).json({ error: "PostgreSQL save failed" });
   if (idx >= 0) store.tasks[idx] = item;
   else store.tasks.unshift(item);
   scheduleSaveToDisk();
+
   const clientId = req.headers['x-client-id'] || null;
   broadcastSse({ type: 'task_updated', task: item, clientId, time: Date.now() });
   broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
+
+  if (pushMeta && pushMeta.skipPush !== true) {
+    const defaultTaskUrl = `/?tab=tareas&taskId=${encodeURIComponent(id)}`;
+    dispatchPushNotificationServer({
+      category: 'tareas',
+      title: pushMeta.title || `📋 Actualización de Tarea: ${item.title}`,
+      body: pushMeta.body || `${item.assignedToName || 'Todo el equipo'} • Estado: ${item.status}`,
+      url: sanitizeRelativePushUrlServer(pushMeta.url || defaultTaskUrl, defaultTaskUrl),
+      tag: pushMeta.tag || `task-update-${id}-${Date.now()}`,
+      targetUserId: pushMeta.targetUserId || item.assignedToId,
+      excludeUserId: pushMeta.excludeUserId,
+      excludeEmail: pushMeta.excludeEmail,
+      excludeEndpoint: pushMeta.excludeEndpoint,
+      data: item
+    }).catch((err) => console.warn('[Push post-COMMIT task update error]:', err));
+  }
+
   res.json({ status: "success", task: item });
 };
 app.put("/api/tasks/:id", handleUpdateTaskRoute);
@@ -5467,48 +5555,21 @@ const handleUpdateScheduleRoute = async (req: express.Request, res: express.Resp
 app.put("/api/schedules/:id", handleUpdateScheduleRoute);
 app.patch("/api/schedules/:id", handleUpdateScheduleRoute);
 
-// 6. Equipments
-app.get("/api/equipments", async (_req, res) => {
-  const store = getCachedData();
-  if (pgPool) {
-    try {
-      const q = await pgPool.query('SELECT id, data FROM equipments ORDER BY updated_at DESC');
-      const pgEq = (q.rows || []).map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null).filter(Boolean);
-      store.equipments = pgEq;
-      return res.json(pgEq);
-    } catch (e) {
-      console.warn("[PostgreSQL] Notice loading equipments from DB:", (e as any)?.message || e);
-    }
-  }
-  const deletedSet = new Set(store.deletedIds || []);
-  res.json((store.equipments || []).filter((e: any) => e && e.id && !deletedSet.has(e.id)));
-});
-app.post("/api/equipments", async (req, res) => {
-  const item = req.body;
-  if (!item || !item.id) return res.status(400).json({ error: "Invalid equipment data" });
-  if (await isIdDeletedInServer(item.id) && !item.forceRestore) {
-    return res.status(410).json({ error: "Deleted", id: item.id });
-  }
-  const store = getCachedData();
-  if (!Array.isArray(store.equipments)) store.equipments = [];
-  const idx = store.equipments.findIndex((e: any) => e.id === item.id);
-  if (idx >= 0) store.equipments[idx] = { ...store.equipments[idx], ...item };
-  else store.equipments.push(item);
-  await pgUpsert('equipments', item.id, item, Boolean(item.forceRestore));
-  scheduleSaveToDisk();
-  const clientId = req.headers['x-client-id'] || null;
-  broadcastSse({ type: 'equipment_updated', equipment: item, clientId, time: Date.now() });
-  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
-  res.json({ status: "success", equipment: item });
-});
-
-// 7. Users (Direct PostgreSQL queries with DATABASE_URL)
+// 6. Users (Direct PostgreSQL queries with DATABASE_URL)
 app.get("/api/users", async (_req, res) => {
   const store = getCachedData();
   if (pgPool) {
     try {
-      const q = await pgPool.query('SELECT id, data FROM users ORDER BY updated_at DESC');
-      const pgUsers = (q.rows || []).map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null).filter(Boolean);
+      const q = await pgPool.query('SELECT id, data, notificaciones_activas FROM users ORDER BY updated_at DESC');
+      const pgUsers = (q.rows || [])
+        .map((r: any) => (r && r.data && typeof r.data === 'object')
+          ? {
+              ...r.data,
+              id: r.data.id || r.id,
+              notificaciones_activas: r.notificaciones_activas !== undefined ? r.notificaciones_activas : (r.data.notificaciones_activas !== false)
+            }
+          : null)
+        .filter(Boolean);
       store.users = pgUsers;
       return res.json(pgUsers);
     } catch (e) {
@@ -5531,11 +5592,19 @@ app.get("/api/auth/me", async (req, res) => {
   if (pgPool) {
     try {
       const q = await pgPool.query(
-        `SELECT data FROM users WHERE id = $1 OR (email IS NOT NULL AND LOWER(email) = LOWER($2)) LIMIT 1`,
+        `SELECT data, notificaciones_activas FROM users WHERE id = $1 OR (email IS NOT NULL AND LOWER(email) = LOWER($2)) LIMIT 1`,
         [idQuery || '', emailQuery || '']
       );
       if (q && q.rows && q.rows.length > 0 && q.rows[0].data) {
-        return res.json({ status: "success", user: q.rows[0].data });
+        return res.json({
+          status: "success",
+          user: {
+            ...q.rows[0].data,
+            notificaciones_activas: q.rows[0].notificaciones_activas !== undefined
+              ? q.rows[0].notificaciones_activas
+              : (q.rows[0].data.notificaciones_activas !== false)
+          }
+        });
       }
     } catch (e) {
       console.warn("[PostgreSQL] Error in /api/auth/me:", (e as any)?.message || e);
@@ -5560,9 +5629,17 @@ app.get("/api/users/:id", async (req, res) => {
 
   if (pgPool) {
     try {
-      const q = await pgPool.query('SELECT data FROM users WHERE id = $1 LIMIT 1', [id]);
+      const q = await pgPool.query('SELECT data, notificaciones_activas FROM users WHERE id = $1 LIMIT 1', [id]);
       if (q && q.rows && q.rows.length > 0 && q.rows[0].data) {
-        return res.json({ status: "success", user: q.rows[0].data });
+        return res.json({
+          status: "success",
+          user: {
+            ...q.rows[0].data,
+            notificaciones_activas: q.rows[0].notificaciones_activas !== undefined
+              ? q.rows[0].notificaciones_activas
+              : (q.rows[0].data.notificaciones_activas !== false)
+          }
+        });
       }
     } catch (e) {
       console.warn("[PostgreSQL] Error in GET /api/users/:id:", (e as any)?.message || e);
@@ -5589,6 +5666,9 @@ app.post("/api/users", async (req, res) => {
   const nowIso = new Date().toISOString();
   if (!item.createdAt) item.createdAt = nowIso;
   item.updatedAt = nowIso;
+  if (item.notificaciones_activas === undefined) {
+    item.notificaciones_activas = item.permissions?.notificaciones_activas !== false;
+  }
 
   const store = getCachedData();
   if (!Array.isArray(store.users)) store.users = [];
@@ -5603,11 +5683,17 @@ app.post("/api/users", async (req, res) => {
   if (pgPool) {
     try {
       await pgPool.query(
-        `INSERT INTO users (id, data, email, role, updated_at) 
-         VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP) 
+        `INSERT INTO users (id, data, email, role, notificaciones_activas, updated_at) 
+         VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP) 
          ON CONFLICT (id) 
-         DO UPDATE SET data = EXCLUDED.data, email = EXCLUDED.email, role = EXCLUDED.role, updated_at = CURRENT_TIMESTAMP`,
-        [item.id, JSON.stringify(item), item.email ? String(item.email).toLowerCase().trim() : null, item.role || 'técnico']
+         DO UPDATE SET data = EXCLUDED.data, email = EXCLUDED.email, role = EXCLUDED.role, notificaciones_activas = EXCLUDED.notificaciones_activas, updated_at = CURRENT_TIMESTAMP`,
+        [
+          item.id,
+          JSON.stringify(item),
+          item.email ? String(item.email).toLowerCase().trim() : null,
+          item.role || 'técnico',
+          item.notificaciones_activas !== false
+        ]
       );
       if (item.forceRestore) {
         await pgPool.query('DELETE FROM deleted_ids WHERE id = $1', [item.id]);
@@ -5658,24 +5744,39 @@ const handleUpdateUserRoute = async (req: express.Request, res: express.Response
     };
     store.users.push(finalUser);
   }
+  if (finalUser.notificaciones_activas === undefined) {
+    finalUser.notificaciones_activas = finalUser.permissions?.notificaciones_activas !== false;
+  }
 
   // Direct SQL execution on PostgreSQL (UPDATE WHERE id = $1, with UPSERT fallback)
   if (pgPool) {
     try {
       const updateResult = await pgPool.query(
         `UPDATE users 
-         SET data = $1, email = $2, role = $3, updated_at = CURRENT_TIMESTAMP 
-         WHERE id = $4`,
-        [JSON.stringify(finalUser), finalUser.email ? String(finalUser.email).toLowerCase().trim() : null, finalUser.role || 'técnico', id]
+         SET data = $1, email = $2, role = $3, notificaciones_activas = $4, updated_at = CURRENT_TIMESTAMP 
+         WHERE id = $5`,
+        [
+          JSON.stringify(finalUser),
+          finalUser.email ? String(finalUser.email).toLowerCase().trim() : null,
+          finalUser.role || 'técnico',
+          finalUser.notificaciones_activas !== false,
+          id
+        ]
       );
 
       if (updateResult.rowCount === 0) {
         await pgPool.query(
-          `INSERT INTO users (id, data, email, role, updated_at) 
-           VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP) 
+          `INSERT INTO users (id, data, email, role, notificaciones_activas, updated_at) 
+           VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP) 
            ON CONFLICT (id) 
-           DO UPDATE SET data = EXCLUDED.data, email = EXCLUDED.email, role = EXCLUDED.role, updated_at = CURRENT_TIMESTAMP`,
-          [id, JSON.stringify(finalUser), finalUser.email ? String(finalUser.email).toLowerCase().trim() : null, finalUser.role || 'técnico']
+           DO UPDATE SET data = EXCLUDED.data, email = EXCLUDED.email, role = EXCLUDED.role, notificaciones_activas = EXCLUDED.notificaciones_activas, updated_at = CURRENT_TIMESTAMP`,
+          [
+            id,
+            JSON.stringify(finalUser),
+            finalUser.email ? String(finalUser.email).toLowerCase().trim() : null,
+            finalUser.role || 'técnico',
+            finalUser.notificaciones_activas !== false
+          ]
         );
       }
       console.log(`[PostgreSQL] User ${id} (${finalUser.displayName}) updated in DB successfully.`);
@@ -5693,61 +5794,6 @@ const handleUpdateUserRoute = async (req: express.Request, res: express.Response
 
 app.put("/api/users/:id", handleUpdateUserRoute);
 app.patch("/api/users/:id", handleUpdateUserRoute);
-
-// 8. Cronogramas
-app.get("/api/cronogramas", async (_req, res) => {
-  const store = getCachedData();
-  if (pgPool) {
-    try {
-      const q = await pgPool.query('SELECT id, data FROM cronogramas ORDER BY updated_at DESC');
-      const pgCron = (q.rows || []).map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null).filter(Boolean);
-      store.cronogramas = pgCron;
-      return res.json(pgCron);
-    } catch (e) {
-      console.warn("[PostgreSQL] Notice loading cronogramas from DB:", (e as any)?.message || e);
-    }
-  }
-  res.json(store.cronogramas || []);
-});
-app.post("/api/cronogramas", async (req, res) => {
-  const item = req.body;
-  if (!item || !item.id) return res.status(400).json({ error: "Invalid cronograma data" });
-  if (await isIdDeletedInServer(item.id) && !item.forceRestore) {
-    return res.status(410).json({ error: "Deleted", id: item.id });
-  }
-  const store = getCachedData();
-  if (!Array.isArray(store.cronogramas)) store.cronogramas = [];
-  const idx = store.cronogramas.findIndex((c: any) => c.id === item.id);
-  if (idx >= 0) store.cronogramas[idx] = { ...store.cronogramas[idx], ...item };
-  else store.cronogramas.push(item);
-  await pgUpsert('cronogramas', item.id, item, Boolean(item.forceRestore));
-  scheduleSaveToDisk();
-  const clientId = req.headers['x-client-id'] || null;
-  broadcastSse({ type: 'cronograma_updated', cronograma: item, clientId, time: Date.now() });
-  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
-  res.json({ status: "success", cronograma: item });
-});
-const handleUpdateCronogramaRoute = async (req: express.Request, res: express.Response) => {
-  const { id } = req.params;
-  if (!id) return res.status(400).json({ error: "Cronograma ID is required" });
-  if (await isIdDeletedInServer(id)) return res.status(410).json({ error: "Deleted", id });
-  const store = getCachedData();
-  if (!Array.isArray(store.cronogramas)) store.cronogramas = [];
-  const idx = store.cronogramas.findIndex((c: any) => c && c.id === id);
-  const existing = idx >= 0 ? store.cronogramas[idx] : (pgPool ? await pgGet('cronogramas', id) : null);
-  const item = { ...(existing || {}), ...(req.body || {}), id, updatedAt: monotonicUpdatedAt(existing, req.body?.updatedAt) };
-  const pgOk = await pgUpsert('cronogramas', id, item, false);
-  if (pgPool && !pgOk) return res.status(503).json({ error: "PostgreSQL save failed for cronograma" });
-  if (idx >= 0) store.cronogramas[idx] = item;
-  else store.cronogramas.push(item);
-  scheduleSaveToDisk();
-  const clientId = req.headers['x-client-id'] || null;
-  broadcastSse({ type: 'cronograma_updated', cronograma: item, clientId, time: Date.now() });
-  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
-  res.json({ status: "success", cronograma: item });
-};
-app.put("/api/cronogramas/:id", handleUpdateCronogramaRoute);
-app.patch("/api/cronogramas/:id", handleUpdateCronogramaRoute);
 
 // 9. App Data & Singletons (schedule_config, app_version, round_template)
 app.get("/api/app-data/:id", async (req, res) => {

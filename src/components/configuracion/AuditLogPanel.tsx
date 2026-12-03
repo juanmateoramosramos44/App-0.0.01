@@ -186,11 +186,9 @@ export const AuditLogPanel: React.FC = () => {
   const getEntityLabel = (entity: string) => {
     const map: Record<string, string> = {
       tasks: 'Tareas Operativas',
-      workOrders: 'Órdenes Preventivas (OT)',
       incidents: 'Incidencias & Novedades',
       requests: 'Solicitudes de Huéspedes',
       rounds: 'Rondas Diarias',
-      equipments: 'Equipos & Bombas',
       settings: 'Configuración Global',
       system: 'Sistema & Base de Datos'
     };
@@ -345,11 +343,9 @@ export const AuditLogPanel: React.FC = () => {
             >
               <option value="all">Todos los Módulos</option>
               <option value="tasks">Tareas</option>
-              <option value="workOrders">Órdenes Preventivas (OT)</option>
               <option value="incidents">Incidencias</option>
               <option value="requests">Solicitudes</option>
               <option value="rounds">Rondas</option>
-              <option value="equipments">Equipos</option>
               <option value="system">Sistema</option>
             </select>
           </div>

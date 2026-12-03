@@ -2,11 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useRef, useCallb
 import { 
   RoleMode, 
   NavigationTab,
-  Equipment, 
   DailyRound, 
-  PumpInspection, 
-  PreventivePlan, 
-  PreventiveWorkOrder, 
   SystemSettings,
   RoundShift,
   RoundCheckpoint,
@@ -24,17 +20,12 @@ import {
   ShiftType,
   ShiftSwapRequest,
   BulkScheduleParams,
-  Cronograma,
   MeterDefinition,
   MeterReadingRecord,
   BitacoraEntry
 } from '../types';
 import { 
-  INITIAL_EQUIPMENT, 
   INITIAL_ROUNDS, 
-  INITIAL_PUMP_INSPECTIONS, 
-  INITIAL_PREVENTIVE_PLANS, 
-  INITIAL_WORK_ORDERS, 
   INITIAL_SETTINGS,
   INITIAL_INCIDENTS,
   STANDARD_ROUND_CHECKPOINTS,
@@ -55,15 +46,10 @@ const resolveApiEndpoint = (collectionName: string, id?: string): string => {
   if (norm === 'tasks') return id ? `/api/tasks/${encodeURIComponent(id)}` : '/api/tasks';
   if (norm === 'schedules') return id ? `/api/schedules/${encodeURIComponent(id)}` : '/api/schedules';
   if (norm === 'shift-swaps') return id ? `/api/shift-swaps/${encodeURIComponent(id)}` : '/api/shift-swaps';
-  if (norm === 'cronogramas') return id ? `/api/cronogramas/${encodeURIComponent(id)}` : '/api/cronogramas';
   if (norm === 'meters' || norm === 'meter-definitions') return id ? `/api/meters/${encodeURIComponent(id)}` : '/api/meters';
   if (norm === 'meter-readings-log' || norm === 'meter-readings') return id ? `/api/meter-readings/${encodeURIComponent(id)}` : '/api/meter-readings';
-  if (norm === 'equipments') return id ? `/api/equipments/${encodeURIComponent(id)}` : '/api/equipments';
   if (norm === 'users') return id ? `/api/users/${encodeURIComponent(id)}` : '/api/users';
   if (norm === 'settings' || norm === 'hotel-settings') return '/api/settings';
-  if (norm === 'pump-inspections') return id ? `/api/pump-inspections/${encodeURIComponent(id)}` : '/api/pump-inspections';
-  if (norm === 'preventive-plans') return id ? `/api/preventive-plans/${encodeURIComponent(id)}` : '/api/preventive-plans';
-  if (norm === 'work-orders') return id ? `/api/work-orders/${encodeURIComponent(id)}` : '/api/work-orders';
   if (norm === 'uploaded-documents') return id ? `/api/uploaded-documents/${encodeURIComponent(id)}` : '/api/uploaded-documents';
   if (norm === 'document-folders') return id ? `/api/document-folders/${encodeURIComponent(id)}` : '/api/document-folders';
   return id ? `/api/app-data/${encodeURIComponent(id)}` : `/api/app-data/${encodeURIComponent(collectionName)}`;
@@ -115,7 +101,7 @@ export const arrayUnion = (...items: any[]) => items;
 export const onSnapshot = (_ref: any, _next?: any, _error?: any) => () => {};
 import { getCheckpointButtonAction, getFieldButtonAction, isCheckpointAlarmActive, getIncompleteCheckpoints, isCheckpointComplete, isCheckpointPhotoRequired, hasCheckpointRequiredPhoto, validateRoundCompletion, findTemplateCheckpoint } from '../utils/roundButtonUtils';
 import { mergeUniquePhotos, collectRoundPhotoUrls, compressRoundPhotos } from '../utils/imageCompression';
-import { sendSystemNotification, playAlertSound, requestNotificationPermission, isNotificationSupported, syncPushSubscriptionWithServer, broadcastServerPushNotification, getDeliveredNotificationIds, markNotificationDelivered, getQueuedNotifications } from '../lib/notifications';
+import { sendSystemNotification, playAlertSound, requestNotificationPermission, isNotificationSupported, syncPushSubscriptionWithServer, broadcastServerPushNotification, getActivePushEndpoint, getDeliveredNotificationIds, markNotificationDelivered, getQueuedNotifications } from '../lib/notifications';
 import { getLocalDateTimeString, getLocalDateString } from '../utils/dateUtils';
 import { performStateAudit, StateAuditResult, CANONICAL_INCIDENT_MAP, correctionsToAuditLogEntries, getInitialAuditLogs } from '../utils/stateAudit';
 import { AuditLogEntry } from '../types';
@@ -124,13 +110,10 @@ import { safeSetItem, safeGetItem, idbSet, idbGet, idbRemove } from '../utils/sa
 export const normalizeSectionId = (sec: string): string => {
   if (!sec) return '';
   const s = sec.toLowerCase().trim();
-  if (s === 'equipos') return 'bombas';
-  if (s === 'preventivos') return 'preventivo';
   if (s === 'hojasvida') return 'hojas_vida';
   if (s === 'ajustes' || s === 'settings') return 'configuraciones';
   if (s === 'task' || s === 'tasks') return 'tareas';
   if (s === 'horario' || s === 'schedules' || s === 'schedule') return 'horarios';
-  if (s === 'cronogramas' || s === 'cronograma') return 'cronograma';
   return s;
 };
 
@@ -281,6 +264,8 @@ interface MaintenanceContextType {
   verifyAdminPin: (pin: string) => boolean;
   selectedTab: NavigationTab;
   setSelectedTab: (tab: NavigationTab) => void;
+  deepLinkTaskId: string | null;
+  clearDeepLinkTaskId: () => void;
   
   // Real-time Cloud Sync
   isCloudSynced: boolean;
@@ -311,15 +296,6 @@ interface MaintenanceContextType {
   toggleTaskChecklistItem: (taskId: string, itemId: string) => Promise<void>;
   addTaskComment: (taskId: string, text: string, photos?: string[]) => Promise<void>;
 
-  // Equipment
-  equipments: Equipment[];
-  addEquipment: (eq: Omit<Equipment, 'id'>) => Promise<void>;
-  updateEquipment: (id: string, data: Partial<Equipment>) => Promise<void>;
-  deleteEquipment: (id: string) => Promise<void>;
-  clearGenericImportedEquipments: () => Promise<void>;
-  cleanAllImportedEquipments: () => Promise<void>;
-  restoreOfficialEquipmentPark: () => Promise<void>;
-
   // Uploaded Documents
   uploadedDocuments: UploadedDocument[];
   addUploadedDocument: (doc: Omit<UploadedDocument, 'id'>, options?: { silent?: boolean; onOptimistic?: (doc: UploadedDocument) => void }) => Promise<UploadedDocument>;
@@ -341,10 +317,6 @@ interface MaintenanceContextType {
   addUser: (user: Omit<User, 'id' | 'createdAt'>) => Promise<void>;
   updateUser: (id: string, data: Partial<User>) => Promise<void>;
   deleteUser: (id: string) => Promise<void>;
-  
-  // Pump Inspections
-  pumpInspections: PumpInspection[];
-  addPumpInspection: (insp: Omit<PumpInspection, 'id'>) => Promise<void>;
   
   // Rounds
   rounds: DailyRound[];
@@ -409,20 +381,6 @@ interface MaintenanceContextType {
   deleteRound: (roundId: string) => Promise<void>;
   resumeRound: (round: DailyRound) => void;
   
-  // Preventive
-  preventivePlans: PreventivePlan[];
-  workOrders: PreventiveWorkOrder[];
-  createPreventivePlan: (plan: Omit<PreventivePlan, 'id'>) => Promise<void>;
-  updatePreventivePlan: (id: string, data: Partial<PreventivePlan>) => Promise<void>;
-  deletePreventivePlan: (id: string) => Promise<void>;
-  executeWorkOrder: (orderId: string, result: {
-    steps: { id: string; description: string; completed: boolean }[];
-    usedMaterials: string[];
-    technicianNotes: string;
-    durationMinutes: number;
-  }) => Promise<void>;
-  createWorkOrderFromPlan: (planId: string, scheduledDate: string, technician: string) => Promise<void>;
-  
   // Settings & System
   settings: SystemSettings;
   updateSettings: (newSettings: Partial<SystemSettings>) => Promise<void>;
@@ -469,12 +427,6 @@ interface MaintenanceContextType {
   requestShiftSwap: (swap: Omit<ShiftSwapRequest, 'id' | 'createdAt' | 'status'>) => Promise<void>;
   resolveShiftSwap: (swapId: string, approved: boolean) => Promise<void>;
 
-  // Cronogramas (Master Timeline & Schedules)
-  cronogramas: Cronograma[];
-  addCronograma: (data: Omit<Cronograma, 'id' | 'createdAt' | 'updatedAt'>) => Promise<Cronograma>;
-  updateCronograma: (id: string, data: Partial<Cronograma>) => Promise<void>;
-  deleteCronograma: (id: string) => Promise<void>;
-
   // Meters & Meter Readings (Lectura de Contadores)
   meters: MeterDefinition[];
   meterReadingsLog: MeterReadingRecord[];
@@ -494,12 +446,8 @@ const MaintenanceContext = createContext<MaintenanceContextType | null>(null);
 
 const STORAGE_KEYS = {
   ROLE: 'hotel_maint_role',
-  EQUIPMENT: 'hotel_maint_equipment',
   ROUNDS: 'hotel_maint_rounds',
   ACTIVE_ROUND: 'hotel_maint_active_round',
-  INSPECTIONS: 'hotel_maint_inspections',
-  PLANS: 'hotel_maint_plans',
-  WORK_ORDERS: 'hotel_maint_orders',
   SETTINGS: 'hotel_maint_settings',
   INCIDENTS: 'hotel_maint_incidents',
   DOCUMENTS: 'hotel_maint_documents',
@@ -508,26 +456,20 @@ const STORAGE_KEYS = {
   SCHEDULES: 'hotel_maint_schedules',
   SHIFT_SWAPS: 'hotel_maint_shift_swaps',
   AUDIT_LOGS: 'hotel_maint_audit_logs',
-  CRONOGRAMAS: 'hotel_maint_cronogramas',
   METERS: 'hotel_maint_meters',
   METER_READINGS_LOG: 'hotel_maint_meter_readings_log',
   PENDING_OFFLINE_ROUNDS: 'hotel_maint_pending_offline_rounds',
   BITACORA: 'hotel_maint_bitacora',
 };
 
-const DELETED_EQUIPMENT_STORAGE_KEY = 'hotel_maint_deleted_eq_ids';
 const DELETED_ROUNDS_STORAGE_KEY = 'hotel_maint_deleted_round_ids';
 const DELETED_REQUESTS_STORAGE_KEY = 'hotel_maint_deleted_request_ids';
 const DELETED_INCIDENTS_STORAGE_KEY = 'hotel_maint_deleted_inc_ids';
 const DELETED_USERS_STORAGE_KEY = 'hotel_maint_deleted_user_ids';
 const DELETED_TASKS_STORAGE_KEY = 'hotel_maint_deleted_task_ids';
 const DELETED_SCHEDULES_STORAGE_KEY = 'hotel_maint_deleted_schedules_v1';
-const DELETED_CRONOGRAMAS_STORAGE_KEY = 'hotel_maint_deleted_cronogramas_v1';
 const DELETED_METERS_STORAGE_KEY = 'hotel_maint_deleted_meters_v1';
 const DELETED_METER_READINGS_STORAGE_KEY = 'hotel_maint_deleted_meter_readings_v1';
-const DELETED_PUMP_INSPECTIONS_STORAGE_KEY = 'hotel_maint_deleted_insp_ids';
-const DELETED_PREVENTIVE_PLANS_STORAGE_KEY = 'hotel_maint_deleted_plan_ids';
-const DELETED_WORK_ORDERS_STORAGE_KEY = 'hotel_maint_deleted_ot_ids';
 const DELETED_UPLOADED_DOCS_STORAGE_KEY = 'hotel_maint_deleted_doc_ids';
 const DELETED_DOC_FOLDERS_STORAGE_KEY = 'hotel_maint_deleted_folder_ids';
 const DELETED_SHIFT_SWAPS_STORAGE_KEY = 'hotel_maint_deleted_swap_ids';
@@ -774,34 +716,6 @@ const unmarkDeletedIncidentId = (id: string) => {
   }
 };
 
-const getDeletedEquipmentIds = (): Set<string> => {
-  try {
-    const raw = localStorage.getItem(DELETED_EQUIPMENT_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return new Set(parsed);
-    }
-  } catch (e) {
-    console.warn('Error reading deleted equipment ids:', e);
-  }
-  return new Set();
-};
-
-const markDeletedEquipmentId = (id: string) => {
-  unmarkLocalCreation(id);
-  const set = getDeletedEquipmentIds();
-  set.add(id);
-  localStorage.setItem(DELETED_EQUIPMENT_STORAGE_KEY, JSON.stringify(Array.from(set)));
-};
-
-const unmarkDeletedEquipmentId = (id: string) => {
-  const set = getDeletedEquipmentIds();
-  if (set.has(id)) {
-    set.delete(id);
-    localStorage.setItem(DELETED_EQUIPMENT_STORAGE_KEY, JSON.stringify(Array.from(set)));
-  }
-};
-
 const CANONICAL_HISTORICAL_ROUND_IDS = new Set<string>();
 const CANONICAL_HISTORICAL_ROUNDS_MAP = new Map<string, DailyRound>();
 const sessionDeletedRoundIds = new Map<string, number>();
@@ -951,35 +865,6 @@ const unmarkDeletedScheduleId = (id: string) => {
   }
 };
 
-const getDeletedCronogramaIds = (): Set<string> => {
-  try {
-    const raw = localStorage.getItem(DELETED_CRONOGRAMAS_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return new Set(parsed);
-    }
-  } catch (e) {
-    console.warn('Error reading deleted cronograma ids:', e);
-  }
-  return new Set();
-};
-
-const markDeletedCronogramaId = (id: string) => {
-  unmarkLocalCreation(id);
-  const set = getDeletedCronogramaIds();
-  set.add(id);
-  localStorage.setItem(DELETED_CRONOGRAMAS_STORAGE_KEY, JSON.stringify(Array.from(set)));
-};
-
-const unmarkDeletedCronogramaId = (id: string) => {
-  recentLocalDeletions.delete(id);
-  const set = getDeletedCronogramaIds();
-  if (set.has(id)) {
-    set.delete(id);
-    localStorage.setItem(DELETED_CRONOGRAMAS_STORAGE_KEY, JSON.stringify(Array.from(set)));
-  }
-};
-
 const readDeletedSetByKey = (storageKey: string): Set<string> => {
   try {
     const raw = localStorage.getItem(storageKey);
@@ -1009,18 +894,6 @@ const unmarkDeletedByKey = (storageKey: string, id: string) => {
   }
 };
 
-const getDeletedPumpInspectionIds = (): Set<string> => readDeletedSetByKey(DELETED_PUMP_INSPECTIONS_STORAGE_KEY);
-const markDeletedPumpInspectionId = (id: string) => markDeletedByKey(DELETED_PUMP_INSPECTIONS_STORAGE_KEY, id);
-const unmarkDeletedPumpInspectionId = (id: string) => unmarkDeletedByKey(DELETED_PUMP_INSPECTIONS_STORAGE_KEY, id);
-
-const getDeletedPreventivePlanIds = (): Set<string> => readDeletedSetByKey(DELETED_PREVENTIVE_PLANS_STORAGE_KEY);
-const markDeletedPreventivePlanId = (id: string) => markDeletedByKey(DELETED_PREVENTIVE_PLANS_STORAGE_KEY, id);
-const unmarkDeletedPreventivePlanId = (id: string) => unmarkDeletedByKey(DELETED_PREVENTIVE_PLANS_STORAGE_KEY, id);
-
-const getDeletedWorkOrderIds = (): Set<string> => readDeletedSetByKey(DELETED_WORK_ORDERS_STORAGE_KEY);
-const markDeletedWorkOrderId = (id: string) => markDeletedByKey(DELETED_WORK_ORDERS_STORAGE_KEY, id);
-const unmarkDeletedWorkOrderId = (id: string) => unmarkDeletedByKey(DELETED_WORK_ORDERS_STORAGE_KEY, id);
-
 const getDeletedUploadedDocumentIds = (): Set<string> => readDeletedSetByKey(DELETED_UPLOADED_DOCS_STORAGE_KEY);
 const markDeletedUploadedDocumentId = (id: string) => markDeletedByKey(DELETED_UPLOADED_DOCS_STORAGE_KEY, id);
 const unmarkDeletedUploadedDocumentId = (id: string) => unmarkDeletedByKey(DELETED_UPLOADED_DOCS_STORAGE_KEY, id);
@@ -1038,17 +911,12 @@ const getAllDeletedIds = (): Set<string> => {
   [
     getDeletedRequestIds(),
     getDeletedIncidentIds(),
-    getDeletedEquipmentIds(),
     getDeletedRoundIds(),
     getDeletedUserIds(),
     getDeletedTaskIds(),
     getDeletedScheduleIds(),
-    getDeletedCronogramaIds(),
     getDeletedMeterIds(),
     getDeletedMeterReadingIds(),
-    getDeletedPumpInspectionIds(),
-    getDeletedPreventivePlanIds(),
-    getDeletedWorkOrderIds(),
     getDeletedUploadedDocumentIds(),
     getDeletedDocumentFolderIds(),
     getDeletedShiftSwapIds()
@@ -1061,17 +929,12 @@ const markDeletedAnyId = (id: string) => {
   if (!id) return;
   if (id.startsWith('req-')) markDeletedRequestId(id);
   else if (id.startsWith('inc-') || id.startsWith('inc_')) markDeletedIncidentId(id);
-  else if (id.startsWith('eq-')) markDeletedEquipmentId(id);
   else if (id.startsWith('rnd-')) markDeletedRoundId(id);
   else if (id.startsWith('usr-')) markDeletedUserId(id);
   else if (id.startsWith('task-')) markDeletedTaskId(id);
   else if (id.startsWith('sched-')) markDeletedScheduleId(id);
-  else if (id.startsWith('cron-')) markDeletedCronogramaId(id);
   else if (id.startsWith('med-') || id.startsWith('meter-') || id.startsWith('MED-') || id.startsWith('meter_')) markDeletedMeterId(id);
   else if (id.startsWith('rd-') || id.startsWith('reading-') || id.startsWith('log-')) markDeletedMeterReadingId(id);
-  else if (id.startsWith('insp-')) markDeletedPumpInspectionId(id);
-  else if (id.startsWith('plan-')) markDeletedPreventivePlanId(id);
-  else if (id.startsWith('ot-')) markDeletedWorkOrderId(id);
   else if (id.startsWith('doc-')) markDeletedUploadedDocumentId(id);
   else if (id.startsWith('folder-')) markDeletedDocumentFolderId(id);
   else if (id.startsWith('swap-')) markDeletedShiftSwapId(id);
@@ -1316,50 +1179,6 @@ const mergeScheduleLists = (
   const merged = Array.from(dateTechMap.values());
   merged.sort((a, b) => (a.date || '').localeCompare(b.date || ''));
   return merged;
-};
-
-const mergeCronogramaLists = (
-  baseList: Cronograma[],
-  incomingList: Cronograma[],
-  deletedIds: Set<string>,
-  isServerAuthoritative: boolean = false,
-  localPendingIds?: Set<string>
-): Cronograma[] => {
-  const map = new Map<string, Cronograma>();
-
-  const processItem = (item: Cronograma) => {
-    if (!item || !item.id || deletedIds.has(item.id) || isRecentlyLocallyDeleted(item.id)) return;
-    const existing = map.get(item.id);
-    if (!existing) {
-      map.set(item.id, { ...item });
-    } else {
-      const timeExisting = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
-      const timeIncoming = new Date(item.updatedAt || item.createdAt || 0).getTime();
-      map.set(item.id, timeIncoming >= timeExisting ? { ...existing, ...item } : { ...item, ...existing });
-    }
-  };
-
-  if (isServerAuthoritative && Array.isArray(incomingList)) {
-    incomingList.forEach(processItem);
-    if (localPendingIds && localPendingIds.size > 0) {
-      (baseList || []).forEach(item => {
-        if (item && item.id && localPendingIds.has(item.id) && !deletedIds.has(item.id) && !isRecentlyLocallyDeleted(item.id)) {
-          processItem(item);
-        }
-      });
-    }
-  } else {
-    (baseList || []).forEach(processItem);
-    (incomingList || []).forEach(processItem);
-  }
-
-  const res = Array.from(map.values());
-  res.sort((a, b) => {
-    const timeA = new Date(b.updatedAt || b.createdAt || 0).getTime();
-    const timeB = new Date(a.updatedAt || a.createdAt || 0).getTime();
-    return timeA - timeB;
-  });
-  return res;
 };
 
 const mergeGenericAuthoritative = <T extends { id: string }>(
@@ -2297,45 +2116,6 @@ const areRoundsEqual = (a: DailyRound[], b: DailyRound[]): boolean => {
   return true;
 };
 
-const mergeEquipmentLists = (
-  baseList: Equipment[],
-  incomingList: Equipment[],
-  deletedIds: Set<string>,
-  isServerAuthoritative: boolean = false,
-  localPendingIds?: Set<string>
-): Equipment[] => {
-  const map = new Map<string, Equipment>();
-
-  const upsert = (e: Equipment) => {
-    if (!e || !e.id || deletedIds.has(e.id) || isRecentlyLocallyDeleted(e.id)) return;
-    const existing = map.get(e.id);
-    if (!existing) {
-      map.set(e.id, e);
-    } else {
-      const timeExisting = new Date((existing as any).lastUpdated || (existing as any).createdAt || existing.lastInspectionDate || existing.installationDate || 0).getTime();
-      const timeIncoming = new Date((e as any).lastUpdated || (e as any).createdAt || e.lastInspectionDate || e.installationDate || 0).getTime();
-      if (timeIncoming >= timeExisting) {
-        map.set(e.id, { ...existing, ...e });
-      }
-    }
-  };
-
-  if (isServerAuthoritative && Array.isArray(incomingList)) {
-    incomingList.forEach(upsert);
-    if (localPendingIds && localPendingIds.size > 0) {
-      (baseList || []).forEach(e => {
-        if (e && e.id && localPendingIds.has(e.id) && !deletedIds.has(e.id) && !isRecentlyLocallyDeleted(e.id)) {
-          upsert(e);
-        }
-      });
-    }
-  } else {
-    (baseList || []).forEach(upsert);
-    (incomingList || []).forEach(upsert);
-  }
-  return Array.from(map.values());
-};
-
 export const deduplicateMeters = (
   list: MeterDefinition[],
   deletedIds?: Set<string>
@@ -2799,22 +2579,54 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     return 'admin';
   });
 
+  const VALID_NAVIGATION_TABS: NavigationTab[] = [
+    'dashboard', 'rondas', 'bitacora', 'contadores', 'hojas_vida',
+    'incidencias', 'solicitudes', 'tareas', 'horarios', 'usuarios', 'configuraciones'
+  ];
+
   const [selectedTab, setSelectedTabState] = useState<NavigationTab>(() => {
     try {
       if (typeof window !== 'undefined') {
         const urlParams = new URLSearchParams(window.location.search);
         const queryTab = urlParams.get('tab') as NavigationTab | null;
-        if (queryTab && ['dashboard', 'rondas', 'bitacora', 'contadores', 'bombas', 'hojas_vida', 'incidencias', 'preventivo', 'solicitudes', 'tareas', 'cronograma', 'horarios', 'usuarios', 'configuraciones'].includes(queryTab)) {
+        if (queryTab && VALID_NAVIGATION_TABS.includes(queryTab)) {
           return queryTab;
+        }
+        if (urlParams.get('taskId')) {
+          return 'tareas';
         }
       }
       const saved = sessionStorage.getItem('hotel_maint_active_tab') || localStorage.getItem('hotel_maint_active_tab');
-      if (saved) return saved as NavigationTab;
+      if (saved && VALID_NAVIGATION_TABS.includes(saved as NavigationTab)) return saved as NavigationTab;
     } catch (e) {
       console.error('Error loading tab:', e);
     }
     return 'dashboard';
   });
+
+  const [deepLinkTaskId, setDeepLinkTaskId] = useState<string | null>(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        const urlParams = new URLSearchParams(window.location.search);
+        const qTask = urlParams.get('taskId');
+        return qTask ? qTask.trim() : null;
+      }
+    } catch {}
+    return null;
+  });
+
+  const clearDeepLinkTaskId = useCallback(() => {
+    setDeepLinkTaskId(null);
+    try {
+      if (typeof window !== 'undefined' && window.history?.replaceState) {
+        const url = new URL(window.location.href);
+        if (url.searchParams.has('taskId')) {
+          url.searchParams.delete('taskId');
+          window.history.replaceState({}, '', url.toString());
+        }
+      }
+    } catch {}
+  }, []);
 
   const setSelectedTab = useCallback((tab: NavigationTab) => {
     setSelectedTabState(tab);
@@ -2834,8 +2646,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       try {
         const urlParams = new URLSearchParams(window.location.search);
         const queryTab = urlParams.get('tab') as NavigationTab | null;
-        if (queryTab && ['dashboard', 'rondas', 'bitacora', 'contadores', 'bombas', 'hojas_vida', 'incidencias', 'preventivo', 'solicitudes', 'tareas', 'cronograma', 'horarios', 'usuarios', 'configuraciones'].includes(queryTab)) {
+        const queryTaskId = urlParams.get('taskId');
+        if (queryTab && ['dashboard', 'rondas', 'bitacora', 'contadores', 'hojas_vida', 'incidencias', 'solicitudes', 'tareas', 'horarios', 'usuarios', 'configuraciones'].includes(queryTab)) {
           setSelectedTab(queryTab);
+        } else if (queryTaskId) {
+          setSelectedTab('tareas');
+        }
+        if (queryTaskId) {
+          setDeepLinkTaskId(queryTaskId.trim());
         }
       } catch (e) {}
     };
@@ -2845,13 +2663,26 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     const handleSwMessage = (event: MessageEvent) => {
       if (event.data?.type === 'NAVIGATE_TAB') {
         const targetUrl = event.data.url || '';
+        const explicitTaskId = event.data.taskId ? String(event.data.taskId).trim() : '';
         try {
           const urlObj = new URL(targetUrl, window.location.origin);
           const tab = urlObj.searchParams.get('tab') as NavigationTab | null;
-          if (tab && ['dashboard', 'rondas', 'bitacora', 'contadores', 'bombas', 'hojas_vida', 'incidencias', 'preventivo', 'solicitudes', 'tareas', 'cronograma', 'horarios', 'usuarios', 'configuraciones'].includes(tab)) {
+          const urlTaskId = urlObj.searchParams.get('taskId') ? String(urlObj.searchParams.get('taskId')).trim() : '';
+          const resolvedTaskId = explicitTaskId || urlTaskId;
+          if (tab && ['dashboard', 'rondas', 'bitacora', 'contadores', 'hojas_vida', 'incidencias', 'solicitudes', 'tareas', 'horarios', 'usuarios', 'configuraciones'].includes(tab)) {
             setSelectedTab(tab);
+          } else if (resolvedTaskId) {
+            setSelectedTab('tareas');
           }
-        } catch (e) {}
+          if (resolvedTaskId) {
+            setDeepLinkTaskId(resolvedTaskId);
+          }
+        } catch (e) {
+          if (explicitTaskId) {
+            setSelectedTab('tareas');
+            setDeepLinkTaskId(explicitTaskId);
+          }
+        }
       } else if (event.data?.type === 'TRIGGER_FLUSH_PENDING_ROUNDS' || event.data?.type === 'ROUND_SYNCED_IN_BG') {
         void (window as any).__hotelFlushPendingRounds?.();
       }
@@ -3080,20 +2911,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     return [];
   });
 
-  const [cronogramas, setCronogramas] = useState<Cronograma[]>(() => {
-    const deletedIds = getDeletedCronogramaIds();
-    const saved = localStorage.getItem(STORAGE_KEYS.CRONOGRAMAS);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed.filter((c: Cronograma) => c && c.id && !deletedIds.has(c.id));
-        }
-      } catch (e) { console.error(e); }
-    }
-    return [];
-  });
-
   const [meters, setMeters] = useState<MeterDefinition[]>(() => {
     const deletedIds = getDeletedMeterIds();
     const saved = localStorage.getItem(STORAGE_KEYS.METERS);
@@ -3140,20 +2957,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   });
   const meterReadingsLogRef = useRef<MeterReadingRecord[]>(meterReadingsLog);
   useEffect(() => { meterReadingsLogRef.current = meterReadingsLog; }, [meterReadingsLog]);
-
-  const [equipments, setEquipments] = useState<Equipment[]>(() => {
-    const deletedIds = getDeletedEquipmentIds();
-    const saved = localStorage.getItem(STORAGE_KEYS.EQUIPMENT);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          return parsed.filter(e => e && e.id && !deletedIds.has(e.id));
-        }
-      } catch (e) { console.error(e); }
-    }
-    return [];
-  });
 
   // Rondas del sistema (100% autoritarias desde el servidor 24/7, cero rondas fantasma en progreso desde caché antigua)
   const getValidLocalActiveRound = (): DailyRound | null => {
@@ -3263,42 +3066,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   });
   const bitacoraRef = useRef<BitacoraEntry[]>(bitacora);
   useEffect(() => { bitacoraRef.current = bitacora; }, [bitacora]);
-
-  const [pumpInspections, setPumpInspections] = useState<PumpInspection[]>(() => {
-    const deletedIds = getDeletedPumpInspectionIds();
-    const saved = localStorage.getItem(STORAGE_KEYS.INSPECTIONS);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed.filter((p: PumpInspection) => p && p.id && !deletedIds.has(p.id));
-      } catch (e) { console.error(e); }
-    }
-    return [];
-  });
-
-  const [preventivePlans, setPreventivePlans] = useState<PreventivePlan[]>(() => {
-    const deletedIds = getDeletedPreventivePlanIds();
-    const saved = localStorage.getItem(STORAGE_KEYS.PLANS);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed.filter((p: PreventivePlan) => p && p.id && !deletedIds.has(p.id));
-      } catch (e) { console.error(e); }
-    }
-    return [];
-  });
-
-  const [workOrders, setWorkOrders] = useState<PreventiveWorkOrder[]>(() => {
-    const deletedIds = getDeletedWorkOrderIds();
-    const saved = localStorage.getItem(STORAGE_KEYS.WORK_ORDERS);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed.filter((w: PreventiveWorkOrder) => w && w.id && !deletedIds.has(w.id));
-      } catch (e) { console.error(e); }
-    }
-    return [];
-  });
 
   const [uploadedDocuments, setUploadedDocuments] = useState<UploadedDocument[]>(() => {
     const deletedIds = getDeletedUploadedDocumentIds();
@@ -3451,7 +3218,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     // Valores por defecto por rol solo si visibleSections NO ha sido configurado en el usuario
     if (currentUser.role === 'admin') return true;
     if (currentUser.role === 'housekeeping') return ['dashboard', 'rondas', 'incidencias'].includes(normalizedTarget);
-    if (currentUser.role === 'técnico') return ['dashboard', 'rondas', 'bitacora', 'bombas', 'hojas_vida', 'incidencias', 'preventivo', 'cronograma', 'contadores', 'solicitudes', 'tareas', 'horarios'].includes(normalizedTarget);
+    if (currentUser.role === 'técnico') return ['dashboard', 'rondas', 'bitacora', 'hojas_vida', 'incidencias', 'contadores', 'solicitudes', 'tareas', 'horarios'].includes(normalizedTarget);
     return normalizedTarget === 'rondas';
   }, [currentUser]);
 
@@ -4317,12 +4084,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     return () => clearTimeout(handle);
   }, [incidents]);
   useEffect(() => {
-    const handle = setTimeout(() => {
-      try { localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify(equipments)); } catch (e) {}
-    }, 200);
-    return () => clearTimeout(handle);
-  }, [equipments]);
-  useEffect(() => {
     if (!isInitialFetchDone.current && (!rounds || rounds.length === 0)) return;
     const handle = setTimeout(() => {
       safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(rounds || []));
@@ -4490,24 +4251,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }
     }
   }, [roundTemplate, reconcileActiveRoundWithTemplate, activeRound]);
-  useEffect(() => {
-    const handle = setTimeout(() => {
-      try { localStorage.setItem(STORAGE_KEYS.INSPECTIONS, JSON.stringify(pumpInspections)); } catch (e) {}
-    }, 200);
-    return () => clearTimeout(handle);
-  }, [pumpInspections]);
-  useEffect(() => {
-    const handle = setTimeout(() => {
-      try { localStorage.setItem(STORAGE_KEYS.PLANS, JSON.stringify(preventivePlans)); } catch (e) {}
-    }, 200);
-    return () => clearTimeout(handle);
-  }, [preventivePlans]);
-  useEffect(() => {
-    const handle = setTimeout(() => {
-      try { localStorage.setItem(STORAGE_KEYS.WORK_ORDERS, JSON.stringify(workOrders)); } catch (e) {}
-    }, 200);
-    return () => clearTimeout(handle);
-  }, [workOrders]);
   useEffect(() => {
     const handle = setTimeout(() => {
       try { localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings)); } catch (e) {}
@@ -4827,8 +4570,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       const prevTask = (previousList || []).find(t => t.id === newTask.id);
       const isNew = !isKnownInSession && !prevTask;
       const prevSavedData = taskDataMap[newTask.id];
+      const prevAssignedIdsKey = Array.isArray(prevTask?.assignedToIds) ? prevTask.assignedToIds.join(',') : '';
+      const currAssignedIdsKey = Array.isArray(newTask.assignedToIds) ? newTask.assignedToIds.join(',') : '';
       const hasAssignmentChanged = prevTask 
-        ? (prevTask.assignedToName !== newTask.assignedToName || prevTask.assignedToId !== newTask.assignedToId)
+        ? (prevTask.assignedToName !== newTask.assignedToName || prevTask.assignedToId !== newTask.assignedToId || prevAssignedIdsKey !== currAssignedIdsKey)
         : (prevSavedData && prevSavedData.assignedTo && prevSavedData.assignedTo !== newTask.assignedToName);
       const hasStatusChanged = prevTask
         ? prevTask.status !== newTask.status
@@ -4842,24 +4587,39 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         (newTask.createdByName && userName && (normalizeStr(newTask.createdByName) === userName || normalizeStr(newTask.createdByName).includes(userName) || userName.includes(normalizeStr(newTask.createdByName))))
       );
 
-      // Check assignment
+      // Check assignment across single and multi-assignee fields
+      const assignedIdsList = Array.isArray(newTask.assignedToIds) ? newTask.assignedToIds : [];
+      const assignedNamesList = Array.isArray(newTask.assignedToNames) ? newTask.assignedToNames : [];
       const assignTarget = normalizeStr(newTask.assignedToName || '');
+      const matchesNameEntry = (raw: string) => {
+        const norm = normalizeStr(raw);
+        if (!norm || norm === 'sin asignar' || norm === 'todo el equipo') return false;
+        return Boolean(
+          (userName && (norm === userName || norm.includes(userName) || userName.includes(norm))) ||
+          (userEmail && (norm === userEmail || norm.includes(userEmail) || userEmail.includes(norm)))
+        );
+      };
       const isAssignedSpecificallyToMe = Boolean(
         (newTask.assignedToId && activeMe.id && newTask.assignedToId === activeMe.id) ||
+        (activeMe.id && assignedIdsList.includes(activeMe.id)) ||
+        (userEmail && assignedIdsList.some(idItem => String(idItem || '').toLowerCase().trim() === userEmail)) ||
+        assignedIdsList.some(idItem => matchesNameEntry(idItem)) ||
+        assignedNamesList.some(nameItem => matchesNameEntry(nameItem)) ||
         (assignTarget && (
           (userName && (assignTarget === userName || assignTarget.includes(userName) || userName.includes(assignTarget))) ||
           (userEmail && (assignTarget === userEmail || assignTarget.includes(userEmail) || userEmail.includes(assignTarget)))
         ))
       );
 
-      const isGeneralOrTeam = !assignTarget || 
+      const hasExplicitMultiAssignees = assignedIdsList.length > 0 || assignedNamesList.length > 0;
+      const isGeneralOrTeam = !hasExplicitMultiAssignees && (!assignTarget || 
         assignTarget.includes('todo el equipo') || 
         assignTarget.includes('todos') || 
         assignTarget.includes('general') || 
         assignTarget.includes('sin asignar') || 
         assignTarget === 'mantenimiento' || 
         assignTarget === 'tecnicos' ||
-        assignTarget === 'tecnico';
+        assignTarget === 'tecnico');
 
       // -----------------------------------------------------------------
       // A) NOTIFICACIÓN CUANDO SE ASIGNA UNA NUEVA TAREA AL USUARIO
@@ -5884,8 +5644,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   roundsRef.current = rounds;
   const activeRoundRef = useRef(activeRound);
   activeRoundRef.current = activeRound;
-  const equipmentsRef = useRef(equipments);
-  equipmentsRef.current = equipments;
   const incidentsRef = useRef(incidents);
   incidentsRef.current = incidents;
   const requestsRef = useRef(requests);
@@ -5894,12 +5652,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   tasksRef.current = tasks;
   const usersRef = useRef(users);
   usersRef.current = users;
-  const pumpInspectionsRef = useRef(pumpInspections);
-  pumpInspectionsRef.current = pumpInspections;
-  const preventivePlansRef = useRef(preventivePlans);
-  preventivePlansRef.current = preventivePlans;
-  const workOrdersRef = useRef(workOrders);
-  workOrdersRef.current = workOrders;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const uploadedDocumentsRef = useRef(uploadedDocuments);
@@ -5912,8 +5664,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   schedulesRef.current = schedules;
   const shiftSwapRequestsRef = useRef(shiftSwapRequests);
   shiftSwapRequestsRef.current = shiftSwapRequests;
-  const cronogramasRef = useRef(cronogramas);
-  cronogramasRef.current = cronogramas;
 
   // -------------------------------------------------------------
   // AUTOMATIC SERVER ROUNDS UPLOAD & OFFLINE QUEUE RECONCILIATION
@@ -6114,29 +5864,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         }
       }
 
-      if (Array.isArray(data.equipments) && !shouldSkipStale('equipments')) {
-        const deletedEquipmentIds = reconcileServerDeletedCollectionIds(
-          DELETED_EQUIPMENT_STORAGE_KEY,
-          serverDeletedList,
-          data.equipments
-        );
-        const cleanEquipments = data.equipments.filter(
-          (e: any) => e && e.id && !deletedEquipmentIds.has(e.id) && !isRecentlyLocallyDeleted(e.id)
-        );
-        const mergedEquipments = mergeEquipmentLists(
-          equipmentsRef.current || [],
-          cleanEquipments,
-          deletedEquipmentIds,
-          true,
-          pendingCreations
-        );
-        if (JSON.stringify(mergedEquipments) !== JSON.stringify(equipmentsRef.current)) {
-          equipmentsRef.current = mergedEquipments;
-          setEquipments(mergedEquipments);
-          localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify(mergedEquipments));
-        }
-      }
-
       if ((Array.isArray(data.incidents) || Array.isArray(data.rounds)) && !shouldSkipStale('incidents')) {
         const deletedIncidentIds = reconcileServerDeletedCollectionIds(
           DELETED_INCIDENTS_STORAGE_KEY,
@@ -6218,66 +5945,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           setTasks(mergedTasks);
           localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(mergedTasks));
           idbSet(STORAGE_KEYS.TASKS, mergedTasks).catch(() => {});
-        }
-      }
-
-      if (Array.isArray(data.pumpInspections) && !shouldSkipStale('pumpInspections')) {
-        const deletedInspIds = reconcileServerDeletedCollectionIds(
-          DELETED_PUMP_INSPECTIONS_STORAGE_KEY,
-          serverDeletedList,
-          data.pumpInspections
-        );
-        const mergedInsp = mergeGenericAuthoritative(
-          pumpInspectionsRef.current || [],
-          data.pumpInspections,
-          deletedInspIds,
-          pendingCreations,
-          true
-        );
-        if (JSON.stringify(mergedInsp) !== JSON.stringify(pumpInspectionsRef.current)) {
-          pumpInspectionsRef.current = mergedInsp;
-          setPumpInspections(mergedInsp);
-          localStorage.setItem(STORAGE_KEYS.INSPECTIONS, JSON.stringify(mergedInsp));
-        }
-      }
-
-      if (Array.isArray(data.preventivePlans) && !shouldSkipStale('preventivePlans')) {
-        const deletedPlanIds = reconcileServerDeletedCollectionIds(
-          DELETED_PREVENTIVE_PLANS_STORAGE_KEY,
-          serverDeletedList,
-          data.preventivePlans
-        );
-        const mergedPlans = mergeGenericAuthoritative(
-          preventivePlansRef.current || [],
-          data.preventivePlans,
-          deletedPlanIds,
-          pendingCreations,
-          true
-        );
-        if (JSON.stringify(mergedPlans) !== JSON.stringify(preventivePlansRef.current)) {
-          preventivePlansRef.current = mergedPlans;
-          setPreventivePlans(mergedPlans);
-          localStorage.setItem(STORAGE_KEYS.PLANS, JSON.stringify(mergedPlans));
-        }
-      }
-
-      if (Array.isArray(data.workOrders) && !shouldSkipStale('workOrders')) {
-        const deletedOrderIds = reconcileServerDeletedCollectionIds(
-          DELETED_WORK_ORDERS_STORAGE_KEY,
-          serverDeletedList,
-          data.workOrders
-        );
-        const mergedOrders = mergeGenericAuthoritative(
-          workOrdersRef.current || [],
-          data.workOrders,
-          deletedOrderIds,
-          pendingCreations,
-          true
-        );
-        if (JSON.stringify(mergedOrders) !== JSON.stringify(workOrdersRef.current)) {
-          workOrdersRef.current = mergedOrders;
-          setWorkOrders(mergedOrders);
-          localStorage.setItem(STORAGE_KEYS.WORK_ORDERS, JSON.stringify(mergedOrders));
         }
       }
 
@@ -6464,29 +6131,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           shiftSwapRequestsRef.current = mergedSwaps;
           setShiftSwapRequests(mergedSwaps);
           localStorage.setItem(STORAGE_KEYS.SHIFT_SWAPS, JSON.stringify(mergedSwaps));
-        }
-      }
-
-      if (Array.isArray(data.cronogramas) && !shouldSkipStale('cronogramas')) {
-        const deletedCronogramaIds = reconcileServerDeletedCollectionIds(
-          DELETED_CRONOGRAMAS_STORAGE_KEY,
-          serverDeletedList,
-          data.cronogramas
-        );
-        const cleanCronogramas = data.cronogramas.filter(
-          (c: any) => c && c.id && !deletedCronogramaIds.has(c.id) && !isRecentlyLocallyDeleted(c.id)
-        );
-        const mergedCronogramas = mergeCronogramaLists(
-          cronogramasRef.current || [],
-          cleanCronogramas,
-          deletedCronogramaIds,
-          true,
-          pendingCreations
-        );
-        if (JSON.stringify(mergedCronogramas) !== JSON.stringify(cronogramasRef.current)) {
-          cronogramasRef.current = mergedCronogramas;
-          setCronogramas(mergedCronogramas);
-          localStorage.setItem(STORAGE_KEYS.CRONOGRAMAS, JSON.stringify(mergedCronogramas));
         }
       }
 
@@ -6858,21 +6502,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
               setRounds(cleanedRounds);
               safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(cleanedRounds));
             }
-          } else if (payload && payload.type === 'equipment_updated' && payload.equipment) {
-            const incomingEq = payload.equipment as Equipment;
-            if (!incomingEq?.id || getDeletedEquipmentIds().has(incomingEq.id) || isRecentlyLocallyDeleted(incomingEq.id)) return;
-            const merged = mergeEquipmentLists(equipmentsRef.current || [], [incomingEq], getDeletedEquipmentIds());
-            equipmentsRef.current = merged;
-            setEquipments(merged);
-            localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify(merged));
-          } else if (payload && payload.type === 'equipment_deleted' && payload.equipmentId) {
-            const delId = payload.equipmentId;
-            trackLocalDeletion(delId);
-            markDeletedEquipmentId(delId);
-            const updated = (equipmentsRef.current || []).filter(e => e.id !== delId);
-            equipmentsRef.current = updated;
-            setEquipments(updated);
-            localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify(updated));
           } else if (payload && payload.type === 'user_deleted' && payload.userId) {
             const delId = payload.userId;
             trackLocalDeletion(delId);
@@ -6925,21 +6554,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
                 }
               }
             }
-          } else if (payload && payload.type === 'cronograma_deleted' && payload.cronogramaId) {
-            const delId = payload.cronogramaId;
-            trackLocalDeletion(delId);
-            markDeletedCronogramaId(delId);
-            const updated = (cronogramasRef.current || []).filter(c => c.id !== delId);
-            cronogramasRef.current = updated;
-            setCronogramas(updated);
-            localStorage.setItem(STORAGE_KEYS.CRONOGRAMAS, JSON.stringify(updated));
-          } else if (payload && payload.type === 'cronograma_updated' && payload.cronograma) {
-            const item = payload.cronograma;
-            if (getDeletedCronogramaIds().has(item.id) || isRecentlyLocallyDeleted(item.id)) return;
-            const merged = mergeCronogramaLists(cronogramasRef.current || [], [item], getDeletedCronogramaIds());
-            cronogramasRef.current = merged;
-            setCronogramas(merged);
-            localStorage.setItem(STORAGE_KEYS.CRONOGRAMAS, JSON.stringify(merged));
           } else if (payload && payload.type === 'meter_updated' && payload.meter) {
             const incomingMeter = payload.meter as MeterDefinition;
             if (getDeletedMeterIds().has(incomingMeter.id) || isRecentlyLocallyDeleted(incomingMeter.id)) return;
@@ -6990,51 +6604,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             meterReadingsLogRef.current = updated;
             setMeterReadingsLog(updated);
             localStorage.setItem(STORAGE_KEYS.METER_READINGS_LOG, JSON.stringify(updated));
-          } else if (payload && payload.type === 'preventive_plan_updated' && payload.plan) {
-            const item = payload.plan as PreventivePlan;
-            if (!item?.id || getDeletedPreventivePlanIds().has(item.id) || isRecentlyLocallyDeleted(item.id)) return;
-            const merged = mergeGenericAuthoritative(preventivePlansRef.current || [], [item], getDeletedPreventivePlanIds());
-            preventivePlansRef.current = merged;
-            setPreventivePlans(merged);
-            localStorage.setItem(STORAGE_KEYS.PLANS, JSON.stringify(merged));
-          } else if (payload && payload.type === 'preventive_plan_deleted' && payload.planId) {
-            const delId = payload.planId;
-            trackLocalDeletion(delId);
-            markDeletedPreventivePlanId(delId);
-            const updated = (preventivePlansRef.current || []).filter(p => p.id !== delId);
-            preventivePlansRef.current = updated;
-            setPreventivePlans(updated);
-            localStorage.setItem(STORAGE_KEYS.PLANS, JSON.stringify(updated));
-          } else if (payload && payload.type === 'work_order_updated' && payload.workOrder) {
-            const item = payload.workOrder as PreventiveWorkOrder;
-            if (!item?.id || getDeletedWorkOrderIds().has(item.id) || isRecentlyLocallyDeleted(item.id)) return;
-            const merged = mergeGenericAuthoritative(workOrdersRef.current || [], [item], getDeletedWorkOrderIds());
-            workOrdersRef.current = merged;
-            setWorkOrders(merged);
-            localStorage.setItem(STORAGE_KEYS.WORK_ORDERS, JSON.stringify(merged));
-          } else if (payload && payload.type === 'work_order_deleted' && payload.workOrderId) {
-            const delId = payload.workOrderId;
-            trackLocalDeletion(delId);
-            markDeletedWorkOrderId(delId);
-            const updated = (workOrdersRef.current || []).filter(w => w.id !== delId);
-            workOrdersRef.current = updated;
-            setWorkOrders(updated);
-            localStorage.setItem(STORAGE_KEYS.WORK_ORDERS, JSON.stringify(updated));
-          } else if (payload && payload.type === 'pump_inspection_updated' && payload.inspection) {
-            const item = payload.inspection as PumpInspection;
-            if (!item?.id || getDeletedPumpInspectionIds().has(item.id) || isRecentlyLocallyDeleted(item.id)) return;
-            const merged = mergeGenericAuthoritative(pumpInspectionsRef.current || [], [item], getDeletedPumpInspectionIds());
-            pumpInspectionsRef.current = merged;
-            setPumpInspections(merged);
-            localStorage.setItem(STORAGE_KEYS.INSPECTIONS, JSON.stringify(merged));
-          } else if (payload && payload.type === 'pump_inspection_deleted' && payload.inspectionId) {
-            const delId = payload.inspectionId;
-            trackLocalDeletion(delId);
-            markDeletedPumpInspectionId(delId);
-            const updated = (pumpInspectionsRef.current || []).filter(p => p.id !== delId);
-            pumpInspectionsRef.current = updated;
-            setPumpInspections(updated);
-            localStorage.setItem(STORAGE_KEYS.INSPECTIONS, JSON.stringify(updated));
           } else if (payload && payload.type === 'uploaded_document_updated' && payload.document) {
             if (payload.clientId && payload.clientId === clientSessionId.current) return;
             const docItem = payload.document as UploadedDocument;
@@ -7328,14 +6897,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         tasksRef.current = updated;
         setTasks(updated);
         localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(updated));
-      } else if (e.data && e.data.type === 'equipment_deleted' && e.data.equipmentId) {
-        const delId = e.data.equipmentId;
-        trackLocalDeletion(delId);
-        markDeletedEquipmentId(delId);
-        const updated = (equipmentsRef.current || []).filter(eq => eq.id !== delId);
-        equipmentsRef.current = updated;
-        setEquipments(updated);
-        localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify(updated));
       } else if (e.data && e.data.type === 'user_deleted' && e.data.userId) {
         const delId = e.data.userId;
         trackLocalDeletion(delId);
@@ -7366,21 +6927,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         setSchedules(updated);
         safeSetItem(STORAGE_KEYS.SCHEDULES, JSON.stringify(updated));
         idbSet(STORAGE_KEYS.SCHEDULES, updated).catch(() => {});
-      } else if (e.data && e.data.type === 'cronograma_updated' && e.data.cronograma) {
-        const item = e.data.cronograma as Cronograma;
-        if (getDeletedCronogramaIds().has(item.id) || isRecentlyLocallyDeleted(item.id)) return;
-        const updated = [item, ...(cronogramasRef.current || []).filter(c => c.id !== item.id)];
-        cronogramasRef.current = updated;
-        setCronogramas(updated);
-        localStorage.setItem(STORAGE_KEYS.CRONOGRAMAS, JSON.stringify(updated));
-      } else if (e.data && e.data.type === 'cronograma_deleted' && e.data.cronogramaId) {
-        const delId = e.data.cronogramaId;
-        trackLocalDeletion(delId);
-        markDeletedCronogramaId(delId);
-        const updated = (cronogramasRef.current || []).filter(c => c.id !== delId);
-        cronogramasRef.current = updated;
-        setCronogramas(updated);
-        localStorage.setItem(STORAGE_KEYS.CRONOGRAMAS, JSON.stringify(updated));
       } else if (e.data && e.data.type === 'meter_updated' && e.data.meter) {
         const item = e.data.meter as MeterDefinition;
         if (getDeletedMeterIds().has(item.id) || isRecentlyLocallyDeleted(item.id)) return;
@@ -7602,30 +7148,21 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     beginDbSave();
     try {
       const delRounds = getDeletedRoundIds();
-      const delEquipments = getDeletedEquipmentIds();
       const delIncidents = getDeletedIncidentIds();
       const delRequests = getDeletedRequestIds();
       const delTasks = getDeletedTaskIds();
-      const delInsp = getDeletedPumpInspectionIds();
-      const delPlans = getDeletedPreventivePlanIds();
-      const delOrders = getDeletedWorkOrderIds();
       const delDocs = getDeletedUploadedDocumentIds();
       const delFolders = getDeletedDocumentFolderIds();
       const delUsers = getDeletedUserIds();
       const delSchedules = getDeletedScheduleIds();
       const delSwaps = getDeletedShiftSwapIds();
-      const delCronogramas = getDeletedCronogramaIds();
       const delMeters = getDeletedMeterIds();
       const delReadings = getDeletedMeterReadingIds();
 
       const payload = {
-        equipments: (equipmentsRef.current || []).filter(e => e && e.id && !delEquipments.has(e.id) && !isRecentlyLocallyDeleted(e.id)),
         incidents: (incidentsRef.current || []).filter(i => i && i.id && !delIncidents.has(i.id) && !isRecentlyLocallyDeleted(i.id)),
         requests: (requestsRef.current || []).filter(r => r && r.id && !delRequests.has(r.id) && !isRecentlyLocallyDeleted(r.id)),
         tasks: (tasksRef.current || []).filter(t => t && t.id && !delTasks.has(t.id) && !isRecentlyLocallyDeleted(t.id)),
-        pumpInspections: (pumpInspectionsRef.current || []).filter(p => p && p.id && !delInsp.has(p.id) && !isRecentlyLocallyDeleted(p.id)),
-        preventivePlans: (preventivePlansRef.current || []).filter(p => p && p.id && !delPlans.has(p.id) && !isRecentlyLocallyDeleted(p.id)),
-        workOrders: (workOrdersRef.current || []).filter(w => w && w.id && !delOrders.has(w.id) && !isRecentlyLocallyDeleted(w.id)),
         settings: settingsRef.current,
         uploadedDocuments: (uploadedDocumentsRef.current || [])
           .filter(d => d && d.id && !delDocs.has(d.id) && !isRecentlyLocallyDeleted(d.id))
@@ -7634,7 +7171,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         users: (usersRef.current || []).filter(u => u && u.id && !delUsers.has(u.id) && !isRecentlyLocallyDeleted(u.id) && !FAKE_USER_IDS.has(u.id) && u.displayName !== 'Administrador Principal'),
         schedules: (schedulesRef.current || []).filter(s => s && s.id && !delSchedules.has(s.id) && !isRecentlyLocallyDeleted(s.id) && !isLegacyMockSchedule(s)),
         shiftSwaps: (shiftSwapRequestsRef.current || []).filter(s => s && s.id && !delSwaps.has(s.id) && !isRecentlyLocallyDeleted(s.id)),
-        cronogramas: (cronogramasRef.current || []).filter(c => c && c.id && !delCronogramas.has(c.id) && !isRecentlyLocallyDeleted(c.id)),
         meters: (metersRef.current || []).filter(m => m && m.id && !delMeters.has(m.id) && !(m.code && delMeters.has(m.code)) && !isRecentlyLocallyDeleted(m.id)),
         meterReadingsLog: (meterReadingsLogRef.current || []).filter(r => r && r.id && !delReadings.has(r.id) && !delMeters.has(r.meterId) && !isRecentlyLocallyDeleted(r.id)),
         roundTemplate: roundTemplateRef.current
@@ -7668,7 +7204,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }
     }, 600);
     return () => clearTimeout(timer);
-  }, [rounds, equipments, incidents, requests, tasks, pumpInspections, preventivePlans, workOrders, settings, users, schedules, shiftSwapRequests, cronogramas, meters, meterReadingsLog, roundTemplate, uploadedDocuments, documentFolders, bitacora]);
+  }, [rounds, incidents, requests, tasks, settings, users, schedules, shiftSwapRequests, meters, meterReadingsLog, roundTemplate, uploadedDocuments, documentFolders, bitacora]);
 
   // Active round heartbeat emitter: keeps real active round alive on PostgreSQL
   useEffect(() => {
@@ -7971,31 +7507,25 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     });
     playAlertSound();
 
-    broadcastServerPushNotification({
-      category: 'solicitudes',
-      title: `🚨 Nueva Solicitud Hotelera`,
-      body: `"${newRequest.title}"\nUbicación: ${newRequest.location || 'Hotel'}\nSolicitante: ${newRequest.requestedBy}`,
-      url: '/?tab=solicitudes',
-      tag: `request-${newRequest.id}`,
-      excludeUserId: currentUser?.id,
-      excludeEmail: currentUser?.email,
-      data: {
-        requestId: newRequest.id,
-        assignedTo: newRequest.assignedTo,
-        requestedById: newRequest.requestedById,
-        requestedByEmail: newRequest.requestedByEmail,
-        requestedBy: newRequest.requestedBy
-      }
-    });
-
     try {
+      const requestPushMeta = {
+        title: `🚨 Nueva Solicitud Hotelera`,
+        body: `"${newRequest.title}"\nUbicación: ${newRequest.location || 'Hotel'}\nSolicitante: ${newRequest.requestedBy}`,
+        url: '/?tab=solicitudes',
+        tag: `request-${newRequest.id}`,
+        targetUserId: (newRequest as any).assignedToId,
+        targetDepartment: newRequest.assignedTo,
+        excludeUserId: currentUser?.id,
+        excludeEmail: currentUser?.email,
+        excludeEndpoint: getActivePushEndpoint() || undefined
+      };
       const res = await fetch('/api/requests', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-Client-Id': clientSessionId.current
         },
-        body: JSON.stringify(newRequest)
+        body: JSON.stringify({ ...newRequest, _pushMeta: requestPushMeta })
       });
       if (!res.ok) throw new Error('Request POST failed');
     } catch {
@@ -8490,93 +8020,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   };
 
   // -------------------------------------------------------------
-  // GESTIÓN DE CRONOGRAMAS MAESTROS (TIMELINES & MASTER SCHEDULES)
-  // -------------------------------------------------------------
-  const addCronograma = async (cronogramaData: Omit<Cronograma, 'id' | 'createdAt' | 'updatedAt'>): Promise<Cronograma> => {
-    const newCronograma: Cronograma = {
-      ...cronogramaData,
-      id: `cron-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    };
-
-    unmarkDeletedCronogramaId(newCronograma.id);
-    trackLocalCreation(newCronograma.id);
-    const updated = [newCronograma, ...(cronogramasRef.current || []).filter(c => c.id !== newCronograma.id)];
-    cronogramasRef.current = updated;
-    setCronogramas(updated);
-    localStorage.setItem(STORAGE_KEYS.CRONOGRAMAS, JSON.stringify(updated));
-
-    roundsChannel.current?.postMessage({ type: 'cronograma_updated', cronograma: newCronograma });
-    try {
-      const res = await fetch('/api/cronogramas', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Client-Id': clientSessionId.current
-        },
-        body: JSON.stringify(newCronograma)
-      });
-      if (!res.ok) throw new Error('Cronograma POST failed');
-    } catch {
-      hasPendingLocalChanges.current = true;
-      persistToServer();
-    }
-    return newCronograma;
-  };
-
-  const updateCronograma = async (id: string, data: Partial<Cronograma>) => {
-    trackLocalCreation(id);
-    const updated = (cronogramasRef.current || []).map(c => c.id === id ? { ...c, ...data, updatedAt: new Date().toISOString() } : c);
-    cronogramasRef.current = updated;
-    setCronogramas(updated);
-    localStorage.setItem(STORAGE_KEYS.CRONOGRAMAS, JSON.stringify(updated));
-
-    const target = updated.find(c => c.id === id);
-    if (target) {
-      roundsChannel.current?.postMessage({ type: 'cronograma_updated', cronograma: target });
-      beginDbSave();
-      try {
-        const res = await fetch(`/api/cronogramas/${id}`, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Client-Id': clientSessionId.current
-          },
-          body: JSON.stringify(target)
-        });
-        if (!res.ok) throw new Error('Cronograma PUT failed');
-        endDbSave(true);
-      } catch {
-        hasPendingLocalChanges.current = true;
-        endDbSave(false);
-        persistToServer();
-      }
-    }
-  };
-
-  const deleteCronograma = async (id: string) => {
-    localActionIds.current.delete(id);
-    trackLocalDeletion(id);
-    markDeletedCronogramaId(id);
-    const updated = (cronogramasRef.current || []).filter(c => c.id !== id);
-    cronogramasRef.current = updated;
-    setCronogramas(updated);
-    localStorage.setItem(STORAGE_KEYS.CRONOGRAMAS, JSON.stringify(updated));
-
-    try {
-      roundsChannel.current?.postMessage({ type: 'cronograma_deleted', cronogramaId: id });
-    } catch (e) {}
-
-    try {
-      await fetch(`/api/cronogramas/${id}`, {
-        method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
-      });
-    } catch {}
-  };
-
-  // -------------------------------------------------------------
   // GESTIÓN DE CONTADORES Y LECTURAS (METERS & READINGS)
   // -------------------------------------------------------------
   const addMeter = async (meterData: Omit<MeterDefinition, 'id' | 'createdAt'>): Promise<MeterDefinition> => {
@@ -8986,53 +8429,42 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       roundsChannel.current?.postMessage({ type: 'request_updated', request: updatedReq });
     }
 
+    let reqPushMeta: Record<string, any> = { skipPush: true };
     if (data.status === 'resuelto' && prevReq?.status !== 'resuelto') {
-      broadcastServerPushNotification({
-        category: 'solicitudes',
+      reqPushMeta = {
         title: '✅ Tu Solicitud fue Resuelta y Cerrada',
         body: `"${updatedReq?.title || 'Solicitud'}" fue finalizada y resuelta con éxito por ${currentUser?.displayName || 'un compañero'}.\nUbicación: ${updatedReq?.location || 'Hotel'}`,
         url: '/?tab=solicitudes',
         tag: `req-resolved-${id}`,
+        targetUserId: updatedReq?.requestedById,
+        targetDepartment: updatedReq?.assignedTo || prevReq?.assignedTo,
         excludeUserId: currentUser?.id,
         excludeEmail: currentUser?.email,
-        data: {
-          requestId: id,
-          status: 'resuelto',
-          requestedById: updatedReq?.requestedById,
-          requestedByEmail: updatedReq?.requestedByEmail,
-          requestedBy: updatedReq?.requestedBy,
-          assignedTo: updatedReq?.assignedTo || currentUser?.displayName
-        }
-      });
+        excludeEndpoint: getActivePushEndpoint() || undefined
+      };
     } else if (data.status === 'en_proceso' && prevReq?.status !== 'en_proceso') {
-      broadcastServerPushNotification({
-        category: 'solicitudes',
+      reqPushMeta = {
         title: '🛠️ Tu Solicitud está en Atención',
         body: `"${updatedReq?.title || 'Solicitud'}" pasó a estar En Proceso por ${currentUser?.displayName || 'un compañero'}.\nUbicación: ${updatedReq?.location || 'Hotel'}`,
         url: '/?tab=solicitudes',
         tag: `req-progress-${id}`,
+        targetUserId: updatedReq?.requestedById,
+        targetDepartment: updatedReq?.assignedTo || prevReq?.assignedTo,
         excludeUserId: currentUser?.id,
         excludeEmail: currentUser?.email,
-        data: {
-          requestId: id,
-          status: 'en_proceso',
-          requestedById: updatedReq?.requestedById,
-          requestedByEmail: updatedReq?.requestedByEmail,
-          requestedBy: updatedReq?.requestedBy,
-          assignedTo: updatedReq?.assignedTo || currentUser?.displayName
-        }
-      });
+        excludeEndpoint: getActivePushEndpoint() || undefined
+      };
     }
 
     beginDbSave();
     try {
-      const res = await fetch(`/api/requests/${id}`, {
+      const res = await fetch(`/api/requests/${encodeURIComponent(id)}`, {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
           'X-Client-Id': clientSessionId.current
         },
-        body: JSON.stringify(updatedReq || { ...data, updatedAt: updatedTimestamp })
+        body: JSON.stringify({ ...(updatedReq || { ...data, updatedAt: updatedTimestamp }), _pushMeta: reqPushMeta })
       });
       if (!res.ok) throw new Error('Request PUT failed');
       endDbSave(true);
@@ -9075,6 +8507,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   // -------------------------------------------------------------
   const addTask = async (taskData: Omit<MaintenanceTask, 'id' | 'createdAt'> & { createdAt?: string }) => {
     const createdAt = (taskData.createdAt && taskData.createdAt.trim()) || getLocalDateTimeString();
+    const rawIds = Array.isArray(taskData.assignedToIds)
+      ? taskData.assignedToIds.filter(Boolean)
+      : (taskData.assignedToId ? [taskData.assignedToId] : []);
+    const rawNames = Array.isArray(taskData.assignedToNames)
+      ? taskData.assignedToNames.filter(Boolean)
+      : (taskData.assignedToName && !taskData.assignedToName.toLowerCase().includes('todo el equipo')
+          ? [taskData.assignedToName]
+          : []);
     const newTask: MaintenanceTask = {
       ...taskData,
       id: `task-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`,
@@ -9082,6 +8522,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       status: taskData.status || 'pendiente',
       priority: taskData.priority || 'media',
       category: taskData.category || 'mantenimiento',
+      assignedToIds: rawIds,
+      assignedToNames: rawNames,
+      assignedToId: taskData.assignedToId || rawIds[0] || undefined,
+      assignedToName: taskData.assignedToName || (rawNames.length > 0 ? rawNames.join(', ') : 'Todo el equipo'),
       createdById: taskData.createdById || currentUser?.id || 'admin',
       createdByName: taskData.createdByName || currentUser?.displayName || currentUser?.email || 'Compañero de Mantenimiento',
       checklist: taskData.checklist || [],
@@ -9101,23 +8545,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     roundsChannel.current?.postMessage({ type: 'new_task', task: newTask });
     notify(`✅ Tarea "${newTask.title}" asignada correctamente`);
 
-    // Sincronización instantánea (<20ms) con el servidor local y difusión SSE a todos los usuarios conectados
-    let taskSavedOnServer = false;
-    try {
-      const res = await fetch('/api/tasks', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Client-Id': clientSessionId.current
-        },
-        body: JSON.stringify(newTask)
-      });
-      taskSavedOnServer = res.ok;
-    } catch {}
-    
-    // Determinar si la tarea tiene una persona asignada en específico
     const assignName = (newTask.assignedToName || '').toLowerCase().trim();
     const isSpecificAssignee = Boolean(
+      (newTask.assignedToIds && newTask.assignedToIds.length > 0) ||
+      (newTask.assignedToNames && newTask.assignedToNames.length > 0) ||
       newTask.assignedToId || (
         assignName &&
         !assignName.includes('todo el equipo') &&
@@ -9127,22 +8558,30 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       )
     );
 
-    // Notificar por Push a todos los compañeros conectados (indicando claramente para quién es la tarea)
-    broadcastServerPushNotification({
-      category: 'tareas',
+    const taskDeepLinkUrl = `/?tab=tareas&taskId=${encodeURIComponent(newTask.id)}`;
+    const taskPushMeta = {
       title: isSpecificAssignee ? `📋 Nueva Tarea: ${newTask.assignedToName || 'Compañero'}` : `📋 Nueva Tarea de Mantenimiento`,
       body: `"${newTask.title}"\nAsignado a: ${newTask.assignedToName || 'Todo el equipo'}\nAsignada por: ${currentUser?.displayName || 'Compañero'}\nPrioridad: ${newTask.priority.toUpperCase()}`,
-      url: '/?tab=tareas',
+      url: taskDeepLinkUrl,
       tag: `task-${newTask.id}`,
       excludeUserId: currentUser?.id,
       excludeEmail: currentUser?.email,
-      data: {
-        taskId: newTask.id,
-        assignedToId: newTask.assignedToId,
-        assignedToName: newTask.assignedToName,
-        isSpecificAssignee
-      }
-    });
+      excludeEndpoint: getActivePushEndpoint() || undefined
+    };
+
+    // Guardado atómico en PostgreSQL primero; el backend dispara SSE y Push post-COMMIT
+    let taskSavedOnServer = false;
+    try {
+      const res = await fetch('/api/tasks', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': clientSessionId.current
+        },
+        body: JSON.stringify({ ...newTask, _pushMeta: taskPushMeta })
+      });
+      taskSavedOnServer = res.ok;
+    } catch {}
 
     if (!taskSavedOnServer) {
       hasPendingLocalChanges.current = true;
@@ -9152,7 +8591,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
   const updateTask = async (id: string, data: Partial<MaintenanceTask>) => {
     const prevTask = (tasksRef.current || []).find(t => t.id === id);
-    const payload = { ...data, updatedAt: getLocalDateTimeString() };
+    const payload: Partial<MaintenanceTask> = { ...data, updatedAt: getLocalDateTimeString() };
     const updated = (tasksRef.current || []).map(item => item.id === id ? { ...item, ...payload } : item);
     const updatedTask = updated.find(t => t.id === id);
     tasksRef.current = updated;
@@ -9165,55 +8604,50 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       notify('Tarea actualizada');
     }
 
+    const taskDeepLinkUrl = `/?tab=tareas&taskId=${encodeURIComponent(id)}`;
+    let taskPushMeta: Record<string, any> = { skipPush: true };
+    if (payload.status === 'completada' && prevTask?.status !== 'completada') {
+      taskPushMeta = {
+        title: '✅ Tarea de Mantenimiento Finalizada',
+        body: `"${updatedTask?.title || 'Tarea'}" fue completada con éxito por ${currentUser?.displayName || 'un compañero'}.`,
+        url: taskDeepLinkUrl,
+        tag: `task-done-${id}`,
+        targetUserId: updatedTask?.createdById,
+        excludeUserId: currentUser?.id,
+        excludeEmail: currentUser?.email,
+        excludeEndpoint: getActivePushEndpoint() || undefined
+      };
+    } else if (payload.status === 'en_progreso' && prevTask?.status !== 'en_progreso') {
+      taskPushMeta = {
+        title: '⚡ Tarea de Mantenimiento En Progreso',
+        body: `"${updatedTask?.title || 'Tarea'}" pasó a estar En Progreso por ${currentUser?.displayName || 'un compañero'}.`,
+        url: taskDeepLinkUrl,
+        tag: `task-progress-${id}`,
+        targetUserId: updatedTask?.createdById,
+        excludeUserId: currentUser?.id,
+        excludeEmail: currentUser?.email,
+        excludeEndpoint: getActivePushEndpoint() || undefined
+      };
+    }
+
     let taskSavedOnServer = false;
     if (updatedTask) {
       roundsChannel.current?.postMessage({ type: 'task_updated', task: updatedTask });
       beginDbSave();
       try {
-        const res = await fetch('/api/tasks', {
-          method: 'POST',
+        const res = await fetch(`/api/tasks/${encodeURIComponent(id)}`, {
+          method: 'PUT',
           headers: {
             'Content-Type': 'application/json',
             'X-Client-Id': clientSessionId.current
           },
-          body: JSON.stringify(updatedTask)
+          body: JSON.stringify({ ...updatedTask, _pushMeta: taskPushMeta })
         });
         taskSavedOnServer = res.ok;
         endDbSave(res.ok);
       } catch {
         endDbSave(false);
       }
-    }
-
-    // Notificaciones Push al sistema operativo aunque la aplicación esté cerrada o minimizada
-    if (payload.status === 'completada' && prevTask?.status !== 'completada') {
-      broadcastServerPushNotification({
-        category: 'tareas',
-        title: '✅ Tarea de Mantenimiento Finalizada',
-        body: `"${updatedTask?.title || 'Tarea'}" fue completada con éxito por ${currentUser?.displayName || 'un compañero'}.`,
-        url: '/?tab=tareas',
-        tag: `task-done-${id}`,
-        excludeUserId: currentUser?.id,
-        excludeEmail: currentUser?.email,
-        data: {
-          createdById: updatedTask?.createdById,
-          assignedToId: updatedTask?.assignedToId
-        }
-      });
-    } else if (payload.status === 'en_progreso' && prevTask?.status !== 'en_progreso') {
-      broadcastServerPushNotification({
-        category: 'tareas',
-        title: '⚡ Tarea de Mantenimiento En Progreso',
-        body: `"${updatedTask?.title || 'Tarea'}" pasó a estar En Progreso por ${currentUser?.displayName || 'un compañero'}.`,
-        url: '/?tab=tareas',
-        tag: `task-progress-${id}`,
-        excludeUserId: currentUser?.id,
-        excludeEmail: currentUser?.email,
-        data: {
-          createdById: updatedTask?.createdById,
-          assignedToId: updatedTask?.assignedToId
-        }
-      });
     }
 
     if (!taskSavedOnServer) {
@@ -9300,175 +8734,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       status: task.status === 'pendiente' ? 'en_progreso' : task.status
     };
     await updateTask(taskId, updateData);
-  };
-
-  // -------------------------------------------------------------
-  // EQUIPMENT ACTIONS (Shared Real-Time)
-  // -------------------------------------------------------------
-  const addEquipment = async (eq: Omit<Equipment, 'id'>) => {
-    const newEq: Equipment = {
-      ...eq,
-      id: `eq-${Date.now()}`
-    };
-    unmarkDeletedEquipmentId(newEq.id);
-    trackLocalCreation(newEq.id);
-    localActionIds.current.add(newEq.id);
-    setTimeout(() => { localActionIds.current.delete(newEq.id); }, 15000);
-    const updated = [newEq, ...(equipmentsRef.current || []).filter(e => e.id !== newEq.id)];
-    equipmentsRef.current = updated;
-    setEquipments(updated);
-    localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify(updated));
-    notify(`Equipo ${newEq.tag} agregado con éxito`);
-
-    try {
-      const res = await fetch('/api/equipments', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Client-Id': clientSessionId.current
-        },
-        body: JSON.stringify(newEq)
-      });
-      if (!res.ok) throw new Error('Equipment POST failed');
-    } catch {
-      hasPendingLocalChanges.current = true;
-      persistToServer();
-    }
-  };
-
-  const updateEquipment = async (id: string, data: Partial<Equipment>) => {
-    trackLocalCreation(id);
-    const updated = (equipmentsRef.current || []).map(item => item.id === id ? { ...item, ...data, updatedAt: new Date().toISOString() } : item);
-    equipmentsRef.current = updated;
-    setEquipments(updated);
-    localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify(updated));
-    notify('Equipo actualizado correctamente');
-
-    const target = updated.find(e => e.id === id);
-    beginDbSave();
-    try {
-      const res = await fetch(`/api/equipments/${id}`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Client-Id': clientSessionId.current
-        },
-        body: JSON.stringify(target || data)
-      });
-      if (!res.ok) throw new Error('Equipment PUT failed');
-      endDbSave(true);
-    } catch {
-      hasPendingLocalChanges.current = true;
-      endDbSave(false);
-      persistToServer();
-    }
-  };
-
-  const deleteEquipment = async (id: string) => {
-    if (currentUser && !currentUser.permissions?.canDeleteRecords) {
-      notify('Acceso restringido: No tienes permisos para eliminar equipos.');
-      return;
-    }
-    localActionIds.current.delete(id);
-    trackLocalDeletion(id);
-    markDeletedEquipmentId(id);
-    const updated = (equipmentsRef.current || []).filter(item => item.id !== id);
-    equipmentsRef.current = updated;
-    setEquipments(updated);
-    localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify(updated));
-    notify('Equipo eliminado del inventario');
-
-    try {
-      roundsChannel.current?.postMessage({ type: 'equipment_deleted', equipmentId: id });
-    } catch (e) {}
-
-    try {
-      await fetch(`/api/equipments/${id}`, {
-        method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
-      });
-    } catch {}
-  };
-
-  const clearGenericImportedEquipments = async () => {
-    const generic = (equipmentsRef.current || equipments).filter(e => e.tag.startsWith('EQ-IMP-') || e.name === 'Equipo Importado');
-    if (generic.length === 0) {
-      notify('No se encontraron equipos genéricos importados');
-      return;
-    }
-    const updated = (equipmentsRef.current || equipments).filter(e => !e.tag.startsWith('EQ-IMP-') && e.name !== 'Equipo Importado');
-    equipmentsRef.current = updated;
-    setEquipments(updated);
-    localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify(updated));
-    for (const item of generic) {
-      trackLocalDeletion(item.id);
-      markDeletedEquipmentId(item.id);
-      fetch(`/api/equipments/${item.id}`, {
-        method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
-      }).catch(() => {});
-    }
-    notify(`Se eliminaron ${generic.length} equipos genéricos.`);
-  };
-
-  const cleanAllImportedEquipments = async () => {
-    const initialIds = new Set(INITIAL_EQUIPMENT.map(e => e.id));
-    const current = equipmentsRef.current || equipments;
-    const toRemove = current.filter(e => 
-      !initialIds.has(e.id) || 
-      e.tag.startsWith('EQ-IMP-') || 
-      e.name === 'Equipo Importado' || 
-      (e.notes && e.notes.includes('documento original'))
-    );
-    
-    if (toRemove.length === 0) {
-      notify('No se detectaron equipos importados de Excel.');
-      return;
-    }
-    
-    const updated = current.filter(e => !toRemove.some(rem => rem.id === e.id));
-    equipmentsRef.current = updated;
-    setEquipments(updated);
-    localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify(updated));
-    for (const item of toRemove) {
-      trackLocalDeletion(item.id);
-      markDeletedEquipmentId(item.id);
-      fetch(`/api/equipments/${item.id}`, {
-        method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
-      }).catch(() => {});
-    }
-    notify(`Se eliminaron ${toRemove.length} equipos importados de Excel. Parque de Bombas restaurado.`);
-  };
-
-  const restoreOfficialEquipmentPark = async () => {
-    const initialIds = new Set(INITIAL_EQUIPMENT.map(e => e.id));
-    const current = equipmentsRef.current || equipments;
-    const toRemove = current.filter(e => !initialIds.has(e.id));
-    for (const item of toRemove) {
-      trackLocalDeletion(item.id);
-      markDeletedEquipmentId(item.id);
-      fetch(`/api/equipments/${item.id}`, {
-        method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
-      }).catch(() => {});
-    }
-    for (const initEq of INITIAL_EQUIPMENT) {
-      unmarkDeletedEquipmentId(initEq.id);
-      trackLocalCreation(initEq.id);
-      fetch('/api/equipments', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Client-Id': clientSessionId.current
-        },
-        body: JSON.stringify({ ...initEq, forceRestore: true })
-      }).catch(() => {});
-    }
-    equipmentsRef.current = INITIAL_EQUIPMENT;
-    setEquipments(INITIAL_EQUIPMENT);
-    localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify(INITIAL_EQUIPMENT));
-    notify('Parque oficial de bombas restablecido (12 unidades oficiales)');
   };
 
   // -------------------------------------------------------------
@@ -10182,77 +9447,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       });
     } catch (e) {
       console.warn('Error deleting user from PostgreSQL:', e);
-    }
-  };
-
-  // -------------------------------------------------------------
-  // PUMP INSPECTIONS (Shared Real-Time)
-  // -------------------------------------------------------------
-  const addPumpInspection = async (insp: Omit<PumpInspection, 'id'>) => {
-    const newInsp: PumpInspection = {
-      ...insp,
-      id: `insp-${Date.now()}`
-    };
-    unmarkDeletedPumpInspectionId(newInsp.id);
-    trackLocalCreation(newInsp.id);
-
-    const updatedInspections = [newInsp, ...(pumpInspectionsRef.current || [])];
-    pumpInspectionsRef.current = updatedInspections;
-    setPumpInspections(updatedInspections);
-    localStorage.setItem(STORAGE_KEYS.INSPECTIONS, JSON.stringify(updatedInspections));
-
-    // Update equipment status & last inspection date
-    const updatedStatus = insp.overallCondition === 'critico' ? 'fuera_servicio' : (insp.overallCondition === 'observacion' ? 'alerta' : 'operativo');
-    const lastDate = insp.date.split(' ')[0];
-
-    let updatedEqPayload: Partial<Equipment> | null = null;
-    const updatedEquipments = (equipmentsRef.current || []).map(eq => {
-      if (eq.id === insp.equipmentId) {
-        const nextEq: Equipment = {
-          ...eq,
-          status: updatedStatus as any,
-          lastInspectionDate: lastDate,
-          currentHours: Math.max(eq.currentHours, insp.hourMeter || eq.currentHours),
-        };
-        updatedEqPayload = {
-          status: nextEq.status,
-          lastInspectionDate: nextEq.lastInspectionDate,
-          currentHours: nextEq.currentHours
-        };
-        return nextEq;
-      }
-      return eq;
-    });
-    equipmentsRef.current = updatedEquipments;
-    setEquipments(updatedEquipments);
-    localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify(updatedEquipments));
-
-    notify(`Revisión técnica registrada para ${insp.equipmentTag}`);
-
-    try {
-      const res = await fetch('/api/pump-inspections', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Client-Id': clientSessionId.current
-        },
-        body: JSON.stringify(newInsp)
-      });
-      if (updatedEqPayload && insp.equipmentId) {
-        await fetch(`/api/equipments/${insp.equipmentId}`, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Client-Id': clientSessionId.current
-          },
-          body: JSON.stringify(updatedEqPayload)
-        });
-      }
-      if (res.ok) setIsCloudSynced(true);
-    } catch (e) {
-      console.warn('Error saving pump inspection to PostgreSQL:', e);
-      hasPendingLocalChanges.current = true;
-      persistToServer();
     }
   };
 
@@ -11719,272 +10913,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   };
 
   // -------------------------------------------------------------
-  // PREVENTIVE MAINTENANCE ACTIONS (Shared Real-Time)
-  // -------------------------------------------------------------
-  const createPreventivePlan = async (plan: Omit<PreventivePlan, 'id'>) => {
-    const newPlan: PreventivePlan = {
-      ...plan,
-      id: `plan-${Date.now()}`
-    };
-    const newOrder: PreventiveWorkOrder = {
-      id: `ot-${Date.now()}`,
-      planId: newPlan.id,
-      equipmentId: newPlan.equipmentId,
-      equipmentTag: newPlan.equipmentTag,
-      equipmentName: newPlan.equipmentName,
-      title: newPlan.title,
-      frequency: newPlan.frequency,
-      scheduledDate: newPlan.nextDueDate,
-      status: 'pendiente',
-      technicianAssigned: settings.technicians[0] || 'Técnico de Turno',
-      stepsCompleted: newPlan.steps.map(s => ({ id: s.id, description: s.description, completed: false })),
-      usedMaterials: [],
-      approvedByAdmin: false
-    };
-
-    unmarkDeletedPreventivePlanId(newPlan.id);
-    unmarkDeletedWorkOrderId(newOrder.id);
-    trackLocalCreation(newPlan.id);
-    trackLocalCreation(newOrder.id);
-
-    const updatedPlans = [newPlan, ...(preventivePlansRef.current || [])];
-    preventivePlansRef.current = updatedPlans;
-    setPreventivePlans(updatedPlans);
-    localStorage.setItem(STORAGE_KEYS.PLANS, JSON.stringify(updatedPlans));
-
-    const updatedOrders = [newOrder, ...(workOrdersRef.current || [])];
-    workOrdersRef.current = updatedOrders;
-    setWorkOrders(updatedOrders);
-    localStorage.setItem(STORAGE_KEYS.WORK_ORDERS, JSON.stringify(updatedOrders));
-
-    notify(`Plan preventivo creado para ${plan.equipmentTag}`);
-
-    try {
-      const [planRes, orderRes] = await Promise.all([
-        fetch('/api/preventive-plans', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Client-Id': clientSessionId.current
-          },
-          body: JSON.stringify(newPlan)
-        }),
-        fetch('/api/work-orders', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Client-Id': clientSessionId.current
-          },
-          body: JSON.stringify(newOrder)
-        })
-      ]);
-      if (planRes.ok && orderRes.ok) setIsCloudSynced(true);
-    } catch (e) {
-      console.warn('Error saving plan to PostgreSQL:', e);
-      hasPendingLocalChanges.current = true;
-      persistToServer();
-    }
-  };
-
-  const updatePreventivePlan = async (id: string, data: Partial<PreventivePlan>) => {
-    const updatedPlans = (preventivePlansRef.current || []).map(p => p.id === id ? { ...p, ...data } : p);
-    preventivePlansRef.current = updatedPlans;
-    setPreventivePlans(updatedPlans);
-    localStorage.setItem(STORAGE_KEYS.PLANS, JSON.stringify(updatedPlans));
-    notify('Plan preventivo modificado');
-
-    const updatedPlan = updatedPlans.find(p => p.id === id);
-    beginDbSave();
-    try {
-      const res = await fetch(`/api/preventive-plans/${id}`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Client-Id': clientSessionId.current
-        },
-        body: JSON.stringify(updatedPlan || data)
-      });
-      if (!res.ok) throw new Error('PreventivePlan PUT failed');
-      endDbSave(true);
-    } catch (e) {
-      console.warn('Error updating plan in PostgreSQL:', e);
-      hasPendingLocalChanges.current = true;
-      endDbSave(false);
-      persistToServer();
-    }
-  };
-
-  const deletePreventivePlan = async (id: string) => {
-    if (currentUser && !currentUser.permissions?.canDeleteRecords) {
-      notify('Acceso restringido: No tienes permisos para eliminar planes.');
-      return;
-    }
-    trackLocalDeletion(id);
-    markDeletedPreventivePlanId(id);
-    const updated = (preventivePlansRef.current || []).filter(p => p.id !== id);
-    preventivePlansRef.current = updated;
-    setPreventivePlans(updated);
-    localStorage.setItem(STORAGE_KEYS.PLANS, JSON.stringify(updated));
-    notify('Plan preventivo eliminado');
-
-    try {
-      roundsChannel.current?.postMessage({ type: 'preventive_plan_deleted', planId: id });
-    } catch {}
-
-    try {
-      await fetch(`/api/preventive-plans/${id}`, {
-        method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
-      });
-    } catch (e) {
-      console.warn('Error deleting plan in PostgreSQL:', e);
-    }
-  };
-
-  const executeWorkOrder = async (
-    orderId: string, 
-    result: {
-      steps: { id: string; description: string; completed: boolean }[];
-      usedMaterials: string[];
-      technicianNotes: string;
-      durationMinutes: number;
-    }
-  ) => {
-    const today = new Date().toISOString().split('T')[0];
-
-    const updatedOrders = (workOrdersRef.current || workOrders).map(order => {
-      if (order.id === orderId) {
-        return {
-          ...order,
-          status: 'completado' as const,
-          executionDate: today,
-          stepsCompleted: result.steps,
-          usedMaterials: result.usedMaterials,
-          technicianNotes: result.technicianNotes,
-          durationMinutes: result.durationMinutes,
-          approvedByAdmin: role === 'admin'
-        };
-      }
-      return order;
-    });
-    workOrdersRef.current = updatedOrders;
-    setWorkOrders(updatedOrders);
-    localStorage.setItem(STORAGE_KEYS.WORK_ORDERS, JSON.stringify(updatedOrders));
-
-    // Update equipment's lastPreventiveDate
-    const order = (workOrdersRef.current || workOrders).find(o => o.id === orderId);
-    let updatedEqId: string | null = null;
-    let nextDateStr = '';
-
-    if (order) {
-      updatedEqId = order.equipmentId;
-      const nextDate = new Date();
-      nextDate.setDate(nextDate.getDate() + 30);
-      nextDateStr = nextDate.toISOString().split('T')[0];
-
-      const updatedEquipments = (equipmentsRef.current || equipments).map(eq => {
-        if (eq.id === order.equipmentId) {
-          return {
-            ...eq,
-            lastPreventiveDate: today,
-            nextPreventiveDate: nextDateStr
-          };
-        }
-        return eq;
-      });
-      equipmentsRef.current = updatedEquipments;
-      setEquipments(updatedEquipments);
-      localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify(updatedEquipments));
-    }
-
-    notify('Orden de trabajo preventiva completada con éxito');
-
-    beginDbSave();
-    try {
-      const updatedOrder = updatedOrders.find(o => o.id === orderId);
-      let allOk = true;
-      if (updatedOrder) {
-        const woRes = await fetch(`/api/work-orders/${orderId}`, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Client-Id': clientSessionId.current
-          },
-          body: JSON.stringify(updatedOrder)
-        });
-        if (!woRes.ok) allOk = false;
-      }
-      if (updatedEqId) {
-        const eqRes = await fetch(`/api/equipments/${updatedEqId}`, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Client-Id': clientSessionId.current
-          },
-          body: JSON.stringify({
-            lastPreventiveDate: today,
-            nextPreventiveDate: nextDateStr
-          })
-        });
-        if (!eqRes.ok) allOk = false;
-      }
-      if (!allOk) throw new Error('WorkOrder/Equipment PUT failed');
-      endDbSave(true);
-    } catch (e) {
-      console.warn('Error updating work order in PostgreSQL:', e);
-      hasPendingLocalChanges.current = true;
-      endDbSave(false);
-      persistToServer();
-    }
-  };
-
-  const createWorkOrderFromPlan = async (planId: string, scheduledDate: string, technician: string) => {
-    const plan = (preventivePlansRef.current || preventivePlans).find(p => p.id === planId);
-    if (!plan) return;
-
-    const newOrder: PreventiveWorkOrder = {
-      id: `ot-${Date.now()}`,
-      planId: plan.id,
-      equipmentId: plan.equipmentId,
-      equipmentTag: plan.equipmentTag,
-      equipmentName: plan.equipmentName,
-      title: plan.title,
-      frequency: plan.frequency,
-      scheduledDate,
-      status: 'pendiente',
-      technicianAssigned: technician,
-      stepsCompleted: plan.steps.map(s => ({ id: s.id, description: s.description, completed: false })),
-      usedMaterials: [],
-      approvedByAdmin: false
-    };
-
-    unmarkDeletedWorkOrderId(newOrder.id);
-    trackLocalCreation(newOrder.id);
-
-    const updatedOrders = [newOrder, ...(workOrdersRef.current || [])];
-    workOrdersRef.current = updatedOrders;
-    setWorkOrders(updatedOrders);
-    localStorage.setItem(STORAGE_KEYS.WORK_ORDERS, JSON.stringify(updatedOrders));
-    notify(`Nueva OT programada para el ${scheduledDate}`);
-
-    try {
-      const res = await fetch('/api/work-orders', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Client-Id': clientSessionId.current
-        },
-        body: JSON.stringify(newOrder)
-      });
-      if (res.ok) setIsCloudSynced(true);
-    } catch (e) {
-      console.warn('Error saving work order in PostgreSQL:', e);
-      hasPendingLocalChanges.current = true;
-      persistToServer();
-    }
-  };
-
-  // -------------------------------------------------------------
   // SETTINGS (Shared Real-Time)
   // -------------------------------------------------------------
   const updateSettings = async (newSettings: Partial<SystemSettings>) => {
@@ -12038,11 +10966,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       hotelInfo: settings.hotelInfo,
       incidents,
       requests,
-      equipments,
       rounds,
-      pumpInspections,
-      preventivePlans,
-      workOrders,
       settings,
     };
     return JSON.stringify(backup, null, 2);
@@ -12057,20 +10981,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       if (data.requests && Array.isArray(data.requests)) {
         setRequests(data.requests);
       }
-      if (data.equipments && Array.isArray(data.equipments)) {
-        setEquipments(data.equipments);
-      }
       if (data.rounds && Array.isArray(data.rounds)) {
         setRounds(data.rounds);
-      }
-      if (data.pumpInspections && Array.isArray(data.pumpInspections)) {
-        setPumpInspections(data.pumpInspections);
-      }
-      if (data.preventivePlans && Array.isArray(data.preventivePlans)) {
-        setPreventivePlans(data.preventivePlans);
-      }
-      if (data.workOrders && Array.isArray(data.workOrders)) {
-        setWorkOrders(data.workOrders);
       }
       if (data.settings) {
         setSettings(data.settings);
@@ -12090,16 +11002,13 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         ...Array.from(getDeletedTaskIds()),
         ...Array.from(getDeletedIncidentIds()),
         ...Array.from(getDeletedRequestIds()),
-        ...Array.from(getDeletedRoundIds()),
-        ...Array.from(getDeletedEquipmentIds())
+        ...Array.from(getDeletedRoundIds())
       ]);
       const auditOutput = performStateAudit({
         tasks: tasks,
-        workOrders: workOrders,
         incidents: incidents,
         requests: requests,
         rounds: rounds,
-        equipments: equipments,
         deletedIds: deletedSet
       });
       return auditOutput.auditResult;
@@ -12146,17 +11055,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       ...Array.from(getDeletedTaskIds()),
       ...Array.from(getDeletedIncidentIds()),
       ...Array.from(getDeletedRequestIds()),
-      ...Array.from(getDeletedRoundIds()),
-      ...Array.from(getDeletedEquipmentIds())
+      ...Array.from(getDeletedRoundIds())
     ]);
 
     const auditOutput = performStateAudit({
       tasks: tasksRef.current || [],
-      workOrders: workOrdersRef.current || [],
       incidents: incidentsRef.current || [],
       requests: requestsRef.current || [],
       rounds: roundsRef.current || [],
-      equipments: equipmentsRef.current || [],
       deletedIds: deletedSet
     });
 
@@ -12168,11 +11074,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         tasksRef.current = auditedData.tasks;
         setTasks(auditedData.tasks);
         localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(auditedData.tasks));
-      }
-      if (JSON.stringify(auditedData.workOrders) !== JSON.stringify(workOrdersRef.current)) {
-        workOrdersRef.current = auditedData.workOrders;
-        setWorkOrders(auditedData.workOrders);
-        localStorage.setItem(STORAGE_KEYS.WORK_ORDERS, JSON.stringify(auditedData.workOrders));
       }
       if (JSON.stringify(auditedData.incidents) !== JSON.stringify(incidentsRef.current)) {
         incidentsRef.current = auditedData.incidents;
@@ -12294,6 +11195,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         verifyAdminPin: () => true,
         selectedTab,
         setSelectedTab,
+        deepLinkTaskId,
+        clearDeepLinkTaskId,
         isCloudSynced,
         dbSyncStatus,
         isInitialSyncDone,
@@ -12319,13 +11222,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         addUser,
         updateUser,
         deleteUser,
-        equipments,
-        addEquipment,
-        updateEquipment,
-        deleteEquipment,
-        clearGenericImportedEquipments,
-        cleanAllImportedEquipments,
-        restoreOfficialEquipmentPark,
         uploadedDocuments,
         addUploadedDocument,
         updateUploadedDocument,
@@ -12338,8 +11234,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         createDocumentFolder,
         updateDocumentFolder,
         deleteDocumentFolder,
-        pumpInspections,
-        addPumpInspection,
         rounds,
         activeRound,
         inProgressRounds,
@@ -12367,13 +11261,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         cancelActiveRound,
         deleteRound,
         resumeRound,
-        preventivePlans,
-        workOrders,
-        createPreventivePlan,
-        updatePreventivePlan,
-        deletePreventivePlan,
-        executeWorkOrder,
-        createWorkOrderFromPlan,
         settings,
         updateSettings,
         resetToDefaults,
@@ -12400,10 +11287,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         bulkGenerateSchedules,
         requestShiftSwap,
         resolveShiftSwap,
-        cronogramas,
-        addCronograma,
-        updateCronograma,
-        deleteCronograma,
         meters,
         meterReadingsLog,
         addMeter,

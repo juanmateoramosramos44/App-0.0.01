@@ -1,11 +1,9 @@
 import {
   MaintenanceTask,
-  PreventiveWorkOrder,
   Incident,
   HotelRequest,
   DailyRound,
   TaskStatus,
-  Equipment,
   AuditLogEntry
 } from '../types';
 import { HISTORICAL_ROUNDS } from '../data/historicalRounds';
@@ -15,7 +13,7 @@ const CANONICAL_HISTORICAL_ROUND_IDS = new Set<string>(
 );
 
 export interface StateAuditCorrection {
-  entity: 'tasks' | 'workOrders' | 'incidents' | 'requests' | 'rounds' | 'equipments';
+  entity: 'tasks' | 'incidents' | 'requests' | 'rounds';
   id: string;
   field: string;
   originalValue: any;
@@ -30,7 +28,6 @@ export interface StateAuditResult {
   corrections: StateAuditCorrection[];
   counts: {
     tasks: { total: number; pending: number; inProgress: number; completed: number; canceled: number };
-    workOrders: { total: number; pending: number; dueSoon: number; overdue: number; completed: number };
     incidents: { total: number; open: number; solved: number };
     requests: { total: number; pending: number; inProgress: number; resolved: number; canceled: number };
     rounds: { total: number; inProgress: number; completed: number };
@@ -139,84 +136,6 @@ export function auditTasks(
     }
 
     result.push(task);
-  }
-
-  return result;
-}
-
-/**
- * Normaliza y audita las órdenes de trabajo preventivas (OTs)
- */
-export function auditWorkOrders(
-  workOrdersList: PreventiveWorkOrder[],
-  deletedIdsSet: Set<string>,
-  corrections: StateAuditCorrection[]
-): PreventiveWorkOrder[] {
-  const result: PreventiveWorkOrder[] = [];
-  const seenIds = new Set<string>();
-  const todayStr = new Date().toISOString().split('T')[0];
-
-  for (const raw of workOrdersList || []) {
-    if (!raw || typeof raw !== 'object') continue;
-    if (!raw.id || typeof raw.id !== 'string') continue;
-    if (deletedIdsSet.has(raw.id)) continue;
-    if (seenIds.has(raw.id)) {
-      corrections.push({
-        entity: 'workOrders',
-        id: raw.id,
-        field: 'id',
-        originalValue: raw.id,
-        correctedValue: 'omitted_duplicate',
-        reason: 'Eliminado duplicado exacto de orden preventiva.'
-      });
-      continue;
-    }
-    seenIds.add(raw.id);
-
-    const order: PreventiveWorkOrder = { ...raw };
-
-    // Si ya está completada o en ejecución, respetar el estado
-    if (order.status === 'completado' || order.status === 'en_ejecucion') {
-      result.push(order);
-      continue;
-    }
-
-    // Calcular estado dinámico según fecha programada
-    const scheduledDate = order.scheduledDate;
-    if (scheduledDate) {
-      let expectedStatus: 'pendiente' | 'por_vencer' | 'vencido' = 'pendiente';
-
-      if (scheduledDate < todayStr) {
-        expectedStatus = 'vencido';
-      } else {
-        const schedTime = new Date(scheduledDate).getTime();
-        const todayTime = new Date(todayStr).getTime();
-        const diffDays = Math.ceil((schedTime - todayTime) / (1000 * 60 * 60 * 24));
-        if (diffDays >= 0 && diffDays <= 3) {
-          expectedStatus = 'por_vencer';
-        } else {
-          expectedStatus = 'pendiente';
-        }
-      }
-
-      if (order.status !== expectedStatus) {
-        corrections.push({
-          entity: 'workOrders',
-          id: order.id,
-          field: 'status',
-          originalValue: order.status,
-          correctedValue: expectedStatus,
-          reason: `Estado de OT actualizado de '${order.status}' a '${expectedStatus}' según fecha programada ${scheduledDate}.`
-        });
-        order.status = expectedStatus;
-      }
-    }
-
-    if (!Array.isArray(order.stepsCompleted)) {
-      order.stepsCompleted = [];
-    }
-
-    result.push(order);
   }
 
   return result;
@@ -505,16 +424,13 @@ export function auditRounds(
  */
 export function performStateAudit(data: {
   tasks?: MaintenanceTask[];
-  workOrders?: PreventiveWorkOrder[];
   incidents?: Incident[];
   requests?: HotelRequest[];
   rounds?: DailyRound[];
-  equipments?: Equipment[];
   deletedIds?: string[] | Set<string>;
 }): {
   auditedData: {
     tasks: MaintenanceTask[];
-    workOrders: PreventiveWorkOrder[];
     incidents: Incident[];
     requests: HotelRequest[];
     rounds: DailyRound[];
@@ -529,7 +445,6 @@ export function performStateAudit(data: {
 
   // Ejecutar auditorías individuales
   const auditedTasks = auditTasks(data.tasks || [], deletedSet, corrections);
-  const auditedWorkOrders = auditWorkOrders(data.workOrders || [], deletedSet, corrections);
   const auditedRounds = auditRounds(data.rounds || [], deletedSet, corrections);
   const auditedIncidents = auditIncidents(data.incidents || [], auditedRounds, deletedSet, corrections);
   const auditedRequests = auditRequests(data.requests || [], deletedSet, corrections);
@@ -541,14 +456,6 @@ export function performStateAudit(data: {
     inProgress: auditedTasks.filter(t => t.status === 'en_progreso').length,
     completed: auditedTasks.filter(t => t.status === 'completada').length,
     canceled: auditedTasks.filter(t => t.status === 'cancelada').length
-  };
-
-  const workOrderCounts = {
-    total: auditedWorkOrders.length,
-    pending: auditedWorkOrders.filter(w => w.status === 'pendiente').length,
-    dueSoon: auditedWorkOrders.filter(w => w.status === 'por_vencer').length,
-    overdue: auditedWorkOrders.filter(w => w.status === 'vencido').length,
-    completed: auditedWorkOrders.filter(w => w.status === 'completado').length
   };
 
   const incidentCounts = {
@@ -573,7 +480,7 @@ export function performStateAudit(data: {
 
   const isConsistent = corrections.length === 0;
   const summaryMessage = isConsistent
-    ? `Auditoría completada con éxito: 100% de consistencia entre dashboard y base de datos (${taskCounts.total} tareas, ${workOrderCounts.total} OTs, ${incidentCounts.total} reportes, ${requestCounts.total} solicitudes, ${roundCounts.total} rondas).`
+    ? `Auditoría completada con éxito: 100% de consistencia entre dashboard y base de datos (${taskCounts.total} tareas, ${incidentCounts.total} reportes, ${requestCounts.total} solicitudes, ${roundCounts.total} rondas).`
     : `Auditoría completada: Se corrigieron automáticamente ${corrections.length} discrepancias garantizando consistencia absoluta en el dashboard.`;
 
   const auditResult: StateAuditResult = {
@@ -583,7 +490,6 @@ export function performStateAudit(data: {
     corrections,
     counts: {
       tasks: taskCounts,
-      workOrders: workOrderCounts,
       incidents: incidentCounts,
       requests: requestCounts,
       rounds: roundCounts
@@ -594,7 +500,6 @@ export function performStateAudit(data: {
   return {
     auditedData: {
       tasks: auditedTasks,
-      workOrders: auditedWorkOrders,
       incidents: auditedIncidents,
       requests: auditedRequests,
       rounds: auditedRounds
@@ -642,7 +547,7 @@ export function getInitialAuditLogs(): AuditLogEntry[] {
       type: 'audit_check',
       entity: 'system',
       action: 'Auditoría Integral de Integridad',
-      details: 'Verificación de concordancia de esquemas de datos, sincronización Firestore y eliminación de duplicados.',
+      details: 'Verificación de concordancia de esquemas de datos, sincronización PostgreSQL y eliminación de duplicados.',
       user: 'Motor de Integridad',
       status: 'success'
     },
@@ -659,24 +564,12 @@ export function getInitialAuditLogs(): AuditLogEntry[] {
       changes: [{ field: 'id', oldValue: 'inc-1789643372377-carlos-m', newValue: 'inc-1789647000266-k0ogc' }]
     },
     {
-      id: 'audit-init-003',
-      timestamp: new Date(Date.now() - 3600000 * 18).toISOString(),
-      type: 'auto_correction',
-      entity: 'workOrders',
-      entityId: 'ot-prev-bomba-01',
-      action: 'Cálculo Dinámico de Estado Preventivo',
-      details: 'Actualización automática del estado según fecha límite programada para prevenir desfases visuales.',
-      user: 'Motor de Mantenimiento Preventivo',
-      status: 'info',
-      changes: [{ field: 'status', oldValue: 'pendiente', newValue: 'por_vencer' }]
-    },
-    {
       id: 'audit-init-004',
       timestamp: new Date(Date.now() - 3600000 * 6).toISOString(),
       type: 'data_sync',
       entity: 'system',
-      action: 'Sincronización Bidireccional Servidor / Firestore',
-      details: 'Consolidación exitosa de datos de equipos, lecturas de bombas y hojas de vida en tiempo real.',
+      action: 'Sincronización Bidireccional Servidor / PostgreSQL',
+      details: 'Consolidación exitosa de datos de rondas, tareas, solicitudes, contadores y hojas de vida en tiempo real.',
       user: 'Servicio de Sincronización',
       status: 'success'
     }

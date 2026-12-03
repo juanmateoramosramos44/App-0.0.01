@@ -191,7 +191,6 @@ export const BitacoraTecnicaView: React.FC = () => {
     bitacora,
     addBitacoraEntry,
     updateBitacoraEntry,
-    equipments,
     users,
     currentUser,
     settings,
@@ -226,7 +225,7 @@ export const BitacoraTecnicaView: React.FC = () => {
   const [formShift, setFormShift] = useState<BitacoraShift>(currentShiftNow);
   const [formTechName, setFormTechName] = useState(currentUser?.displayName || '');
   const [formArea, setFormArea] = useState('');
-  const [formEquipmentId, setFormEquipmentId] = useState('');
+  const [formEquipmentRef, setFormEquipmentRef] = useState('');
   const [formCategory, setFormCategory] = useState<BitacoraCategory>('mantenimiento_diario');
   const [formStatus, setFormStatus] = useState<BitacoraStatus>('normal');
   const [formTitle, setFormTitle] = useState('');
@@ -385,7 +384,7 @@ export const BitacoraTecnicaView: React.FC = () => {
     setFormShift(detectCurrentShift());
     setFormTechName(currentUser?.displayName || users?.[0]?.displayName || 'Técnico de Turno');
     setFormArea(preset?.area || '');
-    setFormEquipmentId('');
+    setFormEquipmentRef('');
     setFormCategory(preset?.category || 'mantenimiento_diario');
     setFormStatus('normal');
     setFormTitle(preset?.title || '');
@@ -405,7 +404,7 @@ export const BitacoraTecnicaView: React.FC = () => {
     setFormShift(entry.shift || detectCurrentShift());
     setFormTechName(entry.technicianName || currentUser?.displayName || '');
     setFormArea(entry.area || '');
-    setFormEquipmentId(entry.equipmentId || '');
+    setFormEquipmentRef(entry.equipmentName || entry.equipmentTag || '');
     setFormCategory(entry.category || 'mantenimiento_diario');
     setFormStatus(entry.status || 'normal');
     setFormTitle(entry.title || '');
@@ -463,8 +462,8 @@ export const BitacoraTecnicaView: React.FC = () => {
     setIsSaving(true);
     try {
       const cleanPhotos = mergeUniquePhotos(formPhotos);
-      const linkedEq = equipments.find(eq => eq.id === formEquipmentId);
       const parsedDuration = parseInt(formDurationMinutes, 10);
+      const eqRefTrimmed = formEquipmentRef.trim();
 
       const payload: Partial<BitacoraEntry> = {
         date: formDate || getLocalDateIso(),
@@ -479,9 +478,9 @@ export const BitacoraTecnicaView: React.FC = () => {
         description: formDescription.trim(),
         materialsUsed: formMaterials.trim() || undefined,
         observations: formObservations.trim() || undefined,
-        equipmentId: linkedEq?.id || undefined,
-        equipmentTag: linkedEq?.tag || undefined,
-        equipmentName: linkedEq?.name || undefined,
+        equipmentId: editingEntry?.equipmentId || undefined,
+        equipmentTag: eqRefTrimmed ? undefined : undefined,
+        equipmentName: eqRefTrimmed || undefined,
         durationMinutes: !isNaN(parsedDuration) && parsedDuration > 0 ? parsedDuration : undefined,
         handoverHighlighted: formHandoverHighlighted,
         photos: cleanPhotos.length > 0 ? cleanPhotos : undefined,
@@ -1496,17 +1495,14 @@ export const BitacoraTecnicaView: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Equipo Relacionado (opcional)</label>
-                  <select
-                    value={formEquipmentId}
-                    onChange={(e) => setFormEquipmentId(e.target.value)}
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Equipo / Zona específica (opcional)</label>
+                  <input
+                    type="text"
+                    value={formEquipmentRef}
+                    onChange={(e) => setFormEquipmentRef(e.target.value)}
+                    placeholder="Ej. Caldera ACS, Hab. 205, Tablero General..."
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs bg-white"
-                  >
-                    <option value="">Ninguno / Trabajo general de área</option>
-                    {equipments.map(eq => (
-                      <option key={eq.id} value={eq.id}>[{eq.tag}] {eq.name}</option>
-                    ))}
-                  </select>
+                  />
                 </div>
 
                 <div>

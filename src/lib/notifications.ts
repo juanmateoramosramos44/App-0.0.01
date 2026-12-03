@@ -165,6 +165,9 @@ export async function syncPushSubscriptionWithServer(user: any, forceRenew: bool
             notifyIncidents: user.permissions?.notifyIncidents !== undefined
               ? !!user.permissions.notifyIncidents
               : (user.notifyIncidents !== undefined ? !!user.notifyIncidents : true),
+            notificaciones_activas: user.notificaciones_activas !== undefined
+              ? !!user.notificaciones_activas
+              : (user.permissions?.notificaciones_activas !== undefined ? !!user.permissions.notificaciones_activas : true),
             permissions: user.permissions
           } : null
         })
@@ -241,6 +244,20 @@ export async function sendTestPushNotification(user: any, delaySeconds: number =
   return { direct: true, serverScheduled };
 }
 
+export async function getActivePushEndpoint(): Promise<string | undefined> {
+  if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return undefined;
+  try {
+    const reg = await navigator.serviceWorker.getRegistration();
+    if (reg && reg.pushManager) {
+      const sub = await reg.pushManager.getSubscription();
+      if (sub && sub.endpoint) {
+        return sub.endpoint;
+      }
+    }
+  } catch {}
+  return undefined;
+}
+
 /**
  * Envía una notificación Push al servidor para que la transmita a los teléfonos
  * y equipos de todos los compañeros según sus permisos y configuración.
@@ -259,18 +276,7 @@ export async function broadcastServerPushNotification(payload: {
   data?: any;
 }) {
   try {
-    let excludeEndpoint: string | undefined;
-    if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-      try {
-        const reg = await navigator.serviceWorker.getRegistration();
-        if (reg && reg.pushManager) {
-          const sub = await reg.pushManager.getSubscription();
-          if (sub && sub.endpoint) {
-            excludeEndpoint = sub.endpoint;
-          }
-        }
-      } catch (e) {}
-    }
+    const excludeEndpoint = await getActivePushEndpoint();
 
     await fetch('/api/push/send', {
       method: 'POST',

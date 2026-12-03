@@ -255,19 +255,20 @@ const BeautifulSelect: React.FC<BeautifulSelectProps> = ({
 };
 
 export const TasksView: React.FC = () => {
-  const { 
-    tasks, 
-    addTask, 
-    updateTask, 
-    deleteTask, 
-    toggleTaskChecklistItem, 
-    addTaskComment, 
-    currentUser, 
-    users, 
-    equipments, 
+  const {
+    tasks,
+    addTask,
+    updateTask,
+    deleteTask,
+    toggleTaskChecklistItem,
+    addTaskComment,
+    currentUser,
+    users,
     settings,
     notify,
-    isAdmin: ctxIsAdmin
+    isAdmin: ctxIsAdmin,
+    deepLinkTaskId,
+    clearDeepLinkTaskId
   } = useMaintenance();
 
   const normalizeTechName = useCallback((str?: string): string => {
@@ -297,45 +298,89 @@ export const TasksView: React.FC = () => {
     (currentUser?.role && normalizeTechName(currentUser.role) === 'admin')
   );
 
+  const getTaskAssigneeNames = useCallback((task: MaintenanceTask): string[] => {
+    if (!task) return [];
+    const rawTask: any = task;
+    const rawList = Array.isArray(task.assignedToNames)
+      ? task.assignedToNames
+      : Array.isArray(rawTask.assigned_to_names)
+      ? rawTask.assigned_to_names
+      : [];
+    const cleanedList = rawList.map((n: any) => String(n || '').trim()).filter(Boolean);
+    if (cleanedList.length > 0) return cleanedList;
+
+    const scalar = String(task.assignedToName || rawTask.assigned_to_name || rawTask.assignedTo || rawTask.assigned_to || '').trim();
+    const low = scalar.toLowerCase();
+    if (!scalar || low === 'todo el equipo' || low === 'general' || low === 'todos' || low === 'sin asignar') {
+      return [];
+    }
+    if (scalar.includes(',')) {
+      return scalar.split(',').map((s) => s.trim()).filter(Boolean);
+    }
+    return [scalar];
+  }, []);
+
   const isTaskAssignedToUser = useCallback((task: MaintenanceTask): boolean => {
     if (!currentUser || !task) return false;
 
     const rawTask: any = task;
-    const assignedId = String(task.assignedToId || rawTask.assigned_to_id || rawTask.assignedTo || rawTask.assigned_to || '').trim();
+    const rawIdsArr = Array.isArray(task.assignedToIds)
+      ? task.assignedToIds
+      : Array.isArray(rawTask.assigned_to_ids)
+      ? rawTask.assigned_to_ids
+      : [];
+    const scalarAssignedId = String(task.assignedToId || rawTask.assigned_to_id || rawTask.assignedTo || rawTask.assigned_to || '').trim();
+    const allIds = Array.from(new Set([
+      ...rawIdsArr.map((id: any) => String(id || '').trim()).filter(Boolean),
+      ...(scalarAssignedId ? [scalarAssignedId] : [])
+    ]));
+
+    const assigneeNames = getTaskAssigneeNames(task);
     const assignedNameRaw = String(task.assignedToName || rawTask.assigned_to_name || rawTask.assignedTo || rawTask.assigned_to || '').trim();
     const assignedEmail = String(rawTask.assignedToEmail || '').toLowerCase().trim();
 
     // 1. Direct ID match
-    if (assignedId && currentUser.id && assignedId === currentUser.id) return true;
+    if (currentUser.id && allIds.includes(currentUser.id)) return true;
 
     // 2. Direct Email match
     const userEmail = (currentUser.email || '').toLowerCase().trim();
-    if (userEmail && ((assignedId && assignedId.toLowerCase() === userEmail) || (assignedEmail && assignedEmail === userEmail))) {
+    if (userEmail && (allIds.some((id) => id.toLowerCase() === userEmail) || (assignedEmail && assignedEmail === userEmail))) {
       return true;
     }
 
-    // 3. Name match (normalized without accents, spaces, and role suffixes)
+    // 3. Name match (normalized without accents, spaces, and role suffixes) across all assignees
     const myNameNorm = normalizeTechName(currentUser.displayName || currentUser.name);
-    const assignedNorm = normalizeTechName(assignedNameRaw);
-    if (myNameNorm && assignedNorm && assignedNorm !== 'sin asignar') {
-      if (myNameNorm === assignedNorm || myNameNorm.includes(assignedNorm) || assignedNorm.includes(myNameNorm)) {
-        return true;
-      }
-      const myTokens = myNameNorm.split(' ').filter(t => t.length >= 4);
-      const assignedTokens = assignedNorm.split(' ').filter(t => t.length >= 4);
-      if (assignedTokens.length > 0 && myTokens.some(t => assignedTokens.includes(t))) {
-        return true;
+    const candidateNames = assigneeNames.length > 0 ? assigneeNames : (assignedNameRaw ? [assignedNameRaw] : []);
+    if (myNameNorm) {
+      const myTokens = myNameNorm.split(' ').filter((t) => t.length >= 4);
+      for (const cand of candidateNames) {
+        const assignedNorm = normalizeTechName(cand);
+        if (!assignedNorm || assignedNorm === 'sin asignar') continue;
+        if (myNameNorm === assignedNorm || myNameNorm.includes(assignedNorm) || assignedNorm.includes(myNameNorm)) {
+          return true;
+        }
+        const assignedTokens = assignedNorm.split(' ').filter((t) => t.length >= 4);
+        if (assignedTokens.length > 0 && myTokens.some((t) => assignedTokens.includes(t))) {
+          return true;
+        }
       }
     }
 
-    // 4. "Todo el equipo" / "General" / "Todos"
+    // 4. "Todo el equipo" / "General" / "Todos" (when general/unrestricted)
     const rawAssignedLower = assignedNameRaw.toLowerCase();
-    if (rawAssignedLower.includes('todo el equipo') || rawAssignedLower.includes('general') || rawAssignedLower.includes('todos')) {
+    if (
+      allIds.length === 0 &&
+      assigneeNames.length === 0 &&
+      (rawAssignedLower === '' ||
+        rawAssignedLower.includes('todo el equipo') ||
+        rawAssignedLower.includes('general') ||
+        rawAssignedLower.includes('todos'))
+    ) {
       return true;
     }
 
     return false;
-  }, [currentUser, normalizeTechName]);
+  }, [currentUser, normalizeTechName, getTaskAssigneeNames]);
 
   const isTaskCreatedByUser = useCallback((task: MaintenanceTask): boolean => {
     if (!currentUser || !task) return false;
@@ -359,15 +404,22 @@ export const TasksView: React.FC = () => {
     return all.filter(task => isTaskAssignedToUser(task) || isTaskCreatedByUser(task));
   }, [tasks, isAdmin, isTaskAssignedToUser, isTaskCreatedByUser]);
 
-  // Configured technicians from system settings or database users (Source of truth)
+  // Personal Técnico del Hotel configurado exclusivamente en Ajustes (Fuente única de verdad)
   const configuredCompanions = useMemo(() => {
-    if (settings?.technicians && settings.technicians.length > 0) {
-      return settings.technicians;
+    if (!Array.isArray(settings?.technicians)) return [];
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const rawTech of settings.technicians) {
+      const cleaned = String(rawTech || '').trim();
+      if (!cleaned) continue;
+      const key = cleaned.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push(cleaned);
+      }
     }
-    const realUsers = (users || []).map(u => u.displayName).filter(Boolean);
-    if (realUsers.length > 0) return realUsers;
-    return [];
-  }, [settings?.technicians, users]);
+    return list;
+  }, [settings?.technicians]);
 
   // Search and filter states
   const [searchTerm, setSearchTerm] = useState('');
@@ -415,6 +467,23 @@ export const TasksView: React.FC = () => {
     return (tasks || []).find(t => t.id === activeTaskId) || null;
   }, [activeTaskId, tasks]);
 
+  // Auto-open specific task when arriving from a Web Push notification deep-link (?tab=tareas&taskId=...)
+  useEffect(() => {
+    if (!deepLinkTaskId || !Array.isArray(tasks) || tasks.length === 0) return;
+    const targetId = String(deepLinkTaskId).trim();
+    if (!targetId) return;
+    const found = tasks.find((t) => t && t.id === targetId);
+    if (found) {
+      setAssignmentFilter('all');
+      setStatusFilter('all');
+      setPriorityFilter('all');
+      setCategoryFilter('all');
+      setSearchTerm('');
+      setActiveTaskId(found.id);
+      clearDeepLinkTaskId();
+    }
+  }, [deepLinkTaskId, tasks, clearDeepLinkTaskId]);
+
   // Image zoom modal
   const [previewImage, setPreviewImage] = useState<string | null>(null);
 
@@ -435,18 +504,37 @@ export const TasksView: React.FC = () => {
     }
   };
 
-  // Form states
+  // Form states (Multi-assignee technician list; [] = "Todo el equipo (General)")
   const [formTitle, setFormTitle] = useState('');
   const [formDescription, setFormDescription] = useState('');
-  const [formAssignedToId, setFormAssignedToId] = useState('');
-  const [formAssignedToName, setFormAssignedToName] = useState('Todo el equipo');
-  const [formAssignedToDept, setFormAssignedToDept] = useState('');
+  const [formAssignedTechNames, setFormAssignedTechNames] = useState<string[]>([]);
+  const [isAssigneeDropdownOpen, setIsAssigneeDropdownOpen] = useState(false);
+  const assigneeDropdownRef = useRef<HTMLDivElement>(null);
   const [formPriority, setFormPriority] = useState<TaskPriority>('media');
   const [formCategory, setFormCategory] = useState<TaskCategory>('mantenimiento');
   const [formArea, setFormArea] = useState('');
-  const [formEquipmentId, setFormEquipmentId] = useState('');
   const [formDueDate, setFormDueDate] = useState('');
   const [formDueTime, setFormDueTime] = useState('');
+
+  useEffect(() => {
+    const handleOutside = (e: MouseEvent) => {
+      if (assigneeDropdownRef.current && !assigneeDropdownRef.current.contains(e.target as Node)) {
+        setIsAssigneeDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, []);
+
+  const toggleFormTechnician = useCallback((techName: string) => {
+    setFormAssignedTechNames((prev) => {
+      const exists = prev.some((t) => t.toLowerCase() === techName.toLowerCase());
+      if (exists) {
+        return prev.filter((t) => t.toLowerCase() !== techName.toLowerCase());
+      }
+      return [...prev, techName];
+    });
+  }, []);
   const [isDateTimePickerOpen, setIsDateTimePickerOpen] = useState(false);
   const [dateTimePickerInitialTab, setDateTimePickerInitialTab] = useState<'date' | 'time'>('date');
 
@@ -537,13 +625,11 @@ export const TasksView: React.FC = () => {
     setEditingTask(null);
     setFormTitle('');
     setFormDescription('');
-    setFormAssignedToId('');
-    setFormAssignedToName('Todo el equipo');
-    setFormAssignedToDept('');
+    setFormAssignedTechNames([]);
+    setIsAssigneeDropdownOpen(false);
     setFormPriority('media');
     setFormCategory('mantenimiento');
     setFormArea('');
-    setFormEquipmentId('');
     setFormDueDate(getLocalDateString());
     setFormDueTime('');
     setFormEstimatedMinutes('30');
@@ -558,13 +644,11 @@ export const TasksView: React.FC = () => {
     setEditingTask(task);
     setFormTitle(task.title);
     setFormDescription(task.description || '');
-    setFormAssignedToId(task.assignedToId || '');
-    setFormAssignedToName(task.assignedToName || 'Todo el equipo');
-    setFormAssignedToDept(task.assignedToDepartment || '');
+    setFormAssignedTechNames(getTaskAssigneeNames(task));
+    setIsAssigneeDropdownOpen(false);
     setFormPriority(task.priority);
     setFormCategory(task.category);
     setFormArea(task.area || '');
-    setFormEquipmentId(task.equipmentId || '');
     setFormDueDate(task.dueDate || '');
     setFormDueTime(task.dueTime || '');
     setFormEstimatedMinutes(task.estimatedMinutes ? String(task.estimatedMinutes) : '30');
@@ -601,21 +685,32 @@ export const TasksView: React.FC = () => {
       return;
     }
 
-    // Lookup equipment details if selected
-    let selectedEq = equipments.find(eq => eq.id === formEquipmentId);
+    const assignedToNames = Array.from(
+      new Set(formAssignedTechNames.map((n) => n.trim()).filter(Boolean))
+    );
+    const assignedIdsSet = new Set<string>();
+    for (const techName of assignedToNames) {
+      const matchedUser = (users || []).find(
+        (u) =>
+          u &&
+          (normalizeTechName(u.displayName) === normalizeTechName(techName) ||
+            (u.email || '').toLowerCase().trim() === techName.toLowerCase().trim())
+      );
+      assignedIdsSet.add(matchedUser ? matchedUser.id : techName);
+    }
+    const assignedToIds = Array.from(assignedIdsSet);
 
     const taskPayload = {
       title: formTitle.trim(),
       description: formDescription.trim(),
-      assignedToId: formAssignedToId || undefined,
-      assignedToName: formAssignedToName || 'Todo el equipo',
-      assignedToDepartment: formAssignedToDept || undefined,
+      assignedToIds,
+      assignedToNames,
+      assignedToId: assignedToIds[0] || undefined,
+      assignedToName: assignedToNames.length > 0 ? assignedToNames.join(', ') : 'Todo el equipo',
+      assignedToDepartment: undefined,
       priority: formPriority,
       category: formCategory,
       area: formArea.trim(),
-      equipmentId: selectedEq ? selectedEq.id : undefined,
-      equipmentTag: selectedEq ? selectedEq.tag : undefined,
-      equipmentName: selectedEq ? selectedEq.name : undefined,
       dueDate: formDueDate || undefined,
       dueTime: formDueTime || undefined,
       estimatedMinutes: formEstimatedMinutes ? parseInt(formEstimatedMinutes, 10) : undefined,
@@ -756,17 +851,23 @@ export const TasksView: React.FC = () => {
         }
       }
 
-      // Assignment filter
+      // Assignment filter (supports multi-assignee arrays)
       if (assignmentFilter === 'my_tasks') {
         if (!isTaskAssignedToUser(task)) return false;
       } else if (assignmentFilter === 'created_by_me') {
         if (!isTaskCreatedByUser(task)) return false;
       } else if (assignmentFilter !== 'all') {
         const filterNorm = normalizeTechName(assignmentFilter);
-        const matchId = task.assignedToId === assignmentFilter;
+        const taskIds = Array.isArray(task.assignedToIds) ? task.assignedToIds : [];
+        const matchId = task.assignedToId === assignmentFilter || taskIds.includes(assignmentFilter);
+        const assigneeNames = getTaskAssigneeNames(task);
+        const matchArrayNames = assigneeNames.some((n) => {
+          const nNorm = normalizeTechName(n);
+          return nNorm && (nNorm === filterNorm || nNorm.includes(filterNorm) || filterNorm.includes(nNorm));
+        });
         const taskAssignedNorm = normalizeTechName(task.assignedToName);
-        const matchName = taskAssignedNorm && (taskAssignedNorm === filterNorm || taskAssignedNorm.includes(filterNorm) || filterNorm.includes(taskAssignedNorm));
-        if (!matchId && !matchName) return false;
+        const matchScalarName = taskAssignedNorm && (taskAssignedNorm === filterNorm || taskAssignedNorm.includes(filterNorm) || filterNorm.includes(taskAssignedNorm));
+        if (!matchId && !matchArrayNames && !matchScalarName) return false;
       }
 
       // Status filter
@@ -786,7 +887,7 @@ export const TasksView: React.FC = () => {
 
       return true;
     });
-  }, [userAllowedTasks, searchTerm, assignmentFilter, statusFilter, priorityFilter, categoryFilter, isTaskAssignedToUser, isTaskCreatedByUser, normalizeTechName]);
+  }, [userAllowedTasks, searchTerm, assignmentFilter, statusFilter, priorityFilter, categoryFilter, isTaskAssignedToUser, isTaskCreatedByUser, normalizeTechName, getTaskAssigneeNames]);
 
   // Map each task to a 1-based chronological creation index: Tarea #1, Tarea #2, ...
   const taskOrderMap = useMemo(() => {
@@ -831,19 +932,8 @@ export const TasksView: React.FC = () => {
     return { total: all.length, pending, inProgress, completed, urgent, myTasksCount };
   }, [userAllowedTasks, isTaskAssignedToUser]);
 
-  // Options for BeautifulSelect Dropdowns (Active users + configured companions, deduplicated)
+  // Options for BeautifulSelect Filter Dropdown (Exclusively configured Hotel Technicians)
   const companionFilterOptions: BeautifulSelectOption[] = useMemo(() => {
-    const activeUsersList = (users || []).filter(u => u && u.status !== 'inactive');
-    const filteredCompanions = configuredCompanions.filter(tech => {
-      const cleanTech = tech.replace(/\/(técnico|tecnico|admin|supervisor)/gi, '').toLowerCase().trim();
-      if (!cleanTech) return false;
-      return !activeUsersList.some(u => {
-        const uName = (u.displayName || u.name || '').toLowerCase().trim();
-        const cleanUName = uName.replace(/\/(técnico|tecnico|admin|supervisor)/gi, '').trim();
-        return cleanUName && (cleanTech === cleanUName || cleanTech.includes(cleanUName) || cleanUName.includes(cleanTech));
-      });
-    });
-
     return [
       {
         value: 'all',
@@ -851,20 +941,14 @@ export const TasksView: React.FC = () => {
         subtitle: 'Ver tareas de todo el equipo',
         icon: <Users className="w-3.5 h-3.5 text-emerald-600" />
       },
-      ...activeUsersList.map((u) => ({
-        value: u.displayName || u.email || u.id,
-        label: u.displayName || u.email,
-        subtitle: `${u.department || 'Personal'} • ${u.role || 'Usuario'}`,
-        icon: <User className="w-3.5 h-3.5 text-blue-600" />
-      })),
-      ...filteredCompanions.map((tech) => ({
+      ...configuredCompanions.map((tech) => ({
         value: tech,
         label: tech,
-        subtitle: 'Personal registrado en configuración',
-        icon: <User className="w-3.5 h-3.5 text-slate-500" />
+        subtitle: 'Personal Técnico del Hotel',
+        icon: <User className="w-3.5 h-3.5 text-emerald-600" />
       }))
     ];
-  }, [users, configuredCompanions]);
+  }, [configuredCompanions]);
 
   const statusFilterOptions: BeautifulSelectOption[] = useMemo(() => [
     { value: 'all', label: 'Todos los estados', colorDot: 'bg-slate-400' },
@@ -894,50 +978,6 @@ export const TasksView: React.FC = () => {
     })
   ], []);
 
-  const modalCompanionOptions: BeautifulSelectOption[] = useMemo(() => {
-    const options: BeautifulSelectOption[] = [
-      {
-        value: '',
-        label: '👥 Todo el equipo (General)',
-        subtitle: 'Visible para todos los técnicos del hotel',
-        icon: <Users className="w-3.5 h-3.5 text-emerald-600" />
-      }
-    ];
-
-    const activeUsersList = (users || []).filter(u => u && u.status !== 'inactive');
-    for (const u of activeUsersList) {
-      options.push({
-        value: u.id,
-        label: `👤 ${u.displayName || u.email}`,
-        subtitle: `${u.department || 'Personal'} • ${u.role === 'admin' ? 'Administrador' : 'Técnico'}`,
-        badge: u.role === 'admin' ? 'Admin' : 'Técnico',
-        icon: <User className="w-3.5 h-3.5 text-blue-600" />
-      });
-    }
-
-    // Add any configured companion not already present (strictly ignoring duplicates)
-    for (const tech of configuredCompanions) {
-      const cleanTech = normalizeTechName(tech);
-      if (!cleanTech) continue;
-      const isAlreadyPresent = activeUsersList.some(u => {
-        const cleanUName = normalizeTechName(u.displayName || u.name);
-        return cleanUName && (cleanTech === cleanUName || cleanTech.includes(cleanUName) || cleanUName.includes(cleanTech));
-      });
-
-      if (!isAlreadyPresent) {
-        options.push({
-          value: tech,
-          label: `👤 ${tech}`,
-          subtitle: 'Personal registrado en configuración',
-          badge: 'Técnico',
-          icon: <User className="w-3.5 h-3.5 text-slate-500" />
-        });
-      }
-    }
-
-    return options;
-  }, [users, configuredCompanions, normalizeTechName]);
-
   const modalCategoryOptions: BeautifulSelectOption[] = useMemo(() => 
     Object.entries(CATEGORY_CONFIG).map(([key, config]) => {
       const IconComp = config.icon;
@@ -948,16 +988,6 @@ export const TasksView: React.FC = () => {
       };
     })
   , []);
-
-  const modalEquipmentOptions: BeautifulSelectOption[] = useMemo(() => [
-    { value: '', label: 'Ningún equipo específico', subtitle: 'Tarea general de área o instalación' },
-    ...equipments.map((eq) => ({
-      value: eq.id,
-      label: `[${eq.tag}] ${eq.name}`,
-      subtitle: `${eq.area} • ${eq.brand || 'Equipo'}`,
-      icon: <Wrench className="w-3.5 h-3.5 text-blue-600" />
-    }))
-  ], [equipments]);
 
   return (
     <div id="tasks-module" className="space-y-6">
@@ -1322,7 +1352,16 @@ export const TasksView: React.FC = () => {
 
                       <span className="inline-flex items-center gap-1 font-semibold text-slate-700">
                         <User className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                        <span>{task.assignedToName || 'Sin asignar'}</span>
+                        <span className="truncate max-w-[260px]">
+                          {getTaskAssigneeNames(task).length > 0
+                            ? getTaskAssigneeNames(task).join(', ')
+                            : (task.assignedToName || 'Todo el equipo')}
+                        </span>
+                        {getTaskAssigneeNames(task).length > 1 && (
+                          <span className="px-1.5 py-0.2 bg-slate-200 text-slate-800 text-[10px] font-bold rounded shrink-0">
+                            {getTaskAssigneeNames(task).length}
+                          </span>
+                        )}
                         {isAssignedToMe && (
                           <span className="px-1.5 py-0.2 bg-emerald-100 text-emerald-800 text-[10px] font-bold rounded">
                             Tú
@@ -1549,10 +1588,14 @@ export const TasksView: React.FC = () => {
                     <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200/60 flex-wrap min-w-0">
                       <div className="flex items-center gap-1.5 min-w-0">
                         <div className="w-5 h-5 rounded-full bg-emerald-600 text-white flex items-center justify-center text-[10px] font-bold shrink-0">
-                          {task.assignedToName?.charAt(0).toUpperCase() || 'E'}
+                          {getTaskAssigneeNames(task).length > 1
+                            ? `+${getTaskAssigneeNames(task).length}`
+                            : (getTaskAssigneeNames(task)[0]?.charAt(0).toUpperCase() || task.assignedToName?.charAt(0).toUpperCase() || 'E')}
                         </div>
                         <span className="font-semibold text-slate-800 truncate">
-                          {task.assignedToName || 'Sin asignar'}
+                          {getTaskAssigneeNames(task).length > 0
+                            ? getTaskAssigneeNames(task).join(', ')
+                            : (task.assignedToName || 'Todo el equipo')}
                         </span>
                         {isAssignedToMe && (
                           <span className="px-1.5 py-0.2 bg-emerald-100 text-emerald-800 text-[10px] font-bold rounded shrink-0">
@@ -1863,52 +1906,150 @@ export const TasksView: React.FC = () => {
                 </div>
               </div>
 
-              {/* Asignación y Prioridad */}
+              {/* Asignación Multi-Técnico y Prioridad */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {/* Asignar a compañero registrado en configuración */}
-                <div>
-                  <BeautifulSelect
-                    label="Asignar a Compañero Específico *"
-                    value={formAssignedToId || formAssignedToName}
-                    onChange={(selectedVal) => {
-                      if (!selectedVal || selectedVal === '' || selectedVal === 'Todo el equipo') {
-                        setFormAssignedToId('');
-                        setFormAssignedToName('Todo el equipo');
-                        setFormAssignedToDept('');
-                      } else {
-                        const matchedUser = (users || []).find(
-                          u => u && (
-                            u.id === selectedVal ||
-                            (u.displayName || '').toLowerCase().trim() === selectedVal.toLowerCase().trim() ||
-                            (u.email || '').toLowerCase().trim() === selectedVal.toLowerCase().trim() ||
-                            normalizeTechName(u.displayName) === normalizeTechName(selectedVal)
-                          )
-                        );
-                        if (matchedUser) {
-                          setFormAssignedToId(matchedUser.id);
-                          setFormAssignedToName(matchedUser.displayName || matchedUser.email);
-                          setFormAssignedToDept(matchedUser.department || '');
-                        } else {
-                          const matchedSettingsTech = configuredCompanions.find(
-                            c => normalizeTechName(c) === normalizeTechName(selectedVal)
-                          );
-                          const chosenName = matchedSettingsTech || selectedVal;
-                          const userForTech = (users || []).find(
-                            u => normalizeTechName(u.displayName) === normalizeTechName(chosenName)
-                          );
-                          setFormAssignedToId(userForTech ? userForTech.id : selectedVal);
-                          setFormAssignedToName(userForTech?.displayName || chosenName);
-                          setFormAssignedToDept(userForTech?.department || '');
-                        }
-                      }
-                    }}
-                    options={modalCompanionOptions}
-                    leadingIcon={<Users className="w-3.5 h-3.5 text-emerald-600" />}
-                    placeholder="Seleccionar compañero..."
-                  />
+                {/* Selector múltiple exclusivo desde Personal Técnico del Hotel */}
+                <div ref={assigneeDropdownRef} className="relative">
+                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                    Asignar a Técnicos del Hotel *
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setIsAssigneeDropdownOpen((prev) => !prev)}
+                    className={`w-full px-3 py-2 bg-slate-50 hover:bg-white border rounded-xl text-xs font-semibold text-slate-800 flex items-center justify-between transition-all duration-150 shadow-2xs text-left cursor-pointer ${
+                      isAssigneeDropdownOpen
+                        ? 'ring-2 ring-emerald-500 border-emerald-500 bg-white shadow-sm'
+                        : 'border-slate-200 hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 truncate pr-1">
+                      <Users className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      <span className="truncate">
+                        {formAssignedTechNames.length === 0
+                          ? 'Todo el equipo (General)'
+                          : formAssignedTechNames.length === 1
+                          ? formAssignedTechNames[0]
+                          : `${formAssignedTechNames.length} técnicos seleccionados`}
+                      </span>
+                    </div>
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform duration-200 ${
+                        isAssigneeDropdownOpen ? 'rotate-180 text-emerald-600' : ''
+                      }`}
+                    />
+                  </button>
+
+                  {formAssignedTechNames.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 mt-2">
+                      {formAssignedTechNames.map((techName) => (
+                        <span
+                          key={techName}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-semibold"
+                        >
+                          <User className="w-3 h-3 text-emerald-600 shrink-0" />
+                          <span className="truncate max-w-[140px]">{techName}</span>
+                          <button
+                            type="button"
+                            onClick={() => toggleFormTechnician(techName)}
+                            className="text-emerald-600 hover:text-rose-600 ml-0.5 cursor-pointer"
+                            title={`Quitar a ${techName}`}
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {isAssigneeDropdownOpen && (
+                    <div className="absolute top-full left-0 right-0 mt-1.5 bg-white rounded-2xl border border-slate-200 shadow-xl overflow-hidden z-50 max-h-64 flex flex-col">
+                      <div className="overflow-y-auto p-1.5 space-y-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFormAssignedTechNames([]);
+                            setIsAssigneeDropdownOpen(false);
+                          }}
+                          className={`w-full px-3 py-2 rounded-xl text-left text-xs font-semibold flex items-center justify-between transition-colors cursor-pointer ${
+                            formAssignedTechNames.length === 0
+                              ? 'bg-emerald-50 text-emerald-900 border border-emerald-200'
+                              : 'text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2">
+                            <Users className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                            <div>
+                              <span className="block font-bold">Todo el equipo (General)</span>
+                              <span className="text-[10px] text-slate-400 font-normal">
+                                Visible para todos los técnicos
+                              </span>
+                            </div>
+                          </div>
+                          {formAssignedTechNames.length === 0 && (
+                            <Check className="w-4 h-4 text-emerald-600 shrink-0" />
+                          )}
+                        </button>
+
+                        {configuredCompanions.length === 0 ? (
+                          <div className="p-3 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl mt-1">
+                            No hay técnicos configurados. Agrégalos en Configuración &gt; Personal Técnico del Hotel.
+                          </div>
+                        ) : (
+                          configuredCompanions.map((tech) => {
+                            const isSelected = formAssignedTechNames.some(
+                              (t) => t.toLowerCase() === tech.toLowerCase()
+                            );
+                            return (
+                              <button
+                                key={tech}
+                                type="button"
+                                onClick={() => toggleFormTechnician(tech)}
+                                className={`w-full px-3 py-2 rounded-xl text-left text-xs font-medium flex items-center justify-between transition-colors cursor-pointer ${
+                                  isSelected
+                                    ? 'bg-emerald-50 font-bold text-emerald-900 border border-emerald-200/80'
+                                    : 'text-slate-700 hover:bg-slate-100'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2.5 truncate mr-2">
+                                  <span
+                                    className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                                      isSelected
+                                        ? 'bg-emerald-600 border-emerald-600 text-white'
+                                        : 'border-slate-300 bg-white'
+                                    }`}
+                                  >
+                                    {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
+                                  </span>
+                                  <div className="truncate">
+                                    <span className="truncate block font-semibold">{tech}</span>
+                                    <span className="text-[10px] text-slate-400 block font-normal truncate">
+                                      Personal Técnico del Hotel
+                                    </span>
+                                  </div>
+                                </div>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                      <div className="px-3 py-2 bg-slate-50 border-t border-slate-100 flex items-center justify-between">
+                        <span className="text-[10px] text-slate-500 font-medium">
+                          Puedes seleccionar varios técnicos
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setIsAssigneeDropdownOpen(false)}
+                          className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
+                        >
+                          Listo
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   <p className="text-[10px] text-slate-500 mt-1 flex items-center gap-1">
                     <Sparkles className="w-3 h-3 text-emerald-600 shrink-0" />
-                    <span>La tarea aparecerá exclusivamente al compañero asignado y al administrador.</span>
+                    <span>Lista exclusiva del Personal Técnico del Hotel; puedes asignar 1 o varios técnicos.</span>
                   </p>
                 </div>
 
@@ -1983,21 +2124,8 @@ export const TasksView: React.FC = () => {
                 </div>
               </div>
 
-              {/* Equipo Asociado (Opcional) y Tiempo Estimado */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {/* Equipo */}
-                <div>
-                  <BeautifulSelect
-                    label="Equipo Vinculado (Opcional)"
-                    value={formEquipmentId}
-                    onChange={(val) => setFormEquipmentId(val)}
-                    options={modalEquipmentOptions}
-                    leadingIcon={<Wrench className="w-3.5 h-3.5 text-blue-600" />}
-                    placeholder="Ningún equipo específico"
-                  />
-                </div>
-
-                {/* Fecha y Hora Límite con Selector Futurista */}
+              {/* Fecha y Hora Límite */}
+              <div>
                 <div className="space-y-2">
                   <div className="grid grid-cols-2 gap-2.5">
                     {/* Trigger Fecha Límite */}
@@ -2548,8 +2676,10 @@ export const TasksView: React.FC = () => {
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-100 text-xs">
                   <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-100">
                     <span className="text-[10px] uppercase font-bold text-slate-400 block">Asignado a</span>
-                    <span className="font-semibold text-slate-800 truncate block mt-0.5">
-                      {activeTask.assignedToName}
+                    <span className="font-semibold text-slate-800 block mt-0.5 break-words">
+                      {getTaskAssigneeNames(activeTask).length > 0
+                        ? getTaskAssigneeNames(activeTask).join(', ')
+                        : (activeTask.assignedToName || 'Todo el equipo')}
                     </span>
                   </div>
                   <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-100">
