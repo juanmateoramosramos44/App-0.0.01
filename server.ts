@@ -830,10 +830,18 @@ async function loadPostgresIntoMemory(client: any) {
 
     const [tableResults, setQ, tplQ, schedCfgQ, subsQ] = await Promise.all([
       Promise.all(
-        tables.map(async (t) => ({
-          t,
-          q: await client.query(`SELECT id, data FROM ${t.name}`)
-        }))
+        tables.map(async (t) => {
+          const sql =
+            t.name === 'uploaded_documents'
+              ? `SELECT id, data FROM uploaded_documents ORDER BY COALESCE(NULLIF(data->>'uploadDate',''), updated_at::text) ASC, updated_at ASC`
+              : t.name === 'document_folders'
+                ? `SELECT id, data FROM document_folders ORDER BY COALESCE(NULLIF(data->>'createdAt',''), updated_at::text) ASC, updated_at ASC`
+                : `SELECT id, data FROM ${t.name}`;
+          return {
+            t,
+            q: await client.query(sql)
+          };
+        })
       ),
       client.query('SELECT data FROM settings WHERE id = $1', ['app_settings']),
       client.query('SELECT data FROM app_data WHERE id = $1', ['round_template']),
@@ -2240,8 +2248,8 @@ app.get("/api/data", async (req, res) => {
         pgPool.query('SELECT id, data FROM users ORDER BY updated_at DESC').catch(() => null),
         pgPool.query('SELECT id, data FROM schedules ORDER BY updated_at DESC').catch(() => null),
         pgPool.query('SELECT id, data FROM shift_swaps ORDER BY updated_at DESC').catch(() => null),
-        pgPool.query('SELECT id, data FROM uploaded_documents ORDER BY updated_at DESC').catch(() => null),
-        pgPool.query('SELECT id, data FROM document_folders ORDER BY updated_at DESC').catch(() => null),
+        pgPool.query(`SELECT id, data FROM uploaded_documents ORDER BY COALESCE(NULLIF(data->>'uploadDate',''), updated_at::text) ASC, updated_at ASC`).catch(() => null),
+        pgPool.query(`SELECT id, data FROM document_folders ORDER BY COALESCE(NULLIF(data->>'createdAt',''), updated_at::text) ASC, updated_at ASC`).catch(() => null),
         pgPool.query('SELECT id, data FROM bitacora_tecnica ORDER BY updated_at DESC').catch(() => null),
         pgPool.query('SELECT data FROM settings WHERE id = $1 LIMIT 1', ['app_settings']).catch(() => null),
         pgPool.query('SELECT data FROM app_data WHERE id = $1 LIMIT 1', ['round_template']).catch(() => null),
@@ -4369,7 +4377,7 @@ app.get("/api/uploaded-documents", async (req, res) => {
   const store = getCachedData();
   if (pgPool) {
     try {
-      const q = await pgPool.query('SELECT id, data FROM uploaded_documents ORDER BY updated_at DESC');
+      const q = await pgPool.query(`SELECT id, data FROM uploaded_documents ORDER BY COALESCE(NULLIF(data->>'uploadDate',''), updated_at::text) ASC, updated_at ASC`);
       const pgDocs = (q.rows || []).map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null).filter(Boolean);
       store.uploadedDocuments = pgDocs;
       return res.json(isLite ? pgDocs.map(buildLiteUploadedDocServer) : pgDocs);
@@ -4401,7 +4409,7 @@ app.get("/api/uploaded-documents/:id", async (req, res) => {
   if (Array.isArray(store.uploadedDocuments)) {
     const idx = store.uploadedDocuments.findIndex((d: any) => d && d.id === id);
     if (idx >= 0) store.uploadedDocuments[idx] = normalized;
-    else store.uploadedDocuments.unshift(normalized);
+    else store.uploadedDocuments.push(normalized);
   }
   res.json(normalized);
 });
@@ -4516,7 +4524,7 @@ const handleUpsertUploadedDocument = async (req: express.Request, res: express.R
   }
 
   if (idx >= 0) store.uploadedDocuments[idx] = savedDoc;
-  else store.uploadedDocuments.unshift(savedDoc);
+  else store.uploadedDocuments.push(savedDoc);
 
   scheduleSaveToDisk();
   const { rawBase64: savedBinary, ...savedMeta } = savedDoc;
@@ -4553,7 +4561,7 @@ app.get("/api/document-folders", async (_req, res) => {
   const store = getCachedData();
   if (pgPool) {
     try {
-      const q = await pgPool.query('SELECT id, data FROM document_folders ORDER BY updated_at DESC');
+      const q = await pgPool.query(`SELECT id, data FROM document_folders ORDER BY COALESCE(NULLIF(data->>'createdAt',''), updated_at::text) ASC, updated_at ASC`);
       const pgFolders = (q.rows || []).map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null).filter(Boolean);
       store.documentFolders = pgFolders;
       return res.json(pgFolders);
@@ -4611,7 +4619,7 @@ app.post("/api/document-folders", async (req, res) => {
     return res.status(503).json({ error: "PostgreSQL save failed for folder" });
   }
   if (idx >= 0) store.documentFolders[idx] = savedFolder;
-  else store.documentFolders.unshift(savedFolder);
+  else store.documentFolders.push(savedFolder);
   scheduleSaveToDisk();
   const clientId = req.headers['x-client-id'] || null;
   broadcastSse({ type: 'document_folder_updated', folder: savedFolder, clientId, time: Date.now() });
@@ -4645,7 +4653,7 @@ const handleUpdateDocumentFolderRoute = async (req: express.Request, res: expres
     return res.status(503).json({ error: "PostgreSQL save failed for folder" });
   }
   if (idx >= 0) store.documentFolders[idx] = savedFolder;
-  else store.documentFolders.unshift(savedFolder);
+  else store.documentFolders.push(savedFolder);
   scheduleSaveToDisk();
   const clientId = req.headers['x-client-id'] || null;
   broadcastSse({ type: 'document_folder_updated', folder: savedFolder, clientId, time: Date.now() });

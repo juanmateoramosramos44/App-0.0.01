@@ -2,6 +2,7 @@ import type { Cell, CellWithRowAndCol, Sheet } from '@fortune-sheet/core';
 import type {
   CellStyleInfo,
   ExcelMergeRange,
+  ExcelSheetImage,
   UploadedDocument,
   UploadedDocumentSheet
 } from '../types';
@@ -88,9 +89,21 @@ export function uploadedDocToFortuneSheets(doc: UploadedDocument): Sheet[] {
     const headerLen = Array.isArray(sheet.headers) ? sheet.headers.length : 0;
     const maxRowWidth = rawRows.reduce((max, r) => Math.max(max, Array.isArray(r) ? r.length : 0), headerLen);
 
+    let maxImageRow = 0;
+    let maxImageCol = 0;
+    if (Array.isArray(sheet.images)) {
+      for (const img of sheet.images) {
+        if (!img) continue;
+        const rEnd = Math.ceil(Math.max(img.brRow ?? (img.tlRow ?? 0) + 4, (img.tlRow ?? 0) + 2)) + rowOffset;
+        const cEnd = Math.ceil(Math.max(img.brCol ?? (img.tlCol ?? 0) + 3, (img.tlCol ?? 0) + 2));
+        if (rEnd > maxImageRow) maxImageRow = rEnd;
+        if (cEnd > maxImageCol) maxImageCol = cEnd;
+      }
+    }
+
     const dataRowCount = rawRows.length + rowOffset;
-    const minVisibleRows = Math.max(dataRowCount + 12, 35);
-    const minVisibleCols = Math.max(maxRowWidth + 4, 16);
+    const minVisibleRows = Math.max(dataRowCount + 12, maxImageRow + 4, 35);
+    const minVisibleCols = Math.max(maxRowWidth + 4, maxImageCol + 2, 16);
 
     const columnlen: Record<string, number> = {};
     if (Array.isArray(sheet.colWidths)) {
@@ -297,17 +310,33 @@ export function uploadedDocToFortuneSheets(doc: UploadedDocument): Sheet[] {
       frozen = { type: 'rangeColumn', range: { row_focus: 0, column_focus: fCols - 1 } };
     }
 
+    const images =
+      Array.isArray(sheet.images) && sheet.images.length > 0
+        ? sheet.images
+            .filter((img) => Boolean(img && img.src))
+            .map((img, iIdx) => ({
+              id: img.id || `${doc.id}_s${sIdx}_img_${iIdx}`,
+              src: img.src,
+              left: Math.max(0, Math.round(img.left || 0)),
+              top: Math.max(0, Math.round((img.top || 0) + rowOffset * 24)),
+              width: Math.max(16, Math.round(img.width || 120)),
+              height: Math.max(16, Math.round(img.height || 60))
+            }))
+        : undefined;
+
     return {
       id: `${doc.id}_sheet_${sIdx}`,
       name: sheet.name || `Hoja ${sIdx + 1}`,
       order: sIdx,
       status: sIdx === 0 ? 1 : 0,
+      hide: 0,
       row: minVisibleRows,
       column: minVisibleCols,
       showGridLines: sheet.showGridLines === false ? 0 : 1,
       defaultColWidth: 110,
       defaultRowHeight: 24,
       celldata,
+      images,
       config: {
         columnlen,
         rowlen,
@@ -604,6 +633,25 @@ export function fortuneSheetsToUploadedSheets(
       }
     }
 
+    const prevImages = Array.isArray(prevSheet?.images) ? prevSheet.images : [];
+    const roundTrippedImages: ExcelSheetImage[] | undefined =
+      Array.isArray(fs.images) && fs.images.length > 0
+        ? fs.images.map((fi, iIdx) => {
+            const prevMatch = prevImages.find((p) => p.id === fi.id) || prevImages[iIdx];
+            return {
+              ...(prevMatch || {}),
+              id: fi.id || prevMatch?.id || `img_${sIdx}_${iIdx}`,
+              src: fi.src || prevMatch?.src || '',
+              left: typeof fi.left === 'number' ? fi.left : prevMatch?.left || 0,
+              top: typeof fi.top === 'number' ? fi.top : prevMatch?.top || 0,
+              width: typeof fi.width === 'number' ? fi.width : prevMatch?.width || 120,
+              height: typeof fi.height === 'number' ? fi.height : prevMatch?.height || 60
+            };
+          })
+        : prevImages.length > 0
+          ? prevImages
+          : undefined;
+
     return {
       name: fs.name || prevSheet?.name || `Hoja ${sIdx + 1}`,
       headers,
@@ -616,6 +664,7 @@ export function fortuneSheetsToUploadedSheets(
       cellStyles,
       cellFormulas,
       cellDisplayValues: Object.keys(cellDisplayValues).length > 0 ? cellDisplayValues : undefined,
+      images: roundTrippedImages,
       isRawGrid: true,
       showGridLines: fs.showGridLines !== 0 && fs.showGridLines !== false,
       frozenRows,

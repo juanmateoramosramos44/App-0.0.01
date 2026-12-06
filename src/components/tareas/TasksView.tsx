@@ -454,12 +454,14 @@ export const TasksView: React.FC = () => {
   const [completingTask, setCompletingTask] = useState<MaintenanceTask | null>(null);
   const [completionNotes, setCompletionNotes] = useState('');
   const [completionPhotos, setCompletionPhotos] = useState<string[]>([]);
+  const [completionError, setCompletionError] = useState('');
 
   // Task detail, progress tracking & comments modal
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [progressText, setProgressText] = useState('');
   const [progressPhotos, setProgressPhotos] = useState<string[]>([]);
   const progressFileInputRef = useRef<HTMLInputElement>(null);
+  const progressCameraInputRef = useRef<HTMLInputElement>(null);
 
   // Derived live activeTask to guarantee 100% real-time freshness
   const activeTask = useMemo(() => {
@@ -554,15 +556,79 @@ export const TasksView: React.FC = () => {
     const ampm = h24 >= 12 ? 'PM' : 'AM';
     return `${String(h12).padStart(2, '0')}:${String(min).padStart(2, '0')} ${ampm}`;
   };
+
+  const getDueDateBadgeInfo = useCallback((task: MaintenanceTask) => {
+    if (!task?.dueDate) return null;
+    const rawDate = String(task.dueDate).trim();
+    const rawTime = String(task.dueTime || '').trim();
+    const niceDate = formatDisplayDate(rawDate) || rawDate;
+    const niceTime = rawTime ? (formatDisplayTime(rawTime) || rawTime) : '';
+    const formattedLabel = niceTime ? `${niceDate} • ${niceTime}` : niceDate;
+
+    if (task.status === 'completada' || task.status === 'cancelada') {
+      return {
+        prefix: 'Hasta:',
+        text: formattedLabel,
+        badgeClass: 'bg-emerald-100/90 text-emerald-900 border-emerald-300',
+        iconClass: 'text-emerald-700',
+        cardClass: 'bg-emerald-50 border-emerald-300',
+        cardLabelClass: 'text-emerald-700',
+        cardValueClass: 'text-emerald-950'
+      };
+    }
+
+    const todayStr = getLocalDateString();
+    const nowTimeStr = getLocalTimeString().slice(0, 5);
+    const isPastDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) && rawDate < todayStr;
+    const isToday = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) && rawDate === todayStr;
+    const isPastTimeToday = isToday && /^\d{2}:\d{2}/.test(rawTime) && rawTime.slice(0, 5) < nowTimeStr;
+
+    if (isPastDate || isPastTimeToday) {
+      return {
+        prefix: 'VENCIDA • Hasta:',
+        text: formattedLabel,
+        badgeClass: 'bg-rose-600 text-white border-rose-700 shadow-sm',
+        iconClass: 'text-white',
+        cardClass: 'bg-rose-50 border-rose-400 ring-1 ring-rose-300',
+        cardLabelClass: 'text-rose-700',
+        cardValueClass: 'text-rose-900'
+      };
+    }
+
+    if (isToday) {
+      return {
+        prefix: 'VENCE HOY • Hasta:',
+        text: formattedLabel,
+        badgeClass: 'bg-amber-400 text-slate-950 border-amber-500 shadow-sm',
+        iconClass: 'text-slate-950',
+        cardClass: 'bg-amber-50 border-amber-400 ring-1 ring-amber-300',
+        cardLabelClass: 'text-amber-800',
+        cardValueClass: 'text-amber-950'
+      };
+    }
+
+    return {
+      prefix: 'Hasta:',
+      text: formattedLabel,
+      badgeClass: 'bg-amber-100 text-amber-950 border-amber-400 shadow-2xs',
+      iconClass: 'text-amber-700',
+      cardClass: 'bg-amber-50/90 border-amber-300',
+      cardLabelClass: 'text-amber-700',
+      cardValueClass: 'text-amber-950'
+    };
+  }, []);
+
   const [formEstimatedMinutes, setFormEstimatedMinutes] = useState<string>('30');
   const [formChecklist, setFormChecklist] = useState<{ id: string; text: string; completed: boolean }[]>([]);
   const [newChecklistInput, setNewChecklistInput] = useState('');
   const [formPhotos, setFormPhotos] = useState<string[]>([]);
   const [formError, setFormError] = useState('');
 
-  // File upload input ref
+  // File upload & direct mobile camera input refs
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
   const completionFileInputRef = useRef<HTMLInputElement>(null);
+  const completionCameraInputRef = useRef<HTMLInputElement>(null);
 
   // Helpers for photo processing (compressing to standard thumbnail base64 for fast sync)
   const processImageFile = (file: File): Promise<string> => {
@@ -613,11 +679,14 @@ export const TasksView: React.FC = () => {
       const base64List = await Promise.all(promises);
       if (isCompletion) {
         setCompletionPhotos(prev => [...prev, ...base64List]);
+        setCompletionError('');
       } else {
         setFormPhotos(prev => [...prev, ...base64List]);
       }
     } catch (err) {
       notify('Error al procesar la imagen seleccionada');
+    } finally {
+      if (e.target) e.target.value = '';
     }
   };
 
@@ -744,10 +813,36 @@ export const TasksView: React.FC = () => {
     setCompletingTask(task);
     setCompletionNotes(task.completionNotes || '');
     setCompletionPhotos(task.completionPhotos ? [...task.completionPhotos] : []);
+    setCompletionError('');
   };
 
   const handleConfirmComplete = async () => {
     if (!completingTask) return;
+
+    const trimmedNotes = completionNotes.trim();
+    const hasPhotos = completionPhotos.length > 0;
+
+    if (!hasPhotos && !trimmedNotes) {
+      const msg = 'Para cerrar la tarea es obligatorio capturar o adjuntar al menos 1 foto de evidencia y escribir el resumen del trabajo realizado.';
+      setCompletionError(msg);
+      notify(`⚠️ ${msg}`);
+      return;
+    }
+
+    if (!hasPhotos) {
+      const msg = 'Para cerrar la tarea es obligatorio capturar o adjuntar al menos 1 foto de evidencia del trabajo terminado.';
+      setCompletionError(msg);
+      notify(`📷 ${msg}`);
+      return;
+    }
+
+    if (!trimmedNotes) {
+      const msg = 'Para cerrar la tarea es obligatorio escribir el resumen de lo que se realizó.';
+      setCompletionError(msg);
+      notify(`📝 ${msg}`);
+      return;
+    }
+
     const nowIso = new Date().toISOString();
     const completedBy = currentUser?.displayName || currentUser?.email || 'Técnico de Turno';
     
@@ -761,7 +856,7 @@ export const TasksView: React.FC = () => {
 
     await updateTask(completingTask.id, {
       status: 'completada',
-      completionNotes: completionNotes.trim() || 'Tarea completada satisfactoriamente.',
+      completionNotes: trimmedNotes,
       completionPhotos: completionPhotos,
       completedAt: nowIso,
       completedBy: completedBy,
@@ -770,6 +865,7 @@ export const TasksView: React.FC = () => {
     });
 
     notify(`✅ ¡Tarea "${completingTask.title}" completada con éxito!`);
+    setCompletionError('');
     setCompletingTask(null);
   };
 
@@ -1369,12 +1465,16 @@ export const TasksView: React.FC = () => {
                         )}
                       </span>
 
-                      {task.dueDate && (
-                        <span className="inline-flex items-center gap-1 text-slate-500 tabular-nums">
-                          <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                          <span>{task.dueDate} {task.dueTime || ''}</span>
-                        </span>
-                      )}
+                      {(() => {
+                        const dueBadge = getDueDateBadgeInfo(task);
+                        if (!dueBadge) return null;
+                        return (
+                          <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs sm:text-sm font-extrabold tracking-tight tabular-nums ${dueBadge.badgeClass}`}>
+                            <Calendar className={`w-4 h-4 shrink-0 ${dueBadge.iconClass}`} />
+                            <span>{dueBadge.prefix} {dueBadge.text}</span>
+                          </span>
+                        );
+                      })()}
 
                       {checklistItems.length > 0 && (
                         <span className="inline-flex items-center gap-1 text-indigo-700 font-semibold tabular-nums">
@@ -1603,14 +1703,23 @@ export const TasksView: React.FC = () => {
                           </span>
                         )}
                       </div>
-
-                      {task.dueDate && (
-                        <div className="flex items-center gap-1 text-slate-500 font-medium shrink-0">
-                          <Calendar className="w-3.5 h-3.5" />
-                          <span>{task.dueDate} {task.dueTime || ''}</span>
-                        </div>
-                      )}
                     </div>
+
+                    {(() => {
+                      const dueBadge = getDueDateBadgeInfo(task);
+                      if (!dueBadge) return null;
+                      return (
+                        <div className="pt-1.5 border-t border-slate-200/60">
+                          <div className={`w-full inline-flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl border text-xs sm:text-sm font-extrabold tracking-tight tabular-nums ${dueBadge.badgeClass}`}>
+                            <span className="inline-flex items-center gap-1.5">
+                              <Calendar className={`w-4 h-4 shrink-0 ${dueBadge.iconClass}`} />
+                              <span>{dueBadge.prefix}</span>
+                            </span>
+                            <span>{dueBadge.text}</span>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* Interactive Checklist (Subtasks) */}
@@ -2348,21 +2457,39 @@ export const TasksView: React.FC = () => {
 
               {/* Fotos Adjuntas de Soporte */}
               <div>
-                <div className="flex items-center justify-between mb-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
                   <label className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
                     <Camera className="w-4 h-4 text-slate-500" />
                     <span>Fotos / Evidencia Inicial ({formPhotos.length})</span>
                   </label>
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="text-xs font-semibold text-emerald-600 hover:text-emerald-700 flex items-center gap-1"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Adjuntar Foto</span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => cameraInputRef.current?.click()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-2xs transition-colors cursor-pointer"
+                    >
+                      <Camera className="w-3.5 h-3.5" />
+                      <span>Cámara Directa</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+                    >
+                      <ImageIcon className="w-3.5 h-3.5" />
+                      <span>Galería</span>
+                    </button>
+                  </div>
                 </div>
 
+                <input
+                  type="file"
+                  ref={cameraInputRef}
+                  onChange={(e) => handleAddPhotos(e, false)}
+                  accept="image/*"
+                  capture="environment"
+                  className="hidden"
+                />
                 <input
                   type="file"
                   ref={fileInputRef}
@@ -2446,42 +2573,96 @@ export const TasksView: React.FC = () => {
               </button>
             </div>
 
-            <div className="p-6 space-y-4">
+            <div className="p-6 space-y-4 max-h-[82vh] overflow-y-auto">
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 text-xs text-slate-700 space-y-1">
                 <div className="font-bold text-slate-900">{completingTask.title}</div>
                 <div>Área: {completingTask.area}</div>
               </div>
 
+              {/* Requisitos obligatorios para cerrar */}
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-bold border ${
+                  completionPhotos.length > 0
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                    : 'bg-amber-50 text-amber-900 border-amber-300'
+                }`}>
+                  {completionPhotos.length > 0 ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> : <Camera className="w-3.5 h-3.5 text-amber-600" />}
+                  <span>Foto de evidencia ({completionPhotos.length}) {completionPhotos.length > 0 ? '✓' : '• Obligatoria'}</span>
+                </span>
+                <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-bold border ${
+                  completionNotes.trim().length > 0
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                    : 'bg-amber-50 text-amber-900 border-amber-300'
+                }`}>
+                  {completionNotes.trim().length > 0 ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> : <AlertCircle className="w-3.5 h-3.5 text-amber-600" />}
+                  <span>Resumen del trabajo {completionNotes.trim().length > 0 ? '✓' : '• Obligatorio'}</span>
+                </span>
+              </div>
+
+              {completionError && (
+                <div className="p-3 bg-rose-50 border border-rose-300 text-rose-800 text-xs font-bold rounded-xl flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{completionError}</span>
+                </div>
+              )}
+
               <div>
                 <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                  Notas de Solución / Trabajo Realizado
+                  Resumen del Trabajo Realizado <span className="text-rose-600">*</span>
                 </label>
                 <textarea
                   rows={3}
                   value={completionNotes}
-                  onChange={(e) => setCompletionNotes(e.target.value)}
-                  placeholder="Explica qué se reparó, qué piezas se reemplazaron o cómo quedó funcionando..."
-                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white"
+                  onChange={(e) => {
+                    setCompletionNotes(e.target.value);
+                    if (completionError && e.target.value.trim()) setCompletionError('');
+                  }}
+                  placeholder="Obligatorio: explica qué se reparó, qué piezas se reemplazaron o cómo quedó funcionando..."
+                  className={`w-full px-3.5 py-2.5 bg-slate-50 border rounded-xl text-sm focus:outline-none focus:ring-2 focus:bg-white ${
+                    completionError && !completionNotes.trim()
+                      ? 'border-rose-400 focus:ring-rose-500'
+                      : 'border-slate-200 focus:ring-emerald-500'
+                  }`}
                 />
               </div>
 
               {/* Fotos de Evidencia Final */}
-              <div>
-                <div className="flex items-center justify-between mb-2">
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
                   <label className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
                     <Camera className="w-4 h-4 text-slate-500" />
-                    <span>Fotos de Trabajo Terminado ({completionPhotos.length})</span>
+                    <span>Fotos de Evidencia Final ({completionPhotos.length}) <span className="text-rose-600">*</span></span>
                   </label>
+                </div>
+
+                {/* Botón Cámara Directa Instantánea + Galería */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => completionCameraInputRef.current?.click()}
+                    className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-sm transition-all active:scale-95 cursor-pointer"
+                  >
+                    <Camera className="w-4 h-4 shrink-0" />
+                    <span>Cámara Directa (Tomar Foto)</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => completionFileInputRef.current?.click()}
-                    className="text-xs font-semibold text-emerald-600 hover:text-emerald-700 flex items-center gap-1"
+                    className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 text-xs font-semibold rounded-xl transition-all active:scale-95 cursor-pointer"
                   >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Tomar Foto</span>
+                    <ImageIcon className="w-4 h-4 text-slate-600 shrink-0" />
+                    <span>Adjuntar desde Galería</span>
                   </button>
                 </div>
 
+                <input
+                  type="file"
+                  ref={completionCameraInputRef}
+                  onChange={(e) => handleAddPhotos(e, true)}
+                  accept="image/*"
+                  capture="environment"
+                  className="hidden"
+                />
                 <input
                   type="file"
                   ref={completionFileInputRef}
@@ -2491,20 +2672,38 @@ export const TasksView: React.FC = () => {
                   className="hidden"
                 />
 
-                {completionPhotos.length > 0 && (
-                  <div className="grid grid-cols-3 gap-2">
+                {completionPhotos.length > 0 ? (
+                  <div className="grid grid-cols-3 gap-2 pt-1">
                     {completionPhotos.map((photo, pIdx) => (
-                      <div key={pIdx} className="relative group rounded-lg overflow-hidden border border-slate-200 h-20">
+                      <div key={pIdx} className="relative group rounded-xl overflow-hidden border-2 border-emerald-400 h-22 shadow-2xs">
                         <img src={photo} alt={`Resultado ${pIdx + 1}`} className="w-full h-full object-cover" />
                         <button
                           type="button"
                           onClick={() => setCompletionPhotos(prev => prev.filter((_, i) => i !== pIdx))}
-                          className="absolute top-1 right-1 p-1 bg-rose-600 text-white rounded-full opacity-90 hover:opacity-100"
+                          className="absolute top-1 right-1 p-1 bg-rose-600 text-white rounded-full opacity-95 hover:opacity-100 cursor-pointer"
+                          title="Quitar foto"
                         >
                           <X className="w-3 h-3" />
                         </button>
                       </div>
                     ))}
+                  </div>
+                ) : (
+                  <div
+                    onClick={() => completionCameraInputRef.current?.click()}
+                    className={`border-2 border-dashed rounded-xl p-4 text-center cursor-pointer transition-colors ${
+                      completionError && completionPhotos.length === 0
+                        ? 'border-rose-400 bg-rose-50/70 hover:bg-rose-50'
+                        : 'border-emerald-300 bg-emerald-50/40 hover:bg-emerald-50'
+                    }`}
+                  >
+                    <Camera className={`w-6 h-6 mx-auto mb-1 ${completionError && completionPhotos.length === 0 ? 'text-rose-600' : 'text-emerald-600'}`} />
+                    <span className="text-xs font-bold text-slate-700 block">
+                      Toca aquí para abrir la cámara y capturar la evidencia
+                    </span>
+                    <span className="text-[11px] text-slate-500">
+                      Se requiere al menos 1 foto para poder cerrar la tarea
+                    </span>
                   </div>
                 )}
               </div>
@@ -2512,17 +2711,25 @@ export const TasksView: React.FC = () => {
               <div className="pt-4 border-t border-slate-100 flex items-center justify-end gap-2.5 flex-wrap">
                 <button
                   type="button"
-                  onClick={() => setCompletingTask(null)}
-                  className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-semibold rounded-xl"
+                  onClick={() => {
+                    setCompletionError('');
+                    setCompletingTask(null);
+                  }}
+                  className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-semibold rounded-xl cursor-pointer"
                 >
                   Cancelar
                 </button>
                 <button
                   type="button"
                   onClick={handleConfirmComplete}
-                  className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-xl shadow-md transition-all cursor-pointer"
+                  className={`px-6 py-2.5 text-white text-sm font-bold rounded-xl shadow-md transition-all cursor-pointer flex items-center gap-2 ${
+                    completionPhotos.length > 0 && completionNotes.trim().length > 0
+                      ? 'bg-emerald-600 hover:bg-emerald-700 active:scale-95'
+                      : 'bg-slate-400 hover:bg-slate-500'
+                  }`}
                 >
-                  Confirmar Finalización
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>Confirmar Finalización</span>
                 </button>
               </div>
             </div>
@@ -2694,12 +2901,27 @@ export const TasksView: React.FC = () => {
                       {PRIORITY_CONFIG[activeTask.priority]?.label || activeTask.priority}
                     </span>
                   </div>
-                  <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-100">
-                    <span className="text-[10px] uppercase font-bold text-slate-400 block">Fecha Límite</span>
-                    <span className="font-semibold text-slate-800 truncate block mt-0.5 tabular-nums">
-                      {activeTask.dueDate ? `${activeTask.dueDate} ${activeTask.dueTime || ''}` : 'Sin fecha'}
-                    </span>
-                  </div>
+                  {(() => {
+                    const dueBadge = getDueDateBadgeInfo(activeTask);
+                    if (!dueBadge) {
+                      return (
+                        <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-100">
+                          <span className="text-[10px] uppercase font-bold text-slate-400 block">Fecha Límite</span>
+                          <span className="font-semibold text-slate-800 truncate block mt-0.5 tabular-nums">Sin fecha</span>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className={`p-2.5 rounded-xl border col-span-2 sm:col-span-1 ${dueBadge.cardClass}`}>
+                        <span className={`text-[10px] uppercase font-extrabold block ${dueBadge.cardLabelClass}`}>
+                          {dueBadge.prefix}
+                        </span>
+                        <span className={`text-sm font-black block mt-0.5 tabular-nums leading-tight ${dueBadge.cardValueClass}`}>
+                          {dueBadge.text}
+                        </span>
+                      </div>
+                    );
+                  })()}
                   {(activeTask.equipmentTag || activeTask.equipmentName) && (
                     <div className="p-2.5 bg-blue-50/70 rounded-xl border border-blue-200 col-span-2">
                       <span className="text-[10px] uppercase font-bold text-blue-600 block">Equipo Vinculado</span>
@@ -2903,14 +3125,32 @@ export const TasksView: React.FC = () => {
                 )}
 
                 <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100 flex-wrap">
-                  <button
-                    type="button"
-                    onClick={() => progressFileInputRef.current?.click()}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition-all active:scale-95 cursor-pointer"
-                  >
-                    <Camera className="w-3.5 h-3.5 text-blue-600" />
-                    <span>{progressPhotos.length > 0 ? `Fotos (${progressPhotos.length})` : 'Cargar Fotos de Avance'}</span>
-                  </button>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => progressCameraInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-2xs transition-all active:scale-95 cursor-pointer"
+                    >
+                      <Camera className="w-3.5 h-3.5 shrink-0" />
+                      <span>Cámara Directa</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => progressFileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition-all active:scale-95 cursor-pointer"
+                    >
+                      <ImageIcon className="w-3.5 h-3.5 text-blue-600" />
+                      <span>{progressPhotos.length > 0 ? `Galería (${progressPhotos.length})` : 'Galería'}</span>
+                    </button>
+                  </div>
+                  <input
+                    type="file"
+                    ref={progressCameraInputRef}
+                    onChange={handleAddProgressPhotos}
+                    accept="image/*"
+                    capture="environment"
+                    className="hidden"
+                  />
                   <input
                     type="file"
                     ref={progressFileInputRef}

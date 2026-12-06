@@ -21,6 +21,7 @@ import {
   ArrowLeft,
   FolderOpen,
   ChevronRight,
+  ChevronDown,
   ExternalLink,
   Edit3,
   FolderInput,
@@ -33,7 +34,22 @@ import {
   AlignCenter,
   LayoutGrid,
   List,
-  Printer
+  Printer,
+  ArrowUpDown,
+  Eye,
+  Info,
+  PanelRight,
+  Monitor,
+  Grid2X2,
+  Grid3X3,
+  TableProperties,
+  Columns2,
+  AlignJustify,
+  Tag,
+  Layers,
+  ArrowUp,
+  ArrowDown,
+  Save
 } from 'lucide-react';
 import { UploadedDocument, DocumentFolder, UploadedDocumentSheet } from '../../types';
 import {
@@ -45,6 +61,16 @@ import {
   uploadedDocToFortuneSheets,
   fortuneSheetsToUploadedSheets
 } from '../../utils/fortuneSheetAdapter';
+import {
+  WindowsViewMode,
+  ExplorerSortField,
+  ExplorerSortDirection,
+  ExplorerGroupField,
+  ExplorerEntry,
+  buildUnifiedExplorerEntries,
+  sortExplorerEntries,
+  groupExplorerEntries
+} from '../../utils/fileExplorerUtils';
 
 interface OriginalDocumentViewerProps {
   documents: UploadedDocument[];
@@ -168,6 +194,7 @@ const computeSheetsContentSignature = (sheets?: UploadedDocumentSheet[]): string
         f: s.cellFormulas || null,
         st: s.cellStyles || null,
         dv: s.cellDisplayValues || null,
+        im: s.images ? s.images.map((img) => ({ id: img.id, l: img.left, t: img.top, w: img.width, h: img.height })) : null,
         m: s.merges || null,
         cw: s.colWidths || null,
         rh: s.rowHeights || null,
@@ -185,7 +212,12 @@ const AUTOSAVE_DEBOUNCE_MS = 450;
 const SCROLL_IDLE_COOLDOWN_MS = 220;
 const SAVED_DISPLAY_DURATION_MS = 2000;
 const AUTO_CENTER_STORAGE_KEY = 'hdv_excel_auto_center';
-const FOLDER_VIEW_MODE_STORAGE_KEY = 'hdv_folder_view_mode';
+const WIN_VIEW_MODE_KEY = 'hdv_win_view_mode';
+const WIN_SORT_FIELD_KEY = 'hdv_win_sort_field';
+const WIN_SORT_DIR_KEY = 'hdv_win_sort_dir';
+const WIN_GROUP_FIELD_KEY = 'hdv_win_group_field';
+const WIN_DETAILS_PANE_KEY = 'hdv_win_details_pane';
+const WIN_PREVIEW_PANE_KEY = 'hdv_win_preview_pane';
 
 // Memoized FortuneSheet wrapper so parent UI/status changes never force grid re-renders during scrolling
 const MemoizedFortuneWorkbook = React.memo<{
@@ -218,7 +250,7 @@ const MemoizedFortuneWorkbook = React.memo<{
     prev.onChange === next.onChange
 );
 
-// Isolated save status pill subscribed via listener ref so typing/autosave status transitions never re-render the heavy spreadsheet tree
+// Floating, zero-layout-shift toast subscribed via ref so typing/autosave never shifts headers or causes screen flicker
 const SaveStatusBadge: React.FC<{
   subscribe: (fn: (status: SaveBadgeStatus) => void) => () => void;
   initialStatus: SaveBadgeStatus;
@@ -226,28 +258,26 @@ const SaveStatusBadge: React.FC<{
   const [status, setStatus] = useState<SaveBadgeStatus>(initialStatus);
   useEffect(() => subscribe(setStatus), [subscribe]);
 
-  if (status === 'saving') {
-    return (
-      <span
-        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-sky-700 bg-sky-50 border border-sky-200 transition-opacity"
-        aria-live="polite"
-      >
-        <Loader2 className="w-3 h-3 animate-spin" />
-        <span>Guardando...</span>
-      </span>
-    );
-  }
-  if (status === 'saved') {
-    return (
-      <span
-        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 transition-opacity"
-        aria-live="polite"
-      >
-        <span>✅ Guardado</span>
-      </span>
-    );
-  }
-  return null;
+  if (status === 'idle') return null;
+
+  return (
+    <div
+      className="fixed bottom-5 right-5 z-[2300] pointer-events-none select-none transition-all duration-200"
+      aria-live="polite"
+    >
+      {status === 'saving' ? (
+        <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold text-sky-900 bg-white/95 backdrop-blur-md border border-sky-200 shadow-lg">
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-600" />
+          <span>Guardando cambios...</span>
+        </div>
+      ) : status === 'saved' ? (
+        <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold text-emerald-900 bg-white/95 backdrop-blur-md border border-emerald-200 shadow-lg">
+          <Check className="w-3.5 h-3.5 text-emerald-600" />
+          <span>Guardado en PostgreSQL</span>
+        </div>
+      ) : null}
+    </div>
+  );
 });
 
 type PrintPayload =
@@ -306,59 +336,77 @@ const PrintableDocumentOverlay: React.FC<{ payload: PrintPayload | null }> = Rea
                   <span>{payload.title} — {sheet.name || `Hoja ${sIdx + 1}`}</span>
                   <span>{rows.length} filas</span>
                 </div>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10px' }}>
-                  <tbody>
-                    {rows.map((row, rIdx) => {
-                      const rHeight = sheet.rowHeights?.[rIdx];
-                      return (
-                        <tr key={rIdx} style={rHeight ? { height: `${rHeight}px` } : undefined}>
-                          {Array.from({ length: numCols }).map((_, cIdx) => {
-                            const key = `${rIdx}-${cIdx}`;
-                            if (coveredSet.has(key)) return null;
-                            const merge = mergeOriginMap.get(key);
-                            const st = sheet.cellStyles?.[key];
-                            const disp = sheet.cellDisplayValues?.[key];
-                            const rawVal = Array.isArray(row) ? row[cIdx] : '';
-                            const text =
-                              disp !== undefined && disp !== ''
-                                ? disp
-                                : (rawVal !== null && rawVal !== undefined ? String(rawVal) : '');
-                            const colW = sheet.colWidths?.[cIdx];
-                            const defaultBorder = showGrid ? '1px solid #cbd5e1' : 'none';
-                            const cellStyle: React.CSSProperties = {
-                              padding: '3px 5px',
-                              backgroundColor: st?.bgColor || undefined,
-                              color: st?.textColor || '#0f172a',
-                              fontWeight: st?.bold ? 700 : 400,
-                              fontStyle: st?.italic ? 'italic' : 'normal',
-                              textDecoration: [st?.underline ? 'underline' : '', st?.strike ? 'line-through' : ''].filter(Boolean).join(' ') || undefined,
-                              fontSize: st?.fontSize ? `${Math.max(8, st.fontSize)}px` : '10px',
-                              fontFamily: st?.fontFamily || undefined,
-                              textAlign: st?.align || undefined,
-                              verticalAlign: st?.valign || 'middle',
-                              whiteSpace: st?.wrapText ? 'pre-wrap' : 'nowrap',
-                              borderTop: st?.borderTop || defaultBorder,
-                              borderRight: st?.borderRight || defaultBorder,
-                              borderBottom: st?.borderBottom || defaultBorder,
-                              borderLeft: st?.borderLeft || defaultBorder,
-                              width: colW ? `${colW}px` : undefined
-                            };
-                            return (
-                              <td
-                                key={cIdx}
-                                rowSpan={merge?.rowSpan}
-                                colSpan={merge?.colSpan}
-                                style={cellStyle}
-                              >
-                                {text}
-                              </td>
-                            );
-                          })}
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+                <div style={{ position: 'relative' }}>
+                  {Array.isArray(sheet.images) && sheet.images.length > 0 && (
+                    <div className="mb-2 flex items-center gap-3 flex-wrap">
+                      {sheet.images.map((img, iIdx) => (
+                        <img
+                          key={img.id || iIdx}
+                          src={img.src}
+                          alt={`Logo ${iIdx + 1}`}
+                          style={{
+                            maxWidth: `${Math.min(260, Math.max(48, img.width || 120))}px`,
+                            maxHeight: `${Math.min(110, Math.max(32, img.height || 60))}px`,
+                            objectFit: 'contain'
+                          }}
+                        />
+                      ))}
+                    </div>
+                  )}
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10px' }}>
+                    <tbody>
+                      {rows.map((row, rIdx) => {
+                        const rHeight = sheet.rowHeights?.[rIdx];
+                        return (
+                          <tr key={rIdx} style={rHeight ? { height: `${rHeight}px` } : undefined}>
+                            {Array.from({ length: numCols }).map((_, cIdx) => {
+                              const key = `${rIdx}-${cIdx}`;
+                              if (coveredSet.has(key)) return null;
+                              const merge = mergeOriginMap.get(key);
+                              const st = sheet.cellStyles?.[key];
+                              const disp = sheet.cellDisplayValues?.[key];
+                              const rawVal = Array.isArray(row) ? row[cIdx] : '';
+                              const text =
+                                disp !== undefined && disp !== ''
+                                  ? disp
+                                  : (rawVal !== null && rawVal !== undefined ? String(rawVal) : '');
+                              const colW = sheet.colWidths?.[cIdx];
+                              const defaultBorder = showGrid ? '1px solid #cbd5e1' : 'none';
+                              const cellStyle: React.CSSProperties = {
+                                padding: '3px 5px',
+                                backgroundColor: st?.bgColor || undefined,
+                                color: st?.textColor || '#0f172a',
+                                fontWeight: st?.bold ? 700 : 400,
+                                fontStyle: st?.italic ? 'italic' : 'normal',
+                                textDecoration: [st?.underline ? 'underline' : '', st?.strike ? 'line-through' : ''].filter(Boolean).join(' ') || undefined,
+                                fontSize: st?.fontSize ? `${Math.max(8, st.fontSize)}px` : '10px',
+                                fontFamily: st?.fontFamily || undefined,
+                                textAlign: st?.align || undefined,
+                                verticalAlign: st?.valign || 'middle',
+                                whiteSpace: st?.wrapText ? 'pre-wrap' : 'nowrap',
+                                borderTop: st?.borderTop || defaultBorder,
+                                borderRight: st?.borderRight || defaultBorder,
+                                borderBottom: st?.borderBottom || defaultBorder,
+                                borderLeft: st?.borderLeft || defaultBorder,
+                                width: colW ? `${colW}px` : undefined
+                              };
+                              return (
+                                <td
+                                  key={cIdx}
+                                  rowSpan={merge?.rowSpan}
+                                  colSpan={merge?.colSpan}
+                                  style={cellStyle}
+                                >
+                                  {text}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             );
           })}
@@ -463,20 +511,140 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   const [isDecodingPreview, setIsDecodingPreview] = useState<boolean>(false);
   const [printPayload, setPrintPayload] = useState<PrintPayload | null>(null);
 
-  // Vista de carpetas persistida (Cuadrícula o Lista)
-  const [folderViewMode, setFolderViewMode] = useState<'grid' | 'list'>(() => {
+  // Windows Explorer state: 8 visual modes, Sort (10+ criteria + native insertion), Group By, Details & Preview panes
+  const [winViewMode, setWinViewMode] = useState<WindowsViewMode>(() => {
     try {
-      return localStorage.getItem(FOLDER_VIEW_MODE_STORAGE_KEY) === 'list' ? 'list' : 'grid';
+      const saved = localStorage.getItem(WIN_VIEW_MODE_KEY) as WindowsViewMode | null;
+      const valid: WindowsViewMode[] = [
+        'extra_large_icons',
+        'large_icons',
+        'medium_icons',
+        'small_icons',
+        'list',
+        'details',
+        'tiles',
+        'content'
+      ];
+      return saved && valid.includes(saved) ? saved : 'medium_icons';
     } catch {
-      return 'grid';
+      return 'medium_icons';
+    }
+  });
+  const [sortBy, setSortBy] = useState<ExplorerSortField>(() => {
+    try {
+      return (localStorage.getItem(WIN_SORT_FIELD_KEY) as ExplorerSortField) || 'native';
+    } catch {
+      return 'native';
+    }
+  });
+  const [sortDirection, setSortDirection] = useState<ExplorerSortDirection>(() => {
+    try {
+      return localStorage.getItem(WIN_SORT_DIR_KEY) === 'desc' ? 'desc' : 'asc';
+    } catch {
+      return 'asc';
+    }
+  });
+  const [groupBy, setGroupBy] = useState<ExplorerGroupField>(() => {
+    try {
+      return (localStorage.getItem(WIN_GROUP_FIELD_KEY) as ExplorerGroupField) || 'none';
+    } catch {
+      return 'none';
+    }
+  });
+  const [showDetailsPane, setShowDetailsPane] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(WIN_DETAILS_PANE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [showPreviewPane, setShowPreviewPane] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(WIN_PREVIEW_PANE_KEY) === 'true';
+    } catch {
+      return false;
     }
   });
 
-  const handleSetFolderViewMode = useCallback((mode: 'grid' | 'list') => {
-    setFolderViewMode(mode);
-    try {
-      localStorage.setItem(FOLDER_VIEW_MODE_STORAGE_KEY, mode);
-    } catch {}
+  const [isViewMenuOpen, setIsViewMenuOpen] = useState(false);
+  const [isSortMenuOpen, setIsSortMenuOpen] = useState(false);
+  const [showMoreSortFields, setShowMoreSortFields] = useState(false);
+  const viewMenuRef = useRef<HTMLDivElement>(null);
+  const sortMenuRef = useRef<HTMLDivElement>(null);
+
+  const [selectedExplorerKey, setSelectedExplorerKey] = useState<string | null>(null);
+  const [metaCategoryInput, setMetaCategoryInput] = useState('');
+  const [metaStatusInput, setMetaStatusInput] = useState('');
+  const [metaTagsInput, setMetaTagsInput] = useState('');
+  const [metaTitleInput, setMetaTitleInput] = useState('');
+
+  useEffect(() => {
+    const handleOutside = (e: MouseEvent) => {
+      if (viewMenuRef.current && !viewMenuRef.current.contains(e.target as Node)) {
+        setIsViewMenuOpen(false);
+      }
+      if (sortMenuRef.current && !sortMenuRef.current.contains(e.target as Node)) {
+        setIsSortMenuOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsViewMenuOpen(false);
+        setIsSortMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, []);
+
+  const handleSetWinViewMode = useCallback((mode: WindowsViewMode) => {
+    setWinViewMode(mode);
+    setIsViewMenuOpen(false);
+    try { localStorage.setItem(WIN_VIEW_MODE_KEY, mode); } catch {}
+  }, []);
+
+  const handleSetSortBy = useCallback((field: ExplorerSortField) => {
+    setSortBy(prev => {
+      if (prev === field && field !== 'native') {
+        setSortDirection(d => {
+          const nextDir = d === 'asc' ? 'desc' : 'asc';
+          try { localStorage.setItem(WIN_SORT_DIR_KEY, nextDir); } catch {}
+          return nextDir;
+        });
+      }
+      try { localStorage.setItem(WIN_SORT_FIELD_KEY, field); } catch {}
+      return field;
+    });
+  }, []);
+
+  const handleSetSortDirection = useCallback((dir: ExplorerSortDirection) => {
+    setSortDirection(dir);
+    try { localStorage.setItem(WIN_SORT_DIR_KEY, dir); } catch {}
+  }, []);
+
+  const handleSetGroupBy = useCallback((grp: ExplorerGroupField) => {
+    setGroupBy(grp);
+    try { localStorage.setItem(WIN_GROUP_FIELD_KEY, grp); } catch {}
+  }, []);
+
+  const toggleDetailsPane = useCallback(() => {
+    setShowDetailsPane(prev => {
+      const next = !prev;
+      try { localStorage.setItem(WIN_DETAILS_PANE_KEY, String(next)); } catch {}
+      return next;
+    });
+  }, []);
+
+  const togglePreviewPane = useCallback(() => {
+    setShowPreviewPane(prev => {
+      const next = !prev;
+      try { localStorage.setItem(WIN_PREVIEW_PANE_KEY, String(next)); } catch {}
+      return next;
+    });
   }, []);
 
   // Auto-Centrar texto toggle (persistido por preferencia local)
@@ -609,6 +777,62 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     return documents.filter(d => !d.folderId);
   }, [documents, activeFolderId]);
 
+  const foldersCountByParent = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const f of folders) {
+      const pId = getEffectiveParentId(f);
+      if (pId) {
+        map.set(pId, (map.get(pId) || 0) + 1);
+      }
+    }
+    return map;
+  }, [folders, getEffectiveParentId]);
+
+  const docsByFolderId = useMemo(() => {
+    const map = new Map<string, UploadedDocument[]>();
+    for (const d of documents) {
+      if (!d?.folderId) continue;
+      const list = map.get(d.folderId) || [];
+      list.push(d);
+      map.set(d.folderId, list);
+    }
+    return map;
+  }, [documents]);
+
+  const unifiedExplorerEntries = useMemo(
+    () => buildUnifiedExplorerEntries(childFolders, currentFolderDocuments, foldersCountByParent, docsByFolderId),
+    [childFolders, currentFolderDocuments, foldersCountByParent, docsByFolderId]
+  );
+
+  const sortedExplorerEntries = useMemo(
+    () => sortExplorerEntries(unifiedExplorerEntries, sortBy, sortDirection),
+    [unifiedExplorerEntries, sortBy, sortDirection]
+  );
+
+  const groupedExplorerEntries = useMemo(
+    () => groupExplorerEntries(sortedExplorerEntries, groupBy),
+    [sortedExplorerEntries, groupBy]
+  );
+
+  const selectedExplorerEntry = useMemo<ExplorerEntry | null>(() => {
+    if (!selectedExplorerKey) return sortedExplorerEntries[0] || null;
+    return sortedExplorerEntries.find(e => `${e.kind}:${e.id}` === selectedExplorerKey) || sortedExplorerEntries[0] || null;
+  }, [sortedExplorerEntries, selectedExplorerKey]);
+
+  useEffect(() => {
+    if (!selectedExplorerEntry) {
+      setMetaCategoryInput('');
+      setMetaStatusInput('');
+      setMetaTagsInput('');
+      setMetaTitleInput('');
+      return;
+    }
+    setMetaCategoryInput(selectedExplorerEntry.category || '');
+    setMetaStatusInput(selectedExplorerEntry.status || '');
+    setMetaTagsInput((selectedExplorerEntry.tags || []).join(', '));
+    setMetaTitleInput(selectedExplorerEntry.title || '');
+  }, [selectedExplorerEntry?.kind, selectedExplorerEntry?.id]);
+
   const storeDoc = useMemo(() => {
     if (!currentFolderDocuments || currentFolderDocuments.length === 0) return null;
     if (activeDocId) {
@@ -649,6 +873,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         updatedAt: updatedStamp
       };
       lastSavedStampRef.current = `${docToSave.id}:${updatedStamp}`;
+      lastSyncedSignatureRef.current = computeSheetsContentSignature(docToSave.sheets);
 
       const tryUpdateOnce = async () => {
         const updatePromise = Promise.resolve(
@@ -1017,31 +1242,13 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       return;
     }
 
-    // Same document updated in store: NEVER remount Workbook if content signature matches our own synced state
-    if (incomingSig === lastSyncedSignatureRef.current) {
-      setIsHydratingDoc(false);
-      if (!isDirtyRef.current && storeDoc !== latestDocRef.current) {
-        latestDocRef.current = storeDoc;
-      }
-      return;
-    }
-
-    const incomingStamp = `${storeDoc.id}:${storeDoc.updatedAt || storeDoc.uploadDate}`;
-    const isFromSelfSave = incomingStamp === lastSavedStampRef.current;
-    if (!isFromSelfSave && !isDirtyRef.current && storeDoc !== latestDocRef.current) {
-      const prevStamp = `${latestDocRef.current?.id}:${latestDocRef.current?.updatedAt || latestDocRef.current?.uploadDate}`;
-      if (incomingStamp !== prevStamp) {
-        hasUserEditedDocRef.current = false;
-        setIsHydratingDoc(false);
-        lastSyncedSignatureRef.current = incomingSig;
-        latestDocRef.current = storeDoc;
+    // Same document updated in store: NEVER remount Workbook while actively mounted on the same document (eliminates 100% of editor flicker/scroll jumps)
+    lastSyncedSignatureRef.current = incomingSig;
+    setIsHydratingDoc(false);
+    if (!isDirtyRef.current && storeDoc !== latestDocRef.current) {
+      latestDocRef.current = storeDoc;
+      if (getDocVisualType(storeDoc) !== 'spreadsheet') {
         setDraftDoc(storeDoc);
-        if (getDocVisualType(storeDoc) === 'spreadsheet') {
-          const converted = uploadedDocToFortuneSheets(storeDoc);
-          latestFortuneSheetsRef.current = converted;
-          setWorkbookSeedSheets(converted);
-          setWorkbookSessionKey(`${storeDoc.id}-remote-${Date.now()}`);
-        }
       }
     }
   }, [storeDoc, onUpdateDocument, persistDocSnapshotToDb, ensureUploadedDocumentLoaded, isHydratingDoc, workbookSessionKey, notifySaveStatus]);
@@ -1566,53 +1773,260 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         </div>
       )}
 
-      {/* Folders / Subfolders Grid & List View */}
+      {/* Windows Explorer Toolbar ("Ordenar" + "Ver") & Unified Folders + Files Canvas + Details/Preview Side Panes */}
       {!isFullscreen && (
-        <div className="bg-white rounded-2xl p-4 border border-slate-200 space-y-3">
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div className="flex items-center gap-2">
-              <Folder className="w-4 h-4 text-amber-500" />
-              <h4 className="text-sm font-bold text-slate-900">
-                {activeFolder
-                  ? `Subcarpetas en "${activeFolder.name}" (${childFolders.length})`
-                  : `Carpetas Guardadas (${childFolders.length})`}
+        <div className="bg-white rounded-2xl border border-slate-200 overflow-visible">
+          {/* Explorer Command Bar */}
+          <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2.5 rounded-t-2xl">
+            <div className="flex items-center gap-2 min-w-0">
+              <FolderOpen className="w-4 h-4 text-amber-500 shrink-0" />
+              <h4 className="text-sm font-bold text-slate-900 truncate">
+                {activeFolder ? activeFolder.name : 'Explorador de Archivos y Carpetas'}
               </h4>
+              <span className="text-[11px] font-semibold text-slate-500 tabular-nums whitespace-nowrap">
+                ({childFolders.length} {childFolders.length === 1 ? 'carpeta' : 'carpetas'} • {currentFolderDocuments.length} {currentFolderDocuments.length === 1 ? 'archivo' : 'archivos'})
+              </span>
             </div>
-            <div className="flex items-center gap-2 flex-wrap">
-              {/* Toggle Vista Cuadrícula / Lista */}
-              <div
-                className="inline-flex items-center bg-slate-100 p-0.5 rounded-xl border border-slate-200"
-                role="group"
-                aria-label="Modo de vista de carpetas"
-              >
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {/* Menú Desplegable: ORDENAR */}
+              <div ref={sortMenuRef} className="relative">
                 <button
                   type="button"
-                  onClick={() => handleSetFolderViewMode('grid')}
-                  title="Vista en cuadrícula"
-                  aria-pressed={folderViewMode === 'grid'}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    folderViewMode === 'grid'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                  onClick={() => {
+                    setIsSortMenuOpen(prev => !prev);
+                    setIsViewMenuOpen(false);
+                  }}
+                  aria-expanded={isSortMenuOpen}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    isSortMenuOpen || sortBy !== 'native' || groupBy !== 'none'
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                      : 'bg-white border-slate-200 hover:border-slate-300 text-slate-700 hover:bg-slate-50'
                   }`}
                 >
-                  <LayoutGrid className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Cuadrícula</span>
+                  <ArrowUpDown className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Ordenar</span>
+                  <ChevronDown className={`w-3.5 h-3.5 transition-transform ${isSortMenuOpen ? 'rotate-180' : ''}`} />
                 </button>
+
+                {isSortMenuOpen && (
+                  <div className="absolute right-0 mt-1.5 w-72 bg-white rounded-2xl border border-slate-200 shadow-2xl z-[120] p-1.5 text-xs text-slate-800 max-h-[75vh] overflow-y-auto">
+                    <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Criterio de ordenamiento
+                    </div>
+                    {[
+                      { key: 'native' as ExplorerSortField, label: 'Orden nativo (Inserción)' },
+                      { key: 'name' as ExplorerSortField, label: 'Nombre' },
+                      { key: 'status' as ExplorerSortField, label: 'Estado' },
+                      { key: 'modifiedAt' as ExplorerSortField, label: 'Fecha de modificación' },
+                      { key: 'type' as ExplorerSortField, label: 'Tipo' },
+                      { key: 'size' as ExplorerSortField, label: 'Tamaño' }
+                    ].map(opt => {
+                      const active = sortBy === opt.key;
+                      return (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          onClick={() => handleSetSortBy(opt.key)}
+                          className={`w-full px-2.5 py-2 rounded-xl flex items-center justify-between text-left transition-colors cursor-pointer ${
+                            active ? 'bg-emerald-50 text-emerald-900 font-bold' : 'hover:bg-slate-100 text-slate-700 font-medium'
+                          }`}
+                        >
+                          <span className="truncate">{opt.label}</span>
+                          {active && <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />}
+                        </button>
+                      );
+                    })}
+
+                    {/* Subsección Más */}
+                    <button
+                      type="button"
+                      onClick={() => setShowMoreSortFields(prev => !prev)}
+                      className="w-full px-2.5 py-2 rounded-xl flex items-center justify-between text-left hover:bg-slate-100 text-slate-700 font-semibold cursor-pointer mt-0.5"
+                    >
+                      <span>Más criterios</span>
+                      <ChevronRight className={`w-3.5 h-3.5 text-slate-400 transition-transform ${showMoreSortFields ? 'rotate-90' : ''}`} />
+                    </button>
+
+                    {showMoreSortFields && (
+                      <div className="pl-2 space-y-0.5 border-l-2 border-slate-200 ml-2 my-1">
+                        {[
+                          { key: 'createdAt' as ExplorerSortField, label: 'Fecha de creación' },
+                          { key: 'author' as ExplorerSortField, label: 'Autores' },
+                          { key: 'category' as ExplorerSortField, label: 'Categorías' },
+                          { key: 'tags' as ExplorerSortField, label: 'Etiquetas' },
+                          { key: 'title' as ExplorerSortField, label: 'Títulos' }
+                        ].map(opt => {
+                          const active = sortBy === opt.key;
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              onClick={() => handleSetSortBy(opt.key)}
+                              className={`w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between text-left transition-colors cursor-pointer ${
+                                active ? 'bg-emerald-50 text-emerald-900 font-bold' : 'hover:bg-slate-100 text-slate-700 font-medium'
+                              }`}
+                            >
+                              <span className="truncate">{opt.label}</span>
+                              {active && <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div className="my-1.5 border-t border-slate-100" />
+                    <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Dirección
+                    </div>
+                    <div className="grid grid-cols-2 gap-1 px-1 pb-1">
+                      <button
+                        type="button"
+                        onClick={() => handleSetSortDirection('asc')}
+                        className={`px-2 py-1.5 rounded-lg flex items-center justify-center gap-1.5 font-semibold cursor-pointer ${
+                          sortDirection === 'asc'
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        }`}
+                      >
+                        <ArrowUp className="w-3 h-3" />
+                        <span>Ascendente</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSetSortDirection('desc')}
+                        className={`px-2 py-1.5 rounded-lg flex items-center justify-center gap-1.5 font-semibold cursor-pointer ${
+                          sortDirection === 'desc'
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        }`}
+                      >
+                        <ArrowDown className="w-3 h-3" />
+                        <span>Descendente</span>
+                      </button>
+                    </div>
+
+                    <div className="my-1.5 border-t border-slate-100" />
+                    <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1">
+                      <Layers className="w-3 h-3" />
+                      <span>Agrupar por</span>
+                    </div>
+                    <div className="space-y-0.5">
+                      {[
+                        { key: 'none' as ExplorerGroupField, label: 'Ninguno' },
+                        { key: 'category' as ExplorerGroupField, label: 'Categorías' },
+                        { key: 'type' as ExplorerGroupField, label: 'Tipo' },
+                        { key: 'status' as ExplorerGroupField, label: 'Estado' },
+                        { key: 'author' as ExplorerGroupField, label: 'Autores' },
+                        { key: 'modifiedAt' as ExplorerGroupField, label: 'Fecha de modificación' }
+                      ].map(opt => {
+                        const active = groupBy === opt.key;
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            onClick={() => handleSetGroupBy(opt.key)}
+                            className={`w-full px-2.5 py-1.5 rounded-xl flex items-center justify-between text-left transition-colors cursor-pointer ${
+                              active ? 'bg-emerald-50 text-emerald-900 font-bold' : 'hover:bg-slate-100 text-slate-700 font-medium'
+                            }`}
+                          >
+                            <span className="truncate">{opt.label}</span>
+                            {active && <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Menú Desplegable: VER (Estilo Explorador de Windows con iconos pequeños en cada opción) */}
+              <div ref={viewMenuRef} className="relative">
                 <button
                   type="button"
-                  onClick={() => handleSetFolderViewMode('list')}
-                  title="Vista en lista"
-                  aria-pressed={folderViewMode === 'list'}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    folderViewMode === 'list'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                  onClick={() => {
+                    setIsViewMenuOpen(prev => !prev);
+                    setIsSortMenuOpen(false);
+                  }}
+                  aria-expanded={isViewMenuOpen}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    isViewMenuOpen
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                      : 'bg-white border-slate-200 hover:border-slate-300 text-slate-700 hover:bg-slate-50'
                   }`}
                 >
-                  <List className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Lista</span>
+                  <LayoutGrid className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Ver</span>
+                  <ChevronDown className={`w-3.5 h-3.5 transition-transform ${isViewMenuOpen ? 'rotate-180' : ''}`} />
                 </button>
+
+                {isViewMenuOpen && (
+                  <div className="absolute right-0 mt-1.5 w-64 bg-white rounded-2xl border border-slate-200 shadow-2xl z-[120] p-1.5 text-xs text-slate-800">
+                    <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Diseño de archivos y carpetas
+                    </div>
+                    {[
+                      { mode: 'extra_large_icons' as WindowsViewMode, label: 'Iconos muy grandes', icon: Monitor },
+                      { mode: 'large_icons' as WindowsViewMode, label: 'Iconos grandes', icon: Grid2X2 },
+                      { mode: 'medium_icons' as WindowsViewMode, label: 'Iconos medianos', icon: LayoutGrid },
+                      { mode: 'small_icons' as WindowsViewMode, label: 'Iconos pequeños', icon: Grid3X3 },
+                      { mode: 'list' as WindowsViewMode, label: 'Lista', icon: List },
+                      { mode: 'details' as WindowsViewMode, label: 'Detalles', icon: TableProperties },
+                      { mode: 'tiles' as WindowsViewMode, label: 'Mosaicos', icon: Columns2 },
+                      { mode: 'content' as WindowsViewMode, label: 'Contenido', icon: AlignJustify }
+                    ].map(opt => {
+                      const IconComp = opt.icon;
+                      const active = winViewMode === opt.mode;
+                      return (
+                        <button
+                          key={opt.mode}
+                          type="button"
+                          onClick={() => handleSetWinViewMode(opt.mode)}
+                          className={`w-full px-2.5 py-2 rounded-xl flex items-center justify-between text-left transition-colors cursor-pointer ${
+                            active ? 'bg-emerald-50 text-emerald-900 font-bold' : 'hover:bg-slate-100 text-slate-700 font-medium'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2.5 min-w-0">
+                            <IconComp className={`w-3.5 h-3.5 shrink-0 ${active ? 'text-emerald-600' : 'text-slate-500'}`} />
+                            <span className="truncate">{opt.label}</span>
+                          </span>
+                          {active && <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />}
+                        </button>
+                      );
+                    })}
+
+                    <div className="my-1.5 border-t border-slate-100" />
+                    <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Mostrar paneles
+                    </div>
+                    <button
+                      type="button"
+                      onClick={toggleDetailsPane}
+                      className={`w-full px-2.5 py-2 rounded-xl flex items-center justify-between text-left transition-colors cursor-pointer ${
+                        showDetailsPane ? 'bg-emerald-50 text-emerald-900 font-bold' : 'hover:bg-slate-100 text-slate-700 font-medium'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <PanelRight className={`w-3.5 h-3.5 ${showDetailsPane ? 'text-emerald-600' : 'text-slate-500'}`} />
+                        <span>Panel de detalles</span>
+                      </span>
+                      {showDetailsPane && <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={togglePreviewPane}
+                      className={`w-full px-2.5 py-2 rounded-xl flex items-center justify-between text-left transition-colors cursor-pointer ${
+                        showPreviewPane ? 'bg-emerald-50 text-emerald-900 font-bold' : 'hover:bg-slate-100 text-slate-700 font-medium'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Eye className={`w-3.5 h-3.5 ${showPreviewPane ? 'text-emerald-600' : 'text-slate-500'}`} />
+                        <span>Panel de vista previa</span>
+                      </span>
+                      {showPreviewPane && <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />}
+                    </button>
+                  </div>
+                )}
               </div>
 
               <button
@@ -1620,381 +2034,770 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                 onClick={() => openNewFolderModal(activeFolderId || null)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <FolderPlus className="w-4 h-4" />
+                <FolderPlus className="w-3.5 h-3.5" />
                 <span>{activeFolder ? 'Nueva Subcarpeta' : 'Nueva Carpeta'}</span>
               </button>
             </div>
           </div>
 
-          {childFolders.length === 0 ? (
-            <div className="text-center py-5 text-slate-500 text-xs border border-dashed border-slate-200 rounded-xl bg-slate-50/50">
-              {activeFolder
-                ? `No hay subcarpetas dentro de "${activeFolder.name}". Pulsa "Nueva Subcarpeta" para organizar aún más este directorio.`
-                : 'No hay carpetas creadas todavía. Crea una carpeta para organizar tus archivos por equipos, zonas o años.'}
-            </div>
-          ) : folderViewMode === 'list' ? (
-            <div className="divide-y divide-slate-200/80 border border-slate-200 rounded-xl overflow-hidden bg-white">
-              {childFolders.map(folder => {
-                const descendantSet = getDescendantFolderIds(folder.id);
-                const directSubfoldersCount = folders.filter(f => getEffectiveParentId(f) === folder.id).length;
-                const directDocsCount = documents.filter(d => d.folderId === folder.id).length;
-                const totalNestedDocsCount = documents.filter(d => d.folderId && descendantSet.has(d.folderId)).length;
-                const colorKey = folder.color && FOLDER_COLOR_STYLES[folder.color] ? folder.color : 'amber';
-                const cStyle = FOLDER_COLOR_STYLES[colorKey];
-                const isRenaming = renamingFolderId === folder.id;
+          {/* Unified Folders + Files Canvas + Optional Details / Preview Side Panes */}
+          <div className={`p-4 flex flex-col ${showDetailsPane || showPreviewPane ? 'lg:flex-row gap-4' : ''}`}>
+            <div className="flex-1 min-w-0 space-y-5">
+              {sortedExplorerEntries.length === 0 ? (
+                <div className="text-center py-8 text-slate-500 text-xs border border-dashed border-slate-200 rounded-xl bg-slate-50/50">
+                  {activeFolder
+                    ? `La carpeta "${activeFolder.name}" está vacía. Sube archivos o crea una subcarpeta.`
+                    : 'No hay carpetas ni archivos creados todavía. Crea una carpeta o sube un archivo para comenzar.'}
+                </div>
+              ) : (
+                groupedExplorerEntries.map((group) => {
+                  const openEntry = (entry: ExplorerEntry) => {
+                    if (entry.kind === 'folder') {
+                      if (renamingFolderId !== entry.id) {
+                        onSelectFolder(entry.id);
+                      }
+                    } else {
+                      onSelectDocument(entry.id);
+                      setIsViewerModalOpen(true);
+                    }
+                  };
 
-                return (
-                  <div
-                    key={folder.id}
-                    onClick={() => { if (!isRenaming) onSelectFolder(folder.id); }}
-                    className="group flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-3.5 py-2.5 hover:bg-slate-50 cursor-pointer transition-colors"
-                  >
-                    <div className="flex items-center gap-3 min-w-0 flex-1">
-                      <div className={`w-8 h-8 rounded-lg ${cStyle.bg} ${cStyle.text} border ${cStyle.border} flex items-center justify-center shrink-0`}>
-                        <FolderOpen className="w-4 h-4" />
+                  const handleEntryPrimaryClick = (entry: ExplorerEntry) => {
+                    const key = `${entry.kind}:${entry.id}`;
+                    setSelectedExplorerKey(key);
+                    if (showDetailsPane || showPreviewPane) {
+                      if (entry.kind === 'file') {
+                        onSelectDocument(entry.id);
+                      }
+                      return;
+                    }
+                    openEntry(entry);
+                  };
+
+                  const handleEntryDoubleClick = (entry: ExplorerEntry) => {
+                    setSelectedExplorerKey(`${entry.kind}:${entry.id}`);
+                    openEntry(entry);
+                  };
+
+                  const renderEntryGlyph = (entry: ExplorerEntry, sizePx: 'xl' | 'lg' | 'md' | 'sm' | 'xs') => {
+                    const boxSize =
+                      sizePx === 'xl'
+                        ? 'w-16 h-16 rounded-2xl'
+                        : sizePx === 'lg'
+                          ? 'w-12 h-12 rounded-xl'
+                          : sizePx === 'md'
+                            ? 'w-10 h-10 rounded-xl'
+                            : sizePx === 'sm'
+                              ? 'w-7 h-7 rounded-lg'
+                              : 'w-5 h-5 rounded-md';
+                    const iconSize =
+                      sizePx === 'xl'
+                        ? 'w-9 h-9'
+                        : sizePx === 'lg'
+                          ? 'w-7 h-7'
+                          : sizePx === 'md'
+                            ? 'w-5 h-5'
+                            : sizePx === 'sm'
+                              ? 'w-4 h-4'
+                              : 'w-3.5 h-3.5';
+
+                    if (entry.kind === 'folder') {
+                      const colorKey = entry.folder.color && FOLDER_COLOR_STYLES[entry.folder.color] ? entry.folder.color : 'amber';
+                      const cStyle = FOLDER_COLOR_STYLES[colorKey];
+                      return (
+                        <div className={`${boxSize} ${cStyle.bg} ${cStyle.text} border ${cStyle.border} flex items-center justify-center shrink-0`}>
+                          <FolderOpen className={iconSize} />
+                        </div>
+                      );
+                    }
+                    const vType = getDocVisualType(entry.doc);
+                    const fileColor =
+                      vType === 'spreadsheet'
+                        ? 'bg-emerald-100 text-emerald-700 border-emerald-200'
+                        : vType === 'pdf'
+                          ? 'bg-rose-100 text-rose-700 border-rose-200'
+                          : vType === 'word'
+                            ? 'bg-blue-100 text-blue-700 border-blue-200'
+                            : vType === 'image'
+                              ? 'bg-purple-100 text-purple-700 border-purple-200'
+                              : 'bg-slate-100 text-slate-700 border-slate-200';
+                    const IconC =
+                      vType === 'spreadsheet'
+                        ? FileSpreadsheet
+                        : vType === 'image'
+                          ? ImageIcon
+                          : vType === 'pdf' || vType === 'word' || vType === 'text'
+                            ? FileText
+                            : FileIcon;
+                    return (
+                      <div className={`${boxSize} ${fileColor} border flex items-center justify-center shrink-0`}>
+                        <IconC className={iconSize} />
                       </div>
-                      <div className="min-w-0 flex-1">
-                        {isRenaming ? (
-                          <div className="flex items-center gap-1 max-w-xs" onClick={(e) => e.stopPropagation()}>
-                            <input
-                              type="text"
-                              value={renameFolderInput}
-                              onChange={(e) => setRenameFolderInput(e.target.value)}
-                              className="w-full px-2 py-1 text-xs font-bold border border-emerald-400 rounded-lg bg-white text-slate-900 focus:outline-none"
-                              autoFocus
-                              onKeyDown={async (e) => {
-                                if (e.key === 'Enter' && renameFolderInput.trim() && onUpdateFolder) {
-                                  await onUpdateFolder(folder.id, { name: renameFolderInput.trim() });
-                                  setRenamingFolderId(null);
-                                } else if (e.key === 'Escape') {
-                                  setRenamingFolderId(null);
-                                }
-                              }}
-                            />
+                    );
+                  };
+
+                  const renderInlineFolderRename = (entry: ExplorerEntry) => {
+                    if (entry.kind !== 'folder' || renamingFolderId !== entry.id) return null;
+                    return (
+                      <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="text"
+                          value={renameFolderInput}
+                          onChange={(e) => setRenameFolderInput(e.target.value)}
+                          className="w-full px-2 py-1 text-xs font-bold border border-emerald-400 rounded-lg bg-white text-slate-900 focus:outline-none"
+                          autoFocus
+                          onKeyDown={async (e) => {
+                            if (e.key === 'Enter' && renameFolderInput.trim() && onUpdateFolder) {
+                              await onUpdateFolder(entry.id, { name: renameFolderInput.trim() });
+                              setRenamingFolderId(null);
+                            } else if (e.key === 'Escape') {
+                              setRenamingFolderId(null);
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (renameFolderInput.trim() && onUpdateFolder) {
+                              await onUpdateFolder(entry.id, { name: renameFolderInput.trim() });
+                            }
+                            setRenamingFolderId(null);
+                          }}
+                          className="p-1 bg-emerald-600 text-white rounded-md cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  };
+
+                  const renderEntryQuickControls = (entry: ExplorerEntry, compact = false) => {
+                    if (entry.kind === 'folder') {
+                      const descendantSet = getDescendantFolderIds(entry.id);
+                      return (
+                        <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                          {(showDetailsPane || showPreviewPane) && (
                             <button
                               type="button"
-                              onClick={async () => {
-                                if (renameFolderInput.trim() && onUpdateFolder) {
-                                  await onUpdateFolder(folder.id, { name: renameFolderInput.trim() });
-                                }
-                                setRenamingFolderId(null);
-                              }}
-                              className="p-1 bg-emerald-600 text-white rounded-md cursor-pointer"
+                              onClick={() => openEntry(entry)}
+                              className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
                             >
-                              <Check className="w-3.5 h-3.5" />
+                              Abrir
                             </button>
-                          </div>
-                        ) : (
-                          <div className="flex items-center gap-2 min-w-0">
-                            <h5 className="text-xs font-bold text-slate-900 truncate group-hover:text-emerald-800">
-                              {folder.name}
-                            </h5>
-                            {folder.description && (
-                              <span className="text-[11px] text-slate-400 truncate hidden md:inline">
-                                • {folder.description}
-                              </span>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0" onClick={(e) => e.stopPropagation()}>
-                      <span className="text-[11px] text-slate-500 font-medium tabular-nums whitespace-nowrap">
-                        {directSubfoldersCount > 0
-                          ? `${directSubfoldersCount} subc. • ${totalNestedDocsCount} arch.`
-                          : `${directDocsCount} ${directDocsCount === 1 ? 'archivo' : 'archivos'}`}
-                      </span>
-
-                      {onUpdateFolder && folders.length > 1 && (
-                        <select
-                          value={getEffectiveParentId(folder) || ''}
-                          onChange={(e) => {
-                            const nextParent = e.target.value || null;
-                            onUpdateFolder(folder.id, { parentFolderId: nextParent });
-                          }}
-                          className="text-[11px] font-semibold bg-white border border-slate-200 rounded-lg px-2 py-0.5 text-slate-700 max-w-[140px] truncate focus:outline-none focus:ring-1 focus:ring-emerald-500 cursor-pointer"
-                          title="Mover carpeta dentro de otra carpeta"
-                        >
-                          <option value="">Raíz</option>
-                          {flattenedFolderOptions
-                            .filter(opt => !descendantSet.has(opt.folder.id))
-                            .map(opt => (
-                              <option key={opt.folder.id} value={opt.folder.id}>{opt.label}</option>
-                            ))}
-                        </select>
-                      )}
-
-                      <div className="flex items-center gap-1">
-                        {onUpdateFolder && !isRenaming && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRenamingFolderId(folder.id);
-                              setRenameFolderInput(folder.name);
-                            }}
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 transition-colors cursor-pointer"
-                            title="Renombrar carpeta"
-                          >
-                            <Edit3 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                        {canDeleteRecords && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const targetDest = getEffectiveParentId(folder) ? 'la carpeta superior' : 'la raíz';
-                              if (window.confirm(`¿Eliminar la carpeta "${folder.name}"? Sus subcarpetas y archivos pasarán a ${targetDest} sin borrarse.`)) {
-                                onDeleteFolder(folder.id);
-                              }
-                            }}
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
-                            title={`Eliminar carpeta "${folder.name}"`}
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                        <ChevronRight
-                          onClick={() => { if (!isRenaming) onSelectFolder(folder.id); }}
-                          className="w-4 h-4 text-slate-400 group-hover:text-emerald-600 cursor-pointer"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              {childFolders.map(folder => {
-                const descendantSet = getDescendantFolderIds(folder.id);
-                const directSubfoldersCount = folders.filter(f => getEffectiveParentId(f) === folder.id).length;
-                const directDocsCount = documents.filter(d => d.folderId === folder.id).length;
-                const totalNestedDocsCount = documents.filter(d => d.folderId && descendantSet.has(d.folderId)).length;
-                const colorKey = folder.color && FOLDER_COLOR_STYLES[folder.color] ? folder.color : 'amber';
-                const cStyle = FOLDER_COLOR_STYLES[colorKey];
-                const isRenaming = renamingFolderId === folder.id;
-
-                return (
-                  <div
-                    key={folder.id}
-                    onClick={() => { if (!isRenaming) onSelectFolder(folder.id); }}
-                    className="group bg-slate-50/70 hover:bg-white border border-slate-200 hover:border-emerald-300 rounded-xl p-3.5 cursor-pointer transition-all flex flex-col justify-between gap-2.5"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-3 min-w-0 flex-1">
-                        <div className={`w-10 h-10 rounded-xl ${cStyle.bg} ${cStyle.text} border ${cStyle.border} flex items-center justify-center shrink-0`}>
-                          <FolderOpen className="w-5 h-5" />
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          {isRenaming ? (
-                            <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                              <input
-                                type="text"
-                                value={renameFolderInput}
-                                onChange={(e) => setRenameFolderInput(e.target.value)}
-                                className="w-full px-2 py-1 text-xs font-bold border border-emerald-400 rounded-lg bg-white text-slate-900 focus:outline-none"
-                                autoFocus
-                                onKeyDown={async (e) => {
-                                  if (e.key === 'Enter' && renameFolderInput.trim() && onUpdateFolder) {
-                                    await onUpdateFolder(folder.id, { name: renameFolderInput.trim() });
-                                    setRenamingFolderId(null);
-                                  } else if (e.key === 'Escape') {
-                                    setRenamingFolderId(null);
-                                  }
-                                }}
-                              />
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  if (renameFolderInput.trim() && onUpdateFolder) {
-                                    await onUpdateFolder(folder.id, { name: renameFolderInput.trim() });
-                                  }
-                                  setRenamingFolderId(null);
-                                }}
-                                className="p-1 bg-emerald-600 text-white rounded-md cursor-pointer"
-                              >
-                                <Check className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          ) : (
-                            <>
-                              <h5 className="text-xs font-bold text-slate-900 truncate group-hover:text-emerald-800">
-                                {folder.name}
-                              </h5>
-                              <p className="text-[11px] text-slate-500 tabular-nums truncate">
-                                {directSubfoldersCount > 0
-                                  ? `${directSubfoldersCount} ${directSubfoldersCount === 1 ? 'subcarpeta' : 'subcarpetas'} • ${totalNestedDocsCount} ${totalNestedDocsCount === 1 ? 'archivo' : 'archivos'}`
-                                  : `${directDocsCount} ${directDocsCount === 1 ? 'archivo' : 'archivos'}`}
-                                {folder.description ? ` • ${folder.description}` : ''}
-                              </p>
-                            </>
+                          )}
+                          {!compact && onUpdateFolder && folders.length > 1 && (
+                            <select
+                              value={getEffectiveParentId(entry.folder) || ''}
+                              onChange={(e) => onUpdateFolder(entry.id, { parentFolderId: e.target.value || null })}
+                              className="text-[11px] font-semibold bg-white border border-slate-200 rounded-lg px-1.5 py-0.5 text-slate-700 max-w-[125px] truncate focus:outline-none focus:ring-1 focus:ring-emerald-500 cursor-pointer"
+                              title="Mover carpeta"
+                            >
+                              <option value="">Raíz</option>
+                              {flattenedFolderOptions
+                                .filter(opt => !descendantSet.has(opt.folder.id))
+                                .map(opt => (
+                                  <option key={opt.folder.id} value={opt.folder.id}>{opt.label}</option>
+                                ))}
+                            </select>
+                          )}
+                          {onUpdateFolder && renamingFolderId !== entry.id && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRenamingFolderId(entry.id);
+                                setRenameFolderInput(entry.folder.name);
+                              }}
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 transition-colors cursor-pointer"
+                              title="Renombrar carpeta"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {canDeleteRecords && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const targetDest = getEffectiveParentId(entry.folder) ? 'la carpeta superior' : 'la raíz';
+                                if (window.confirm(`¿Eliminar la carpeta "${entry.folder.name}"? Sus subcarpetas y archivos pasarán a ${targetDest} sin borrarse.`)) {
+                                  onDeleteFolder(entry.id);
+                                }
+                              }}
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
+                              title={`Eliminar "${entry.folder.name}"`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
                           )}
                         </div>
-                      </div>
+                      );
+                    }
 
+                    const vType = getDocVisualType(entry.doc);
+                    return (
                       <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
-                        {onUpdateFolder && !isRenaming && (
+                        {(showDetailsPane || showPreviewPane) && (
                           <button
                             type="button"
-                            onClick={() => {
-                              setRenamingFolderId(folder.id);
-                              setRenameFolderInput(folder.name);
-                            }}
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 transition-colors cursor-pointer"
-                            title="Renombrar carpeta"
+                            onClick={() => openEntry(entry)}
+                            className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer"
                           >
-                            <Edit3 className="w-3.5 h-3.5" />
+                            Editar
                           </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleOpenInComputerExcel(entry.doc)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                          title="Abrir en computador con formato original"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          {!compact && <span>{vType === 'spreadsheet' ? 'Excel' : 'PC'}</span>}
+                        </button>
+                        {!compact && onMoveDocument && folders.length > 0 && (
+                          <select
+                            value={entry.doc.folderId || ''}
+                            onChange={(e) => onMoveDocument(entry.id, e.target.value || null)}
+                            className="text-[11px] font-semibold bg-white border border-slate-200 rounded-lg px-1.5 py-0.5 text-slate-700 max-w-[125px] truncate focus:outline-none focus:ring-1 focus:ring-emerald-500 cursor-pointer"
+                            title="Mover archivo a carpeta"
+                          >
+                            <option value="">Raíz</option>
+                            {flattenedFolderOptions.map(opt => (
+                              <option key={opt.folder.id} value={opt.folder.id}>{opt.label}</option>
+                            ))}
+                          </select>
                         )}
                         {canDeleteRecords && (
                           <button
                             type="button"
-                            onClick={() => {
-                              const targetDest = getEffectiveParentId(folder) ? 'la carpeta superior' : 'la raíz';
-                              if (window.confirm(`¿Eliminar la carpeta "${folder.name}"? Sus subcarpetas y archivos pasarán a ${targetDest} sin borrarse.`)) {
-                                onDeleteFolder(folder.id);
-                              }
-                            }}
+                            onClick={() => handleDeleteClick(entry.id, entry.name)}
                             className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
-                            title={`Eliminar carpeta "${folder.name}"`}
+                            title={`Eliminar "${entry.name}"`}
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         )}
-                        <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-emerald-600 pointer-events-none" />
                       </div>
-                    </div>
+                    );
+                  };
 
-                    {onUpdateFolder && folders.length > 1 && (
-                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/70" onClick={(e) => e.stopPropagation()}>
-                        <span className="text-[10px] font-semibold text-slate-400 inline-flex items-center gap-1">
-                          <FolderInput className="w-3 h-3" />
-                          <span>Mover a:</span>
-                        </span>
-                        <select
-                          value={getEffectiveParentId(folder) || ''}
-                          onChange={(e) => {
-                            const nextParent = e.target.value || null;
-                            onUpdateFolder(folder.id, { parentFolderId: nextParent });
-                          }}
-                          className="text-[11px] font-semibold bg-white border border-slate-200 rounded-lg px-2 py-0.5 text-slate-700 max-w-[160px] truncate focus:outline-none focus:ring-1 focus:ring-emerald-500 cursor-pointer"
-                          title="Mover carpeta dentro de otra carpeta"
+                  return (
+                    <div key={group.key} className="space-y-2.5">
+                      {group.label && (
+                        <div className="flex items-center gap-2 pb-1 border-b border-slate-200">
+                          <span className="text-xs font-bold text-emerald-800">{group.label}</span>
+                          <span className="text-[11px] text-slate-400 font-semibold tabular-nums">
+                            ({group.entries.length})
+                          </span>
+                        </div>
+                      )}
+
+                      {/* 1. DETALLES (Tabla tipo Explorador de Windows con encabezados ordenables) */}
+                      {winViewMode === 'details' ? (
+                        <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                          <table className="w-full text-left border-collapse text-xs">
+                            <thead>
+                              <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-600 uppercase tracking-wider">
+                                {[
+                                  { field: 'name' as ExplorerSortField, label: 'Nombre' },
+                                  { field: 'status' as ExplorerSortField, label: 'Estado' },
+                                  { field: 'modifiedAt' as ExplorerSortField, label: 'Fecha modif.' },
+                                  { field: 'type' as ExplorerSortField, label: 'Tipo' },
+                                  { field: 'size' as ExplorerSortField, label: 'Tamaño' },
+                                  { field: 'category' as ExplorerSortField, label: 'Categoría' },
+                                  { field: 'author' as ExplorerSortField, label: 'Autor' }
+                                ].map(col => (
+                                  <th
+                                    key={col.field}
+                                    onClick={() => handleSetSortBy(col.field)}
+                                    className="px-3 py-2.5 cursor-pointer hover:bg-slate-100 whitespace-nowrap select-none"
+                                  >
+                                    <span className="inline-flex items-center gap-1">
+                                      <span>{col.label}</span>
+                                      {sortBy === col.field && (
+                                        sortDirection === 'asc'
+                                          ? <ArrowUp className="w-3 h-3 text-emerald-600" />
+                                          : <ArrowDown className="w-3 h-3 text-emerald-600" />
+                                      )}
+                                    </span>
+                                  </th>
+                                ))}
+                                <th className="px-3 py-2.5 text-right whitespace-nowrap">Acciones</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {group.entries.map((entry) => {
+                                const isSel =
+                                  selectedExplorerEntry?.id === entry.id && selectedExplorerEntry?.kind === entry.kind;
+                                return (
+                                  <tr
+                                    key={`${entry.kind}:${entry.id}`}
+                                    onClick={() => handleEntryPrimaryClick(entry)}
+                                    onDoubleClick={() => handleEntryDoubleClick(entry)}
+                                    className={`cursor-pointer transition-colors ${
+                                      isSel ? 'bg-emerald-50/70' : 'hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    <td className="px-3 py-2 font-bold text-slate-900 max-w-[260px]">
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        {renderEntryGlyph(entry, 'xs')}
+                                        <div className="min-w-0 flex-1">
+                                          {renderInlineFolderRename(entry) || (
+                                            <span className="truncate block" title={entry.name}>{entry.name}</span>
+                                          )}
+                                        </div>
+                                      </div>
+                                    </td>
+                                    <td className="px-3 py-2 whitespace-nowrap">
+                                      <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-semibold text-[11px]">
+                                        {entry.status}
+                                      </span>
+                                    </td>
+                                    <td className="px-3 py-2 text-slate-500 tabular-nums whitespace-nowrap">
+                                      {entry.modifiedAtIso ? new Date(entry.modifiedAtIso).toLocaleDateString('es-ES') : '—'}
+                                    </td>
+                                    <td className="px-3 py-2 text-slate-600 whitespace-nowrap">{entry.typeLabel}</td>
+                                    <td className="px-3 py-2 text-slate-600 tabular-nums whitespace-nowrap">{entry.sizeDisplay}</td>
+                                    <td className="px-3 py-2 text-slate-600 whitespace-nowrap">{entry.category}</td>
+                                    <td className="px-3 py-2 text-slate-600 whitespace-nowrap">{entry.author}</td>
+                                    <td className="px-3 py-2 text-right whitespace-nowrap">
+                                      <div className="inline-flex justify-end">{renderEntryQuickControls(entry, false)}</div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      ) : winViewMode === 'content' ? (
+                        /* 2. CONTENIDO */
+                        <div className="divide-y divide-slate-200 border border-slate-200 rounded-xl overflow-hidden bg-white">
+                          {group.entries.map((entry) => {
+                            const isSel =
+                              selectedExplorerEntry?.id === entry.id && selectedExplorerEntry?.kind === entry.kind;
+                            return (
+                              <div
+                                key={`${entry.kind}:${entry.id}`}
+                                onClick={() => handleEntryPrimaryClick(entry)}
+                                onDoubleClick={() => handleEntryDoubleClick(entry)}
+                                className={`p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer transition-colors ${
+                                  isSel ? 'bg-emerald-50/60' : 'hover:bg-slate-50'
+                                }`}
+                              >
+                                <div className="flex items-start gap-3 min-w-0 flex-1">
+                                  {renderEntryGlyph(entry, 'md')}
+                                  <div className="min-w-0 flex-1 space-y-1">
+                                    {renderInlineFolderRename(entry) || (
+                                      <div className="flex items-center gap-2 flex-wrap">
+                                        <span className="text-xs font-bold text-slate-900 truncate">{entry.name}</span>
+                                        <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-semibold">
+                                          {entry.category}
+                                        </span>
+                                        <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-semibold">
+                                          {entry.status}
+                                        </span>
+                                      </div>
+                                    )}
+                                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500 tabular-nums">
+                                      <span>Tipo: <strong className="text-slate-700">{entry.typeLabel}</strong></span>
+                                      <span>Tamaño: <strong className="text-slate-700">{entry.sizeDisplay}</strong></span>
+                                      <span>Autor: <strong className="text-slate-700">{entry.author}</strong></span>
+                                      <span>Modif.: {entry.modifiedAtIso ? new Date(entry.modifiedAtIso).toLocaleDateString('es-ES') : '—'}</span>
+                                      {entry.tags.length > 0 && <span>Etiquetas: {entry.tagsDisplay}</span>}
+                                    </div>
+                                  </div>
+                                </div>
+                                {renderEntryQuickControls(entry, false)}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : winViewMode === 'list' ? (
+                        /* 3. LISTA COMPACTA */
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5">
+                          {group.entries.map((entry) => {
+                            const isSel =
+                              selectedExplorerEntry?.id === entry.id && selectedExplorerEntry?.kind === entry.kind;
+                            return (
+                              <div
+                                key={`${entry.kind}:${entry.id}`}
+                                onClick={() => handleEntryPrimaryClick(entry)}
+                                onDoubleClick={() => handleEntryDoubleClick(entry)}
+                                className={`px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                                  isSel
+                                    ? 'bg-emerald-50 border-emerald-400'
+                                    : 'bg-slate-50/60 border-slate-200 hover:bg-white hover:border-emerald-300'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2 min-w-0 flex-1">
+                                  {renderEntryGlyph(entry, 'xs')}
+                                  <div className="min-w-0 flex-1">
+                                    {renderInlineFolderRename(entry) || (
+                                      <span className="text-xs font-semibold text-slate-900 truncate block" title={entry.name}>
+                                        {entry.name}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                {renderEntryQuickControls(entry, true)}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : winViewMode === 'small_icons' ? (
+                        /* 4. ICONOS PEQUEÑOS */
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-2">
+                          {group.entries.map((entry) => {
+                            const isSel =
+                              selectedExplorerEntry?.id === entry.id && selectedExplorerEntry?.kind === entry.kind;
+                            return (
+                              <div
+                                key={`${entry.kind}:${entry.id}`}
+                                onClick={() => handleEntryPrimaryClick(entry)}
+                                onDoubleClick={() => handleEntryDoubleClick(entry)}
+                                className={`p-2 rounded-xl border flex items-center gap-2 cursor-pointer transition-colors ${
+                                  isSel
+                                    ? 'bg-emerald-50 border-emerald-400'
+                                    : 'bg-slate-50/70 border-slate-200 hover:bg-white hover:border-emerald-300'
+                                }`}
+                              >
+                                {renderEntryGlyph(entry, 'sm')}
+                                <div className="min-w-0 flex-1">
+                                  {renderInlineFolderRename(entry) || (
+                                    <>
+                                      <p className="text-[11px] font-bold text-slate-900 truncate" title={entry.name}>
+                                        {entry.name}
+                                      </p>
+                                      <p className="text-[10px] text-slate-500 truncate">{entry.sizeDisplay}</p>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : winViewMode === 'tiles' ? (
+                        /* 5. MOSAICOS */
+                        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
+                          {group.entries.map((entry) => {
+                            const isSel =
+                              selectedExplorerEntry?.id === entry.id && selectedExplorerEntry?.kind === entry.kind;
+                            return (
+                              <div
+                                key={`${entry.kind}:${entry.id}`}
+                                onClick={() => handleEntryPrimaryClick(entry)}
+                                onDoubleClick={() => handleEntryDoubleClick(entry)}
+                                className={`p-3 rounded-xl border flex flex-col justify-between gap-2.5 cursor-pointer transition-all ${
+                                  isSel
+                                    ? 'bg-emerald-50/70 border-emerald-500 ring-1 ring-emerald-500/20'
+                                    : 'bg-slate-50/70 border-slate-200 hover:bg-white hover:border-emerald-300'
+                                }`}
+                              >
+                                <div className="flex items-center gap-3 min-w-0">
+                                  {renderEntryGlyph(entry, 'lg')}
+                                  <div className="min-w-0 flex-1">
+                                    {renderInlineFolderRename(entry) || (
+                                      <>
+                                        <p className="text-xs font-bold text-slate-900 truncate" title={entry.name}>{entry.name}</p>
+                                        <p className="text-[11px] text-slate-500 truncate">{entry.typeLabel}</p>
+                                        <p className="text-[11px] text-slate-500 tabular-nums truncate">
+                                          {entry.sizeDisplay} • {entry.status}
+                                        </p>
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="flex items-center justify-end pt-2 border-t border-slate-200/70">
+                                  {renderEntryQuickControls(entry, false)}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        /* 6, 7, 8. ICONOS MUY GRANDES / GRANDES / MEDIANOS */
+                        <div
+                          className={
+                            winViewMode === 'extra_large_icons'
+                              ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4'
+                              : winViewMode === 'large_icons'
+                                ? 'grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3.5'
+                                : 'grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3'
+                          }
                         >
-                          <option value="">Raíz (Sin carpeta padre)</option>
-                          {flattenedFolderOptions
-                            .filter(opt => !descendantSet.has(opt.folder.id))
-                            .map(opt => (
-                              <option key={opt.folder.id} value={opt.folder.id}>{opt.label}</option>
-                            ))}
-                        </select>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
+                          {group.entries.map((entry) => {
+                            const isSel =
+                              selectedExplorerEntry?.id === entry.id && selectedExplorerEntry?.kind === entry.kind;
+                            const glyphSize =
+                              winViewMode === 'extra_large_icons'
+                                ? 'xl'
+                                : winViewMode === 'large_icons'
+                                  ? 'lg'
+                                  : 'md';
+                            const isLargeVertical = winViewMode === 'extra_large_icons' || winViewMode === 'large_icons';
+                            return (
+                              <div
+                                key={`${entry.kind}:${entry.id}`}
+                                onClick={() => handleEntryPrimaryClick(entry)}
+                                onDoubleClick={() => handleEntryDoubleClick(entry)}
+                                className={`p-3.5 rounded-xl border transition-all cursor-pointer flex flex-col justify-between gap-2.5 ${
+                                  isSel
+                                    ? 'bg-emerald-50/70 border-emerald-500 ring-1 ring-emerald-500/20'
+                                    : 'bg-slate-50/70 border-slate-200 hover:border-emerald-300 hover:bg-white'
+                                }`}
+                              >
+                                <div className={isLargeVertical ? 'flex flex-col items-center text-center gap-2.5 pt-1' : 'flex items-start gap-2.5 min-w-0'}>
+                                  {renderEntryGlyph(entry, glyphSize)}
+                                  <div className="min-w-0 w-full">
+                                    {renderInlineFolderRename(entry) || (
+                                      <>
+                                        <p className="text-xs font-bold text-slate-900 truncate" title={entry.name}>
+                                          {entry.name}
+                                        </p>
+                                        <p className="text-[11px] text-slate-500 tabular-nums truncate mt-0.5">
+                                          {entry.kind === 'folder'
+                                            ? entry.sizeDisplay
+                                            : `${entry.typeLabel} • ${entry.sizeDisplay}`}
+                                        </p>
+                                        {winViewMode === 'extra_large_icons' && (
+                                          <p className="text-[10px] text-slate-400 tabular-nums mt-0.5 truncate">
+                                            {entry.category} • {entry.modifiedAtIso ? new Date(entry.modifiedAtIso).toLocaleDateString('es-ES') : '—'}
+                                          </p>
+                                        )}
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
 
-      {/* Files Grid in Current Directory */}
-      {currentFolderDocuments.length > 0 && (
-        <div className="bg-white rounded-2xl p-4 border border-slate-200 space-y-3">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
-            <div className="flex items-center gap-2">
-              <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0" />
-              <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wide">
-                Archivos {activeFolder ? `en "${activeFolder.name}"` : 'en Raíz'} ({currentFolderDocuments.length})
-              </h4>
-            </div>
-            <span className="text-[11px] text-slate-500">
-              Haz clic en cualquier archivo para abrirlo y editarlo dentro de la aplicación
-            </span>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-            {currentFolderDocuments.map((doc) => {
-              const isSelected = isViewerModalOpen && currentDoc?.id === doc.id;
-              const vType = getDocVisualType(doc);
-              return (
-                <div
-                  key={doc.id}
-                  onClick={() => {
-                    onSelectDocument(doc.id);
-                    setIsViewerModalOpen(true);
-                  }}
-                  className={`p-3.5 rounded-xl border transition-all cursor-pointer flex flex-col justify-between gap-2.5 ${
-                    isSelected
-                      ? 'bg-emerald-50/60 border-emerald-500 ring-1 ring-emerald-500/30'
-                      : 'bg-slate-50/70 border-slate-200 hover:border-emerald-300 hover:bg-white'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
-                        isSelected ? 'bg-emerald-600 text-white' : 'bg-emerald-100 text-emerald-700'
-                      }`}>
-                        {renderDocIcon(doc)}
-                      </div>
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold text-slate-900 truncate" title={doc.name}>
-                          {doc.name}
-                        </p>
-                        <p className="text-[11px] text-slate-500 tabular-nums truncate">
-                          {vType === 'spreadsheet'
-                            ? `${doc.sheets?.length || 1} ${(doc.sheets?.length || 1) === 1 ? 'hoja' : 'hojas'} • ${doc.totalRows} filas`
-                            : `${(doc.originalExtension || doc.type || 'Archivo').toUpperCase()} • ${formatFileSize(doc.sizeBytes)}`} • {new Date(doc.uploadDate).toLocaleDateString('es-ES')}
-                        </p>
-                      </div>
+                                <div className="flex items-center justify-between gap-1.5 pt-2 border-t border-slate-200/70" onClick={(e) => e.stopPropagation()}>
+                                  <span className="text-[10px] font-semibold text-slate-400 truncate">
+                                    {entry.status}
+                                  </span>
+                                  {renderEntryQuickControls(entry, winViewMode === 'large_icons')}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
+                  );
+                })
+              )}
+            </div>
 
-                    {canDeleteRecords && (
+            {/* PANEL LATERAL DERECHO: VISTA PREVIA Y/O DETALLES (Estilo Windows Explorer) */}
+            {(showPreviewPane || showDetailsPane) && (
+              <aside className="w-full lg:w-80 xl:w-96 shrink-0 bg-slate-50/90 border border-slate-200 rounded-2xl p-4 space-y-4 self-start">
+                {!selectedExplorerEntry ? (
+                  <div className="text-center py-8 text-xs text-slate-400">
+                    Selecciona un archivo o carpeta para ver sus detalles o vista previa.
+                  </div>
+                ) : (
+                  <>
+                    {/* Header del elemento seleccionado */}
+                    <div className="flex items-start justify-between gap-2 pb-3 border-b border-slate-200">
+                      <div className="min-w-0">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700">
+                          {selectedExplorerEntry.kind === 'folder' ? 'Carpeta seleccionada' : selectedExplorerEntry.typeLabel}
+                        </span>
+                        <h5 className="text-sm font-bold text-slate-900 break-words mt-0.5">
+                          {selectedExplorerEntry.name}
+                        </h5>
+                      </div>
                       <button
                         type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleDeleteClick(doc.id, doc.name);
+                        onClick={() => {
+                          if (selectedExplorerEntry.kind === 'folder') {
+                            onSelectFolder(selectedExplorerEntry.id);
+                          } else {
+                            onSelectDocument(selectedExplorerEntry.id);
+                            setIsViewerModalOpen(true);
+                          }
                         }}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors shrink-0 cursor-pointer"
-                        title={`Eliminar "${doc.name}"`}
+                        className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        {selectedExplorerEntry.kind === 'folder' ? 'Entrar' : 'Abrir / Editar'}
                       </button>
-                    )}
-                  </div>
+                    </div>
 
-                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/70" onClick={(e) => e.stopPropagation()}>
-                    <button
-                      type="button"
-                      onClick={() => handleOpenInComputerExcel(doc)}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                      title="Abrir en la aplicación del computador con formato 100% original"
-                    >
-                      <ExternalLink className="w-3 h-3" />
-                      <span>{vType === 'spreadsheet' ? 'Abrir en Excel' : 'Abrir en PC'}</span>
-                    </button>
-
-                    {onMoveDocument && folders.length > 0 && (
-                      <div className="flex items-center gap-1 min-w-0">
-                        <FolderInput className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                        <select
-                          value={doc.folderId || ''}
-                          onChange={(e) => onMoveDocument(doc.id, e.target.value || null)}
-                          className="text-[11px] font-semibold bg-white border border-slate-200 rounded-lg px-2 py-1 text-slate-700 max-w-[160px] truncate focus:outline-none focus:ring-1 focus:ring-emerald-500 cursor-pointer"
-                          title="Mover archivo a carpeta o subcarpeta"
-                        >
-                          <option value="">Raíz (Sin carpeta)</option>
-                          {flattenedFolderOptions.map(opt => (
-                            <option key={opt.folder.id} value={opt.folder.id}>{opt.label}</option>
-                          ))}
-                        </select>
+                    {/* Panel de Vista Previa */}
+                    {showPreviewPane && (
+                      <div className="space-y-2.5">
+                        <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                          <Eye className="w-3.5 h-3.5 text-emerald-600" />
+                          <span>Vista Previa</span>
+                        </div>
+                        {selectedExplorerEntry.kind === 'folder' ? (
+                          <div className="p-4 rounded-xl bg-white border border-slate-200 text-center space-y-2">
+                            <FolderOpen className="w-10 h-10 text-amber-500 mx-auto" />
+                            <p className="text-xs font-semibold text-slate-700">{selectedExplorerEntry.sizeDisplay}</p>
+                            {selectedExplorerEntry.folder.description && (
+                              <p className="text-[11px] text-slate-500">{selectedExplorerEntry.folder.description}</p>
+                            )}
+                          </div>
+                        ) : (() => {
+                          const doc = selectedExplorerEntry.doc;
+                          const vType = getDocVisualType(doc);
+                          if (vType === 'spreadsheet' && Array.isArray(doc.sheets) && doc.sheets[0] && !doc.sheets[0].isDeferred) {
+                            const s0 = doc.sheets[0];
+                            const previewRows = (s0.rows || []).slice(0, 5);
+                            return (
+                              <div className="rounded-xl bg-white border border-slate-200 overflow-hidden">
+                                <div className="px-2.5 py-1.5 bg-emerald-50 border-b border-emerald-100 text-[10px] font-bold text-emerald-800 flex items-center justify-between">
+                                  <span>{s0.name}</span>
+                                  <span>{doc.sheets.length} {doc.sheets.length === 1 ? 'hoja' : 'hojas'}</span>
+                                </div>
+                                <div className="overflow-x-auto max-h-44">
+                                  <table className="w-full text-[10px] border-collapse">
+                                    <tbody>
+                                      {previewRows.map((row, rI) => (
+                                        <tr key={rI} className="border-b border-slate-100">
+                                          {(row || []).slice(0, 4).map((cell, cI) => (
+                                            <td key={cI} className="px-1.5 py-1 border-r border-slate-100 truncate max-w-[85px] text-slate-700">
+                                              {cell !== null && cell !== undefined ? String(cell) : ''}
+                                            </td>
+                                          ))}
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </div>
+                            );
+                          }
+                          if (vType === 'image' && doc.rawBase64) {
+                            return (
+                              <div className="rounded-xl bg-white border border-slate-200 p-2 flex justify-center">
+                                <img src={doc.rawBase64} alt={doc.name} className="max-h-44 object-contain rounded-lg" />
+                              </div>
+                            );
+                          }
+                          return (
+                            <div className="p-4 rounded-xl bg-white border border-slate-200 text-center space-y-2">
+                              <FileText className="w-9 h-9 text-emerald-600 mx-auto" />
+                              <p className="text-[11px] text-slate-600">
+                                {doc.totalRows ? `${doc.totalRows} filas • ${doc.sheets?.length || 1} hojas` : selectedExplorerEntry.sizeDisplay}
+                              </p>
+                            </div>
+                          );
+                        })()}
                       </div>
                     )}
-                  </div>
-                </div>
-              );
-            })}
+
+                    {/* Panel de Detalles (y edición rápida de Categoría, Estado, Etiquetas y Título en PostgreSQL) */}
+                    {showDetailsPane && (
+                      <div className="space-y-3 pt-2 border-t border-slate-200">
+                        <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                          <Info className="w-3.5 h-3.5 text-emerald-600" />
+                          <span>Detalles del elemento</span>
+                        </div>
+                        <dl className="grid grid-cols-2 gap-2 text-[11px] bg-white p-3 rounded-xl border border-slate-200">
+                          <div>
+                            <dt className="text-slate-400 font-semibold">Tamaño / Contenido</dt>
+                            <dd className="font-bold text-slate-800 tabular-nums mt-0.5">{selectedExplorerEntry.sizeDisplay}</dd>
+                          </div>
+                          <div>
+                            <dt className="text-slate-400 font-semibold">Autor</dt>
+                            <dd className="font-bold text-slate-800 truncate mt-0.5">{selectedExplorerEntry.author}</dd>
+                          </div>
+                          <div>
+                            <dt className="text-slate-400 font-semibold">Creación</dt>
+                            <dd className="font-semibold text-slate-700 tabular-nums mt-0.5">
+                              {selectedExplorerEntry.createdAtIso ? new Date(selectedExplorerEntry.createdAtIso).toLocaleDateString('es-ES') : '—'}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-slate-400 font-semibold">Modificación</dt>
+                            <dd className="font-semibold text-slate-700 tabular-nums mt-0.5">
+                              {selectedExplorerEntry.modifiedAtIso ? new Date(selectedExplorerEntry.modifiedAtIso).toLocaleDateString('es-ES') : '—'}
+                            </dd>
+                          </div>
+                        </dl>
+
+                        <div className="space-y-2 bg-white p-3 rounded-xl border border-slate-200 text-xs">
+                          <div>
+                            <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">Estado</label>
+                            <input
+                              type="text"
+                              value={metaStatusInput}
+                              onChange={(e) => setMetaStatusInput(e.target.value)}
+                              placeholder="Ej. Vigente, Revisado, Archivado"
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-900 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">Categoría</label>
+                            <input
+                              type="text"
+                              value={metaCategoryInput}
+                              onChange={(e) => setMetaCategoryInput(e.target.value)}
+                              placeholder="Ej. Bombas, Calderas, Manuales"
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-900 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1 flex items-center gap-1">
+                              <Tag className="w-3 h-3" />
+                              <span>Etiquetas (separadas por coma)</span>
+                            </label>
+                            <input
+                              type="text"
+                              value={metaTagsInput}
+                              onChange={(e) => setMetaTagsInput(e.target.value)}
+                              placeholder="Ej. sótano, preventivo, 2026"
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-900 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">Título / Descripción</label>
+                            <input
+                              type="text"
+                              value={metaTitleInput}
+                              onChange={(e) => setMetaTitleInput(e.target.value)}
+                              placeholder="Título descriptivo..."
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-900 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const parsedTags = metaTagsInput.split(',').map(t => t.trim()).filter(Boolean);
+                              if (selectedExplorerEntry.kind === 'folder' && onUpdateFolder) {
+                                await onUpdateFolder(selectedExplorerEntry.id, {
+                                  status: metaStatusInput.trim() || undefined,
+                                  category: metaCategoryInput.trim() || undefined,
+                                  tags: parsedTags,
+                                  title: metaTitleInput.trim() || undefined,
+                                  description: metaTitleInput.trim() || selectedExplorerEntry.folder.description
+                                });
+                                notify('Detalles de carpeta guardados');
+                              } else if (selectedExplorerEntry.kind === 'file' && onUpdateDocument) {
+                                await onUpdateDocument(
+                                  {
+                                    ...selectedExplorerEntry.doc,
+                                    status: metaStatusInput.trim() || undefined,
+                                    category: metaCategoryInput.trim() || undefined,
+                                    tags: parsedTags,
+                                    title: metaTitleInput.trim() || undefined,
+                                    notes: metaTitleInput.trim() || selectedExplorerEntry.doc.notes
+                                  },
+                                  { silent: true, omitRawBase64: true }
+                                );
+                                notify('Detalles del archivo guardados');
+                              }
+                            }}
+                            className="w-full mt-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
+                          >
+                            <Save className="w-3.5 h-3.5 text-emerald-400" />
+                            <span>Guardar Metadatos</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+              </aside>
+            )}
           </div>
         </div>
       )}
@@ -2122,8 +2925,8 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         </div>
       )}
 
-      {/* Empty State when folder has no files */}
-      {currentFolderDocuments.length === 0 && (
+      {/* Quick Upload Callout when current folder has no files yet (folders may still exist) */}
+      {currentFolderDocuments.length === 0 && childFolders.length === 0 && (
         <div className="bg-white rounded-2xl p-10 border border-slate-200 text-center space-y-4">
           <div className="w-14 h-14 rounded-2xl bg-emerald-50 text-emerald-600 border border-emerald-200 flex items-center justify-center mx-auto">
             <FileSpreadsheet className="w-7 h-7" />

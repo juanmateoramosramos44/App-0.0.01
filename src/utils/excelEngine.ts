@@ -2,6 +2,7 @@ import ExcelJS from 'exceljs';
 import type {
   CellStyleInfo,
   ExcelMergeRange,
+  ExcelSheetImage,
   UploadedDocument,
   UploadedDocumentSheet
 } from '../types';
@@ -368,6 +369,74 @@ export function base64ToUint8Array(rawBase64: string): Uint8Array {
   return bytes;
 }
 
+const DEFAULT_SHEET_COL_PX = 110;
+const DEFAULT_SHEET_ROW_PX = 24;
+
+function getColAnchorPx(colFloat: number, colWidths: number[]): number {
+  const whole = Math.max(0, Math.floor(colFloat));
+  const frac = Math.max(0, colFloat - whole);
+  let px = 0;
+  for (let i = 0; i < whole; i++) {
+    px += colWidths[i] ?? DEFAULT_SHEET_COL_PX;
+  }
+  px += frac * (colWidths[whole] ?? DEFAULT_SHEET_COL_PX);
+  return px;
+}
+
+function getRowAnchorPx(rowFloat: number, rowHeights: Record<number, number>): number {
+  const whole = Math.max(0, Math.floor(rowFloat));
+  const frac = Math.max(0, rowFloat - whole);
+  let px = 0;
+  for (let i = 0; i < whole; i++) {
+    px += rowHeights[i] ?? DEFAULT_SHEET_ROW_PX;
+  }
+  px += frac * (rowHeights[whole] ?? DEFAULT_SHEET_ROW_PX);
+  return px;
+}
+
+function normalizeAnchorCoord(anchor: any, axis: 'col' | 'row'): number {
+  if (!anchor || typeof anchor !== 'object') return 0;
+  const direct = axis === 'col' ? anchor.col : anchor.row;
+  if (typeof direct === 'number' && !isNaN(direct)) return Math.max(0, direct);
+  const nativeWhole = axis === 'col' ? anchor.nativeCol : anchor.nativeRow;
+  const nativeOff = axis === 'col' ? anchor.nativeColOff : anchor.nativeRowOff;
+  const base = typeof nativeWhole === 'number' && !isNaN(nativeWhole) ? nativeWhole : 0;
+  const offPx = typeof nativeOff === 'number' && !isNaN(nativeOff) ? nativeOff / 9525 : 0;
+  const refPx = axis === 'col' ? DEFAULT_SHEET_COL_PX : DEFAULT_SHEET_ROW_PX;
+  return Math.max(0, base + offPx / refPx);
+}
+
+function normalizeImageExt(ext?: string): 'png' | 'jpeg' | 'gif' {
+  const lower = String(ext || 'png').toLowerCase().replace(/^\./, '');
+  if (lower === 'jpg' || lower === 'jpeg') return 'jpeg';
+  if (lower === 'gif') return 'gif';
+  return 'png';
+}
+
+function toBase64ImageDataUrl(buffer: any, ext?: string): string | null {
+  if (!buffer) return null;
+  try {
+    let bytes: Uint8Array;
+    if (buffer instanceof Uint8Array) {
+      bytes = buffer;
+    } else if (buffer instanceof ArrayBuffer) {
+      bytes = new Uint8Array(buffer);
+    } else if (ArrayBuffer.isView(buffer)) {
+      bytes = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    } else if (Array.isArray(buffer.data)) {
+      bytes = new Uint8Array(buffer.data);
+    } else {
+      return null;
+    }
+    if (bytes.length === 0) return null;
+    const safeExt = normalizeImageExt(ext);
+    const mime = safeExt === 'jpeg' ? 'image/jpeg' : safeExt === 'gif' ? 'image/gif' : 'image/png';
+    return arrayBufferToBase64DataUrl(bytes, mime);
+  } catch {
+    return null;
+  }
+}
+
 export async function parseExcelFileToUploadedDocument(
   file: File,
   uploadedBy: string,
@@ -444,14 +513,34 @@ export async function parseExcelFileToUploadedDocument(
     const actualRows = Math.max(ws.rowCount || 0, 1);
     let maxColCount = Math.max(ws.columnCount || 0, 1);
 
-    // Check merges to make sure grid dimensions include all merged spans
-    const rawMerges: string[] = Array.isArray((ws as any).model?.merges) ? (ws as any).model.merges : [];
+    const rawModelMerges: string[] = Array.isArray((ws as any).model?.merges) ? (ws as any).model.merges : [];
     const parsedMerges: ExcelMergeRange[] = [];
-    for (const mStr of rawMerges) {
-      const parsed = parseMergeString(mStr);
-      if (parsed) {
-        parsedMerges.push(parsed);
-        if (parsed.endCol + 1 > maxColCount) maxColCount = parsed.endCol + 1;
+    for (const mStr of rawModelMerges) {
+      const pm = parseMergeString(String(mStr));
+      if (pm) {
+        parsedMerges.push(pm);
+        if (pm.endCol + 1 > maxColCount) {
+          maxColCount = pm.endCol + 1;
+        }
+      }
+    }
+
+    // Check floating/embedded images on this worksheet so logos & pictures expand bounds and are preserved
+    const rawWsImages: any[] = typeof (ws as any).getImages === 'function' ? ((ws as any).getImages() || []) : [];
+    const imageBoundRowsCols: Array<{ maxRow: number; maxCol: number }> = [];
+    for (const imgRef of rawWsImages) {
+      const rng = imgRef?.range;
+      if (!rng) continue;
+      const tlCol = normalizeAnchorCoord(rng.tl, 'col');
+      const tlRow = normalizeAnchorCoord(rng.tl, 'row');
+      const brCol = rng.br ? normalizeAnchorCoord(rng.br, 'col') : tlCol + 2;
+      const brRow = rng.br ? normalizeAnchorCoord(rng.br, 'row') : tlRow + 4;
+      imageBoundRowsCols.push({
+        maxRow: Math.ceil(Math.max(tlRow, brRow)) + 1,
+        maxCol: Math.ceil(Math.max(tlCol, brCol)) + 1
+      });
+      if (Math.ceil(brCol) + 1 > maxColCount) {
+        maxColCount = Math.ceil(brCol) + 1;
       }
     }
 
@@ -468,7 +557,13 @@ export async function parseExcelFileToUploadedDocument(
         const hasBorder = Boolean(
           cell.border && (cell.border.top?.style || cell.border.bottom?.style || cell.border.left?.style || cell.border.right?.style)
         );
-        if (hasVal || hasFill || hasBorder) {
+        const hasNumFmt = Boolean(cell.numFmt && cell.numFmt !== 'General');
+        const hasExplicitFontOrAlign = Boolean(
+          cell.font?.bold ||
+          cell.font?.color ||
+          (cell.alignment && (cell.alignment.horizontal || cell.alignment.vertical))
+        );
+        if (hasVal || hasFill || hasBorder || hasNumFmt || hasExplicitFontOrAlign) {
           rowHasAnyContentOrStyle = true;
           if (c > lastNonEmptyCol) lastNonEmptyCol = c;
         }
@@ -480,8 +575,12 @@ export async function parseExcelFileToUploadedDocument(
       if (m.endRow + 1 > lastNonEmptyRow) lastNonEmptyRow = m.endRow + 1;
       if (m.endCol + 1 > lastNonEmptyCol) lastNonEmptyCol = m.endCol + 1;
     }
+    for (const ib of imageBoundRowsCols) {
+      if (ib.maxRow > lastNonEmptyRow) lastNonEmptyRow = ib.maxRow;
+      if (ib.maxCol > lastNonEmptyCol) lastNonEmptyCol = ib.maxCol;
+    }
 
-    const finalRowCount = Math.max(lastNonEmptyRow, Math.min(actualRows, 10), 1);
+    const finalRowCount = Math.max(lastNonEmptyRow, Math.min(actualRows, 12), 1);
     const finalColCount = Math.max(lastNonEmptyCol, Math.min(maxColCount, 6), 1);
     if (finalColCount > maxColsGlobal) maxColsGlobal = finalColCount;
     totalRowsGlobal += finalRowCount;
@@ -492,7 +591,7 @@ export async function parseExcelFileToUploadedDocument(
       headers.push(getExcelColLetter(c - 1));
       const colObj = ws.getColumn(c);
       const charWidth = typeof colObj?.width === 'number' && colObj.width > 0 ? colObj.width : 14;
-      colWidths.push(Math.max(56, Math.min(520, Math.round(charWidth * 7.8 + 10))));
+      colWidths.push(Math.max(56, Math.min(540, Math.round(charWidth * 7.8 + 10))));
     }
 
     const rows: (string | number | boolean | null)[][] = [];
@@ -514,7 +613,6 @@ export async function parseExcelFileToUploadedDocument(
         const cell = excelRow.getCell(c);
         const colFallbackFmt = typeof ws.getColumn(c)?.numFmt === 'string' ? ws.getColumn(c).numFmt : undefined;
         const rowFallbackFmt = typeof excelRow.numFmt === 'string' ? excelRow.numFmt : undefined;
-        // Resolve merged slave cells safely: only keep value on top-left or standalone
         const extracted = extractCellDisplayValue(cell, wbDate1904, rowFallbackFmt || colFallbackFmt);
         rowArr.push(extracted.value);
         if (extracted.formula) {
@@ -595,6 +693,61 @@ export async function parseExcelFileToUploadedDocument(
       rows.push(rowArr);
     }
 
+    // Extract embedded images / company logos into sheet.images with pixel coordinates
+    const extractedImages: ExcelSheetImage[] = [];
+    for (let imgIdx = 0; imgIdx < rawWsImages.length; imgIdx++) {
+      const imgRef = rawWsImages[imgIdx];
+      try {
+        const media = workbook.getImage(Number(imgRef.imageId));
+        if (!media || !media.buffer) continue;
+        const extName = normalizeImageExt((media as any).extension);
+        const dataUrl = toBase64ImageDataUrl(media.buffer, extName);
+        if (!dataUrl) continue;
+
+        const rng = imgRef.range || {};
+        const tlCol = normalizeAnchorCoord(rng.tl, 'col');
+        const tlRow = normalizeAnchorCoord(rng.tl, 'row');
+        const left = Math.max(0, Math.round(getColAnchorPx(tlCol, colWidths)));
+        const top = Math.max(0, Math.round(getRowAnchorPx(tlRow, rowHeights)));
+
+        let brCol: number | undefined;
+        let brRow: number | undefined;
+        let width = 160;
+        let height = 80;
+
+        if (rng.br) {
+          brCol = normalizeAnchorCoord(rng.br, 'col');
+          brRow = normalizeAnchorCoord(rng.br, 'row');
+          const brLeft = getColAnchorPx(brCol, colWidths);
+          const brTop = getRowAnchorPx(brRow, rowHeights);
+          width = Math.max(20, Math.round(brLeft - left));
+          height = Math.max(20, Math.round(brTop - top));
+        } else if (rng.ext && (rng.ext.width || rng.ext.height)) {
+          const rawW = Number(rng.ext.width || 160);
+          const rawH = Number(rng.ext.height || 80);
+          width = Math.max(20, Math.round(rawW > 5000 ? rawW / 9525 : rawW));
+          height = Math.max(20, Math.round(rawH > 5000 ? rawH / 9525 : rawH));
+        }
+
+        extractedImages.push({
+          id: `img_${extractedSheets.length}_${imgIdx}_${String(imgRef.imageId)}`,
+          src: dataUrl,
+          extension: extName,
+          left,
+          top,
+          width,
+          height,
+          tlCol,
+          tlRow,
+          brCol,
+          brRow,
+          editAs: rng.editAs ? String(rng.editAs) : undefined
+        });
+      } catch (imgErr) {
+        console.warn('No se pudo extraer una imagen incrustada del Excel:', imgErr);
+      }
+    }
+
     const firstView: any = Array.isArray(ws.views) && ws.views[0] ? ws.views[0] : {};
 
     extractedSheets.push({
@@ -609,6 +762,7 @@ export async function parseExcelFileToUploadedDocument(
       cellStyles,
       cellFormulas,
       cellDisplayValues: Object.keys(cellDisplayValues).length > 0 ? cellDisplayValues : undefined,
+      images: extractedImages.length > 0 ? extractedImages : undefined,
       isRawGrid: true,
       showGridLines: firstView.showGridLines !== false,
       frozenRows: typeof firstView.ySplit === 'number' ? firstView.ySplit : 0,
@@ -925,11 +1079,15 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
     }
 
     // Apply merges even when loadedFromRaw if edited/created, and replicate outer perimeter borders onto merged cells
+    const horizontalMergedOrigins = new Set<string>();
     if (Array.isArray(sheet.merges) && sheet.merges.length > 0) {
       const existingMergesSet = new Set<string>(
         Array.isArray((ws as any).model?.merges) ? (ws as any).model.merges : []
       );
       for (const m of sheet.merges) {
+        if (m.endCol > m.startCol) {
+          horizontalMergedOrigins.add(`${m.startRow}-${m.startCol}`);
+        }
         const r1 = m.startRow + rowOffset;
         const c1 = m.startCol + 1;
         const r2 = m.endRow + rowOffset;
@@ -965,6 +1123,74 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
               }
             }
           }
+        }
+      }
+    }
+
+    // Auto-Fit inteligente por columna: garantiza que textos, fechas y nombres nunca queden cortados ni salgan como ###
+    const exportColCount = Math.max(sheet.headers?.length || 0, styledMaxCol + 1, 1);
+    for (let cIdx = 0; cIdx < exportColCount; cIdx++) {
+      const col = ws.getColumn(cIdx + 1);
+      const userWidthChars =
+        Array.isArray(sheet.colWidths) && typeof sheet.colWidths[cIdx] === 'number' && sheet.colWidths[cIdx] > 0
+          ? Number(((sheet.colWidths[cIdx] - 10) / 7.8).toFixed(2))
+          : 0;
+      const existingWidthChars = typeof col.width === 'number' && col.width > 0 ? col.width : 0;
+      let autoFitChars = !sheet.isRawGrid && sheet.headers?.[cIdx]
+        ? String(sheet.headers[cIdx]).length + 4
+        : 10;
+
+      for (let rIdx = 0; rIdx < totalRowsToWrite; rIdx++) {
+        const coord = `${rIdx}-${cIdx}`;
+        if (horizontalMergedOrigins.has(coord)) continue;
+        const disp = sheet.cellDisplayValues?.[coord];
+        const raw = sheetRows[rIdx]?.[cIdx];
+        const cellText = disp !== undefined && disp !== ''
+          ? disp
+          : raw !== null && raw !== undefined
+            ? String(raw)
+            : '';
+        if (!cellText) continue;
+        const st = sheet.cellStyles?.[coord];
+        const lines = cellText.split(/\r?\n/);
+        const maxLineLen = lines.reduce((m, l) => Math.max(m, l.length), 0);
+        const fontFactor = (st?.fontSize && st.fontSize > 11 ? st.fontSize / 11 : 1) * (st?.bold ? 1.08 : 1);
+        const needed = Math.ceil(maxLineLen * fontFactor) + 3.5;
+        if (needed > autoFitChars) {
+          autoFitChars = needed;
+        }
+      }
+      const targetCharWidth = Math.min(68, Math.max(10, userWidthChars, existingWidthChars, autoFitChars));
+      col.width = Number(targetCharWidth.toFixed(2));
+    }
+
+    // Re-incrustar imágenes / logos cuando la hoja no las tiene aún en el binario base
+    const currentWsImages = typeof (ws as any).getImages === 'function' ? ((ws as any).getImages() || []) : [];
+    if (currentWsImages.length === 0 && Array.isArray(sheet.images) && sheet.images.length > 0) {
+      for (const img of sheet.images) {
+        if (!img?.src) continue;
+        try {
+          const base64Bytes = base64ToUint8Array(img.src);
+          const imageId = wb.addImage({
+            buffer: base64Bytes as any,
+            extension: normalizeImageExt(img.extension)
+          });
+          const tlCol = typeof img.tlCol === 'number' ? img.tlCol : img.left / DEFAULT_SHEET_COL_PX;
+          const tlRow = (typeof img.tlRow === 'number' ? img.tlRow : img.top / DEFAULT_SHEET_ROW_PX) + (rowOffset - 1);
+          if (typeof img.brCol === 'number' && typeof img.brRow === 'number') {
+            ws.addImage(imageId, {
+              tl: { col: tlCol, row: tlRow } as any,
+              br: { col: img.brCol, row: img.brRow + (rowOffset - 1) } as any,
+              editAs: (img.editAs as any) || 'oneCell'
+            });
+          } else {
+            ws.addImage(imageId, {
+              tl: { col: tlCol, row: tlRow } as any,
+              ext: { width: Math.max(20, img.width), height: Math.max(20, img.height) }
+            });
+          }
+        } catch (embedErr) {
+          console.warn('No se pudo re-incrustar imagen en exportación Excel:', embedErr);
         }
       }
     }

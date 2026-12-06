@@ -179,6 +179,10 @@ export interface DocumentFolder {
   parentFolderId?: string | null;
   color?: string;
   description?: string;
+  title?: string;
+  category?: string;
+  status?: string;
+  tags?: string[];
   createdBy?: string;
   createdAt: string;
   updatedAt?: string;
@@ -251,6 +255,21 @@ export interface ExcelMergeRange {
   endCol: number;   // 0-indexed inclusive
 }
 
+export interface ExcelSheetImage {
+  id: string;
+  src: string;
+  extension?: 'png' | 'jpeg' | 'gif';
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  tlCol?: number;
+  tlRow?: number;
+  brCol?: number;
+  brRow?: number;
+  editAs?: string;
+}
+
 export interface UploadedDocumentSheet {
   name: string;
   headers: string[];
@@ -263,6 +282,7 @@ export interface UploadedDocumentSheet {
   colWidths?: number[]; // Column widths in pixels
   rowHeights?: Record<number, number>; // Row heights in pixels (0-indexed)
   merges?: ExcelMergeRange[];
+  images?: ExcelSheetImage[];
   isRawGrid?: boolean; // True when rows[0..] represent exact Excel row 1..N without stripping top rows
   showGridLines?: boolean;
   frozenRows?: number;
@@ -290,6 +310,10 @@ export interface UploadedDocument {
   isDeferredPayload?: boolean;
   sheetsModifiedAfterRaw?: boolean;
   notes?: string;
+  title?: string;
+  category?: string;
+  status?: string;
+  tags?: string[];
   folderId?: string; // ID of the folder this document belongs to
 }
 

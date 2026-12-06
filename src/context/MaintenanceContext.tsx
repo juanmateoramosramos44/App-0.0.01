@@ -6619,7 +6619,11 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
               rawBase64: docItem.rawBase64 || existingDoc?.rawBase64,
               isDeferredPayload: docItem.isDeferredPayload ?? false
             };
-            const updated = [mergedDocItem, ...(uploadedDocumentsRef.current || []).filter(d => d.id !== docItem.id)];
+            const prevDocsList = uploadedDocumentsRef.current || [];
+            const hasExisting = prevDocsList.some(d => d.id === docItem.id);
+            const updated = hasExisting
+              ? prevDocsList.map(d => d.id === docItem.id ? mergedDocItem : d)
+              : [...prevDocsList, mergedDocItem];
             uploadedDocumentsRef.current = updated;
             setUploadedDocuments(updated);
             if (!mergedDocItem.isDeferredPayload) {
@@ -6639,7 +6643,11 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             if (payload.clientId && payload.clientId === clientSessionId.current) return;
             const folderItem = payload.folder as DocumentFolder;
             if (!folderItem || !folderItem.id || getDeletedDocumentFolderIds().has(folderItem.id)) return;
-            const updated = [folderItem, ...(documentFoldersRef.current || []).filter(f => f.id !== folderItem.id)];
+            const prevFoldersList = documentFoldersRef.current || [];
+            const hasExistingFolder = prevFoldersList.some(f => f.id === folderItem.id);
+            const updated = hasExistingFolder
+              ? prevFoldersList.map(f => f.id === folderItem.id ? folderItem : f)
+              : [...prevFoldersList, folderItem];
             documentFoldersRef.current = updated;
             setDocumentFolders(updated);
             idbSet('hotel_doc_folders', updated).catch(() => {});
@@ -6995,7 +7003,11 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           rawBase64: docItem.rawBase64 || existingDoc?.rawBase64,
           isDeferredPayload: docItem.isDeferredPayload ?? false
         };
-        const updated = [mergedDocItem, ...(uploadedDocumentsRef.current || []).filter(d => d.id !== docItem.id)];
+        const prevDocsList = uploadedDocumentsRef.current || [];
+        const hasExisting = prevDocsList.some(d => d.id === docItem.id);
+        const updated = hasExisting
+          ? prevDocsList.map(d => d.id === docItem.id ? mergedDocItem : d)
+          : [...prevDocsList, mergedDocItem];
         uploadedDocumentsRef.current = updated;
         setUploadedDocuments(updated);
         idbSet(STORAGE_KEYS.DOCUMENTS, updated).catch(() => {});
@@ -7011,7 +7023,11 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       } else if (e.data && e.data.type === 'document_folder_updated' && e.data.folder) {
         const folderItem = e.data.folder as DocumentFolder;
         if (!folderItem?.id || getDeletedDocumentFolderIds().has(folderItem.id) || isRecentlyLocallyDeleted(folderItem.id)) return;
-        const updated = [folderItem, ...(documentFoldersRef.current || []).filter(f => f.id !== folderItem.id)];
+        const prevFoldersList = documentFoldersRef.current || [];
+        const hasExistingFolder = prevFoldersList.some(f => f.id === folderItem.id);
+        const updated = hasExistingFolder
+          ? prevFoldersList.map(f => f.id === folderItem.id ? folderItem : f)
+          : [...prevFoldersList, folderItem];
         documentFoldersRef.current = updated;
         setDocumentFolders(updated);
         idbSet('hotel_doc_folders', updated).catch(() => {});
@@ -8877,7 +8893,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     };
     unmarkDeletedUploadedDocumentId(newDoc.id);
     trackLocalCreation(newDoc.id);
-    const updated = [newDoc, ...(uploadedDocumentsRef.current || []).filter(d => d.id !== newDoc.id)];
+    const updated = [...(uploadedDocumentsRef.current || []).filter(d => d.id !== newDoc.id), newDoc];
     uploadedDocumentsRef.current = updated;
     setUploadedDocuments(updated);
     idbSet(STORAGE_KEYS.DOCUMENTS, updated).catch(() => {});
@@ -9094,7 +9110,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     };
     unmarkDeletedDocumentFolderId(newFolder.id);
     trackLocalCreation(newFolder.id);
-    const updated = [newFolder, ...(documentFoldersRef.current || [])];
+    const updated = [...(documentFoldersRef.current || []).filter(f => f.id !== newFolder.id), newFolder];
     documentFoldersRef.current = updated;
     setDocumentFolders(updated);
     idbSet('hotel_doc_folders', updated).catch(() => {});
