@@ -557,6 +557,33 @@ export const TasksView: React.FC = () => {
     return `${String(h12).padStart(2, '0')}:${String(min).padStart(2, '0')} ${ampm}`;
   };
 
+  const formatTaskDateTimeReadable = useCallback((raw?: string): string | null => {
+    if (!raw || typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      return formatDisplayDate(trimmed) || trimmed;
+    }
+    try {
+      const normalized = /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(trimmed)
+        ? trimmed.replace(' ', 'T')
+        : trimmed;
+      const d = new Date(normalized);
+      if (isNaN(d.getTime())) return trimmed;
+      const months = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
+      const dayNum = String(d.getDate()).padStart(2, '0');
+      const monthName = months[d.getMonth()] || '';
+      const yearNum = d.getFullYear();
+      const h24 = d.getHours();
+      const min = String(d.getMinutes()).padStart(2, '0');
+      const h12 = String(h24 % 12 || 12).padStart(2, '0');
+      const ampm = h24 >= 12 ? 'PM' : 'AM';
+      return `${dayNum} ${monthName} ${yearNum}, ${h12}:${min} ${ampm}`;
+    } catch {
+      return trimmed;
+    }
+  }, []);
+
   const getDueDateBadgeInfo = useCallback((task: MaintenanceTask) => {
     if (!task?.dueDate) return null;
     const rawDate = String(task.dueDate).trim();
@@ -1476,6 +1503,28 @@ export const TasksView: React.FC = () => {
                         );
                       })()}
 
+                      {task.status === 'completada' && (
+                        <div className="w-full flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-[11px] tabular-nums">
+                          <span className="inline-flex items-center gap-1 text-slate-600 font-medium">
+                            <Calendar className="w-3 h-3 text-slate-400 shrink-0" />
+                            <span>Creada: <strong className="text-slate-800">{formatTaskDateTimeReadable(task.createdAt) || 'Registrada'}</strong></span>
+                          </span>
+                          {!task.dueDate && (
+                            <span className="inline-flex items-center gap-1 text-slate-500 font-medium">
+                              <Clock className="w-3 h-3 text-slate-400 shrink-0" />
+                              <span>Límite: <strong className="text-slate-700">Sin fecha límite</strong></span>
+                            </span>
+                          )}
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-900 border border-emerald-200 font-semibold">
+                            <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
+                            <span>
+                              Completada: <strong>{formatTaskDateTimeReadable(task.completedAt || task.updatedAt) || 'Registrada'}</strong>
+                              {task.completedBy ? ` • ${task.completedBy}` : ''}
+                            </span>
+                          </span>
+                        </div>
+                      )}
+
                       {checklistItems.length > 0 && (
                         <span className="inline-flex items-center gap-1 text-indigo-700 font-semibold tabular-nums">
                           <ListTodo className="w-3.5 h-3.5" />
@@ -1707,17 +1756,48 @@ export const TasksView: React.FC = () => {
 
                     {(() => {
                       const dueBadge = getDueDateBadgeInfo(task);
-                      if (!dueBadge) return null;
+                      const createdText = formatTaskDateTimeReadable(task.createdAt);
+                      const completedText = task.status === 'completada'
+                        ? formatTaskDateTimeReadable(task.completedAt || task.updatedAt)
+                        : null;
                       return (
-                        <div className="pt-1.5 border-t border-slate-200/60">
-                          <div className={`w-full inline-flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl border text-xs sm:text-sm font-extrabold tracking-tight tabular-nums ${dueBadge.badgeClass}`}>
-                            <span className="inline-flex items-center gap-1.5">
-                              <Calendar className={`w-4 h-4 shrink-0 ${dueBadge.iconClass}`} />
-                              <span>{dueBadge.prefix}</span>
-                            </span>
-                            <span>{dueBadge.text}</span>
-                          </div>
-                        </div>
+                        <>
+                          {dueBadge && (
+                            <div className="pt-1.5 border-t border-slate-200/60">
+                              <div className={`w-full inline-flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl border text-xs sm:text-sm font-extrabold tracking-tight tabular-nums ${dueBadge.badgeClass}`}>
+                                <span className="inline-flex items-center gap-1.5">
+                                  <Calendar className={`w-4 h-4 shrink-0 ${dueBadge.iconClass}`} />
+                                  <span>{dueBadge.prefix}</span>
+                                </span>
+                                <span>{dueBadge.text}</span>
+                              </div>
+                            </div>
+                          )}
+
+                          {task.status === 'completada' && (
+                            <div className="pt-1.5 border-t border-slate-200/60 space-y-1 text-[11px] tabular-nums">
+                              <div className="flex items-center justify-between gap-2 text-slate-600">
+                                <span className="font-semibold text-slate-500">Creada:</span>
+                                <span className="font-bold text-slate-800">{createdText || 'Registrada'}</span>
+                              </div>
+                              {!dueBadge && (
+                                <div className="flex items-center justify-between gap-2 text-slate-600">
+                                  <span className="font-semibold text-slate-500">Fecha límite:</span>
+                                  <span className="font-semibold text-slate-700">Sin fecha límite</span>
+                                </div>
+                              )}
+                              <div className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900">
+                                <span className="inline-flex items-center gap-1 font-bold text-emerald-700">
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                  <span>Completada:</span>
+                                </span>
+                                <span className="font-extrabold text-right">
+                                  {completedText || 'Registrada'}
+                                </span>
+                              </div>
+                            </div>
+                          )}
+                        </>
                       );
                     })()}
                   </div>
@@ -2937,11 +3017,22 @@ export const TasksView: React.FC = () => {
                     </span>
                   </div>
                   <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-100">
-                    <span className="text-[10px] uppercase font-bold text-slate-400 block">Creada</span>
-                    <span className="font-semibold text-slate-800 truncate block mt-0.5 tabular-nums">
-                      {activeTask.createdAt ? new Date(activeTask.createdAt).toLocaleDateString('es-ES') : 'Registrada'}
+                    <span className="text-[10px] uppercase font-bold text-slate-400 block">Creada / Asignada</span>
+                    <span className="font-semibold text-slate-800 block mt-0.5 tabular-nums leading-snug">
+                      {formatTaskDateTimeReadable(activeTask.createdAt) || 'Registrada'}
                     </span>
                   </div>
+                  {activeTask.status === 'completada' && (
+                    <div className="p-2.5 bg-emerald-50 rounded-xl border border-emerald-200 col-span-2 sm:col-span-2">
+                      <span className="text-[10px] uppercase font-extrabold text-emerald-700 block">
+                        Completada el
+                      </span>
+                      <span className="font-extrabold text-emerald-950 block mt-0.5 tabular-nums leading-snug">
+                        {formatTaskDateTimeReadable(activeTask.completedAt || activeTask.updatedAt) || 'Registrada'}
+                        {activeTask.completedBy ? ` • Por ${activeTask.completedBy}` : ''}
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 {/* Initial Attached Photos */}
@@ -3043,9 +3134,15 @@ export const TasksView: React.FC = () => {
               ) : (
                 <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 space-y-3">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <div className="flex items-center gap-2 text-emerald-900 font-bold text-xs">
-                      <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-                      <span>Tarea Finalizada y Cerrada con Éxito (100% OK)</span>
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2 text-emerald-900 font-bold text-xs">
+                        <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                        <span>Tarea Finalizada y Cerrada con Éxito (100% OK)</span>
+                      </div>
+                      <p className="text-[11px] font-semibold text-emerald-800 pl-7 tabular-nums">
+                        Completada el {formatTaskDateTimeReadable(activeTask.completedAt || activeTask.updatedAt) || 'Registrada'}
+                        {activeTask.completedBy ? ` • Responsable: ${activeTask.completedBy}` : ''}
+                      </p>
                     </div>
                     <button
                       type="button"

@@ -158,18 +158,18 @@ export function excelSerialToUtcDate(serial: number, isDate1904: boolean = false
 }
 
 export function normalizeSheetJsDateToUtc(d: Date): Date {
-  let y = d.getFullYear();
-  let mo = d.getMonth();
-  let day = d.getDate();
-  let hh = d.getHours();
+  const y = d.getFullYear();
+  const mo = d.getMonth();
+  const day = d.getDate();
+  const hh = d.getHours();
   let mm = d.getMinutes();
   let ss = d.getSeconds();
-  // Snap tiny historical LMT timezone drift around midnight (e.g. 23:59:44 or 00:00:16)
-  if (hh === 23 && mm === 59 && ss >= 1) {
-    const snapped = new Date(Date.UTC(y, mo, day, hh, mm, 0) + 60000);
-    return snapped;
+  // Snap historical LMT / DST timezone drift around midnight (up to 5 min window)
+  if (hh === 23 && mm >= 55) {
+    return new Date(Date.UTC(y, mo, day, 23, 59, 0) + 60000);
   }
-  if (hh === 0 && mm === 0 && ss > 0 && ss < 60) {
+  if (hh === 0 && mm <= 4) {
+    mm = 0;
     ss = 0;
   }
   return new Date(Date.UTC(y, mo, day, hh, mm, ss));
@@ -178,10 +178,14 @@ export function normalizeSheetJsDateToUtc(d: Date): Date {
 export function isExcelDateNumFmt(numFmt?: string): boolean {
   if (!numFmt || typeof numFmt !== 'string') return false;
   const cleaned = numFmt
+    .split(';')[0]
     .replace(/\[[^\]]*\]/g, '')
     .replace(/"[^"]*"/g, '')
-    .replace(/\\./g, '');
-  return /[yd]/i.test(cleaned) && !/[#0]/.test(cleaned);
+    .replace(/\\./g, '')
+    .replace(/s+\.0+/gi, 's');
+  if (!cleaned || cleaned.toLowerCase() === 'general' || cleaned.includes('@')) return false;
+  if (/[#?0]/.test(cleaned)) return false;
+  return /[yd]/i.test(cleaned);
 }
 
 function formatUtcDateWithNumFmt(val: Date, numFmt?: string): string {
@@ -193,33 +197,163 @@ function formatUtcDateWithNumFmt(val: Date, numFmt?: string): string {
   const dNoPad = String(val.getUTCDate());
   const mmm = SHORT_MONTHS_ES_EN[val.getUTCMonth()] || m;
   if (!numFmt || numFmt === 'General') return `${d}/${m}/${y}`;
-  const lower = numFmt.toLowerCase();
+  const lower = numFmt
+    .split(';')[0]
+    .replace(/\[[^\]]*\]/g, '')
+    .replace(/\\(.)/g, '$1')
+    .replace(/"([^"]*)"/g, '$1')
+    .toLowerCase();
   const hh = val.getUTCHours();
   const mm = val.getUTCMinutes();
-  const hasTime = (hh !== 0 || mm !== 0) && /h{1,2}:m{1,2}/i.test(lower);
-  const timeSuffix = hasTime ? ` ${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}` : '';
+  const ss = val.getUTCSeconds();
+  const hasTime = (hh !== 0 || mm !== 0 || ss !== 0) && /h{1,2}:m{1,2}/i.test(lower);
+  const timeSuffix = hasTime
+    ? ` ${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}${ss > 0 ? `:${String(ss).padStart(2, '0')}` : ''}`
+    : '';
+
+  if (y <= 1900 && val.getUTCMonth() === 11 && (val.getUTCDate() === 30 || val.getUTCDate() === 31) && (hh !== 0 || mm !== 0 || ss !== 0)) {
+    return ss > 0
+      ? `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`
+      : `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+  }
 
   if (lower.includes('yyyy-mm-dd')) return `${y}-${m}-${d}${timeSuffix}`;
   if (lower.includes('yyyy/mm/dd')) return `${y}/${m}/${d}${timeSuffix}`;
   if (lower.includes('dd.mm.yyyy')) return `${d}.${m}.${y}${timeSuffix}`;
+  if (lower.includes('d.m.yyyy')) return `${dNoPad}.${mNoPad}.${y}${timeSuffix}`;
   if (lower.includes('dd/mm/yyyy')) return `${d}/${m}/${y}${timeSuffix}`;
   if (lower.includes('d/mm/yyyy')) return `${dNoPad}/${m}/${y}${timeSuffix}`;
+  if (lower.includes('dd/m/yyyy')) return `${d}/${mNoPad}/${y}${timeSuffix}`;
+  if (lower.includes('d/m/yyyy')) return `${dNoPad}/${mNoPad}/${y}${timeSuffix}`;
   if (lower.includes('dd-mm-yyyy')) return `${d}-${m}-${y}${timeSuffix}`;
+  if (lower.includes('d-mm-yyyy')) return `${dNoPad}-${m}-${y}${timeSuffix}`;
+  if (lower.includes('dd-m-yyyy')) return `${d}-${mNoPad}-${y}${timeSuffix}`;
+  if (lower.includes('d-m-yyyy')) return `${dNoPad}-${mNoPad}-${y}${timeSuffix}`;
   if (lower.includes('mm/dd/yyyy')) return `${m}/${d}/${y}${timeSuffix}`;
+  if (lower.includes('m/dd/yyyy')) return `${mNoPad}/${d}/${y}${timeSuffix}`;
+  if (lower.includes('mm/d/yyyy')) return `${m}/${dNoPad}/${y}${timeSuffix}`;
   if (lower.includes('m/d/yyyy')) return `${mNoPad}/${dNoPad}/${y}${timeSuffix}`;
+  if (lower.includes('mm-dd-yyyy')) return `${m}-${d}-${y}${timeSuffix}`;
   if (lower.includes('dd-mmm-yyyy')) return `${d}-${mmm}-${y}${timeSuffix}`;
+  if (lower.includes('d-mmm-yyyy')) return `${dNoPad}-${mmm}-${y}${timeSuffix}`;
+  if (lower.includes('dd/mmm/yyyy')) return `${d}/${mmm}/${y}${timeSuffix}`;
+  if (lower.includes('d/mmm/yyyy')) return `${dNoPad}/${mmm}/${y}${timeSuffix}`;
+  if (lower.includes('dd mmm yyyy')) return `${d} ${mmm} ${y}${timeSuffix}`;
   if (lower.includes('dd-mmm-yy') || lower.includes('d-mmm-yy')) return `${d}-${mmm}-${yy}${timeSuffix}`;
-  if (lower.includes('dd/mmm/yy')) return `${d}/${mmm}/${yy}${timeSuffix}`;
+  if (lower.includes('dd/mmm/yy') || lower.includes('d/mmm/yy')) return `${d}/${mmm}/${yy}${timeSuffix}`;
   if (lower.includes('mm/dd/yy')) return `${m}/${d}/${yy}${timeSuffix}`;
   if (lower.includes('m/d/yy')) return `${mNoPad}/${dNoPad}/${yy}${timeSuffix}`;
-  if (lower.includes('d/m/yy') || lower.includes('dd/mm/yy')) return `${d}/${m}/${yy}${timeSuffix}`;
-  if (lower.includes('d-m-yy') || lower.includes('dd-mm-yy')) return `${d}-${m}-${yy}${timeSuffix}`;
-  return formatUtcDateValue(val);
+  if (lower.includes('dd/mm/yy')) return `${d}/${m}/${yy}${timeSuffix}`;
+  if (lower.includes('d/mm/yy')) return `${dNoPad}/${m}/${yy}${timeSuffix}`;
+  if (lower.includes('d/m/yy')) return `${dNoPad}/${mNoPad}/${yy}${timeSuffix}`;
+  if (lower.includes('dd-mm-yy')) return `${d}-${m}-${yy}${timeSuffix}`;
+  if (lower.includes('d-m-yy')) return `${dNoPad}-${mNoPad}-${yy}${timeSuffix}`;
+  return `${d}/${m}/${y}${timeSuffix}`;
+}
+
+export function formatNumberWithExcelNumFmt(num: number, numFmt?: string): string | undefined {
+  if (typeof num !== 'number' || !isFinite(num) || !numFmt || typeof numFmt !== 'string') {
+    return undefined;
+  }
+  const trimmedFmt = numFmt.trim();
+  if (!trimmedFmt || trimmedFmt.toLowerCase() === 'general' || trimmedFmt === '@') {
+    return undefined;
+  }
+  if (isExcelDateNumFmt(trimmedFmt)) {
+    return undefined;
+  }
+
+  const sections = trimmedFmt.split(';');
+  const rawSection =
+    num < 0 && sections[1]
+      ? sections[1]
+      : num === 0 && sections[2]
+        ? sections[2]
+        : sections[0];
+  const sec = rawSection
+    .replace(/\[[^\]]*\]/g, '')
+    .replace(/_./g, '')
+    .replace(/\*./g, '')
+    .replace(/\\(.)/g, '$1');
+
+  // If zero section represents dash (accounting style)
+  if (num === 0 && sections[2] && sec.includes('-')) {
+    const hasCurrencyZero = /[$€£]/.test(sec);
+    return hasCurrencyZero ? '$ -' : '-';
+  }
+
+  const isNegativeParens = num < 0 && /\([^)]*[#0][^)]*\)/.test(sec);
+  const isPercent = sec.includes('%');
+  const scaled = isPercent ? num * 100 : num;
+  const absScaled = Math.abs(scaled);
+
+  // Extract prefix/suffix currency/literals outside the number skeleton
+  const numPatternMatch = /([#0][#0,.]*[#0]|[#0])/.exec(sec);
+  if (!numPatternMatch) return undefined;
+
+  const skeleton = numPatternMatch[0];
+  const beforeSkeleton = sec.slice(0, numPatternMatch.index).replace(/"/g, '').trim();
+  const afterSkeleton = sec.slice(numPatternMatch.index + skeleton.length).replace(/"/g, '').trim();
+
+  // Extract trailing decimal dot/digits count
+  const dotIdx = skeleton.lastIndexOf('.');
+  const commaIdx = skeleton.lastIndexOf(',');
+  const usesCommaDecimal = commaIdx > dotIdx && skeleton.slice(commaIdx + 1).length <= 3 && !skeleton.includes('.');
+  const decPart = usesCommaDecimal
+    ? skeleton.slice(commaIdx + 1)
+    : dotIdx >= 0
+      ? skeleton.slice(dotIdx + 1)
+      : '';
+  const decimals = Math.min(6, (decPart.match(/[0#]/g) || []).length);
+  const intPartSkeleton = usesCommaDecimal
+    ? skeleton.slice(0, commaIdx)
+    : dotIdx >= 0
+      ? skeleton.slice(0, dotIdx)
+      : skeleton;
+  const hasGrouping = intPartSkeleton.includes(',') || (usesCommaDecimal && intPartSkeleton.includes('.'));
+  const groupSep = usesCommaDecimal ? '.' : ',';
+  const decSep = usesCommaDecimal ? ',' : '.';
+
+  const fixed = absScaled.toFixed(decimals);
+  const [rawInt, rawDec] = fixed.split('.');
+  const formattedInt = hasGrouping
+    ? rawInt.replace(/\B(?=(\d{3})+(?!\d))/g, groupSep)
+    : rawInt;
+  const numStr = rawDec !== undefined && decimals > 0 ? `${formattedInt}${decSep}${rawDec}` : formattedInt;
+
+  // Clean prefix/suffix signs so negative values don't double-print '-'
+  let prefix = beforeSkeleton.replace(/[()]/g, '').trim();
+  let suffix = afterSkeleton.replace(/[()]/g, '').trim();
+
+  const hasCurrency = /[$€£]|COP|USD|EUR/i.test(prefix + suffix);
+  if (!hasCurrency && !isPercent && !hasGrouping && decimals === 0) {
+    return undefined;
+  }
+
+  // Normalize clean spacing for currency prefix like "$" or "$ "
+  const currencyPrefix = prefix
+    ? prefix.replace(/-\s*$/, '').trim()
+    : '';
+  const currencySuffix = suffix
+    ? suffix.replace(/^\s*-/, '').trim()
+    : '';
+
+  const assembledCore = `${currencyPrefix ? `${currencyPrefix} ` : ''}${numStr}${currencySuffix ? (currencySuffix === '%' ? '%' : ` ${currencySuffix}`) : ''}`.trim();
+  if (isNegativeParens) {
+    return `(${assembledCore})`;
+  }
+  if (num < 0 && !beforeSkeleton.includes('-')) {
+    return currencyPrefix ? `${currencyPrefix} -${numStr}${currencySuffix === '%' ? '%' : currencySuffix ? ` ${currencySuffix}` : ''}` : `-${assembledCore}`;
+  }
+  if (num < 0 && beforeSkeleton.startsWith('-')) {
+    return `-${assembledCore.replace(/^-\s*/, '')}`;
+  }
+  return assembledCore;
 }
 
 function parseFlexibleDateToUtcDate(rawVal: string, numFmt?: string): Date | null {
   const trimmed = rawVal.trim();
-  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?$/.exec(trimmed);
+  const isoMatch = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(trimmed);
   if (isoMatch) {
     const dt = new Date(Date.UTC(
       Number(isoMatch[1]),
@@ -231,18 +365,60 @@ function parseFlexibleDateToUtcDate(rawVal: string, numFmt?: string): Date | nul
     ));
     return isNaN(dt.getTime()) ? null : dt;
   }
+  const ymdSlashMatch = /^(\d{4})[\/](\d{1,2})[\/](\d{1,2})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(trimmed);
+  if (ymdSlashMatch) {
+    const dt = new Date(Date.UTC(
+      Number(ymdSlashMatch[1]),
+      Number(ymdSlashMatch[2]) - 1,
+      Number(ymdSlashMatch[3]),
+      ymdSlashMatch[4] ? Number(ymdSlashMatch[4]) : 0,
+      ymdSlashMatch[5] ? Number(ymdSlashMatch[5]) : 0,
+      ymdSlashMatch[6] ? Number(ymdSlashMatch[6]) : 0
+    ));
+    return isNaN(dt.getTime()) ? null : dt;
+  }
   if (numFmt && isExcelDateNumFmt(numFmt)) {
-    const slashMatch = /^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})(?:\s+(\d{1,2}):(\d{2}))?$/.exec(trimmed);
+    const slashMatch = /^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(trimmed);
     if (slashMatch) {
       const a = Number(slashMatch[1]);
       const b = Number(slashMatch[2]);
       let y = Number(slashMatch[3]);
       if (y < 100) y += y >= 70 ? 1900 : 2000;
-      const isMonthFirst = /m{1,2}[\/\-]d/i.test(numFmt) && !/d{1,2}[\/\-]m/i.test(numFmt);
+      const isMonthFirst = /m{1,2}[\/\-.]d/i.test(numFmt) && !/d{1,2}[\/\-.]m/i.test(numFmt);
       const day = isMonthFirst ? b : a;
       const month = (isMonthFirst ? a : b) - 1;
       if (month >= 0 && month <= 11 && day >= 1 && day <= 31) {
-        const dt = new Date(Date.UTC(y, month, day, slashMatch[4] ? Number(slashMatch[4]) : 0, slashMatch[5] ? Number(slashMatch[5]) : 0, 0));
+        const dt = new Date(Date.UTC(
+          y,
+          month,
+          day,
+          slashMatch[4] ? Number(slashMatch[4]) : 0,
+          slashMatch[5] ? Number(slashMatch[5]) : 0,
+          slashMatch[6] ? Number(slashMatch[6]) : 0
+        ));
+        return isNaN(dt.getTime()) ? null : dt;
+      }
+    }
+    const monthTextMatch = /^(\d{1,2})[\s\-\/]([a-zA-Z]{3,})[\s\-\/](\d{2,4})(?:\s+(\d{1,2}):(\d{2}))?$/.exec(trimmed);
+    if (monthTextMatch) {
+      const day = Number(monthTextMatch[1]);
+      const mText = monthTextMatch[2].slice(0, 3).toLowerCase();
+      let y = Number(monthTextMatch[3]);
+      if (y < 100) y += y >= 70 ? 1900 : 2000;
+      const mMap: Record<string, number> = {
+        ene: 0, jan: 0, feb: 1, mar: 2, abr: 3, apr: 3, may: 4, jun: 5,
+        jul: 6, ago: 7, aug: 7, sep: 8, oct: 9, nov: 10, dic: 11, dec: 11
+      };
+      const month = mMap[mText];
+      if (month !== undefined && day >= 1 && day <= 31) {
+        const dt = new Date(Date.UTC(
+          y,
+          month,
+          day,
+          monthTextMatch[4] ? Number(monthTextMatch[4]) : 0,
+          monthTextMatch[5] ? Number(monthTextMatch[5]) : 0,
+          0
+        ));
         return isNaN(dt.getTime()) ? null : dt;
       }
     }
@@ -270,16 +446,19 @@ function extractCellDisplayValue(
     if (effectiveNumFmt && isExcelDateNumFmt(effectiveNumFmt) && val >= 1 && val < 2958466) {
       const utcDt = excelSerialToUtcDate(val, isDate1904);
       if (!isNaN(utcDt.getTime())) {
+        const formatted = formatUtcDateWithNumFmt(utcDt, effectiveNumFmt);
         return {
-          value: formatUtcDateValue(utcDt),
-          displayText: formatUtcDateWithNumFmt(utcDt, effectiveNumFmt)
+          value: formatted,
+          displayText: formatted
         };
       }
     }
     const rawText = typeof cell.text === 'string' ? cell.text.trim() : '';
-    const displayText =
-      rawText && rawText !== String(val) && !/\[object/i.test(rawText) ? rawText : undefined;
-    return { value: val, displayText };
+    const formattedNum =
+      rawText && rawText !== String(val) && !/\[object/i.test(rawText)
+        ? rawText
+        : formatNumberWithExcelNumFmt(val, effectiveNumFmt);
+    return { value: val, displayText: formattedNum };
   }
 
   if (typeof val === 'string' || typeof val === 'boolean') {
@@ -287,10 +466,8 @@ function extractCellDisplayValue(
   }
 
   if (val instanceof Date) {
-    const utcValue = formatUtcDateValue(val);
-    const displayText =
-      effectiveNumFmt ? formatUtcDateWithNumFmt(val, effectiveNumFmt) : undefined;
-    return { value: utcValue, displayText };
+    const formatted = formatUtcDateWithNumFmt(val, effectiveNumFmt || 'dd/mm/yyyy');
+    return { value: formatted, displayText: formatted };
   }
 
   if (typeof val === 'object') {
@@ -302,15 +479,15 @@ function extractCellDisplayValue(
       let display: string | number | boolean | null = '';
       let displayText: string | undefined;
       if (res instanceof Date) {
-        display = formatUtcDateValue(res);
-        if (effectiveNumFmt) {
-          displayText = formatUtcDateWithNumFmt(res, effectiveNumFmt);
-        }
+        const formatted = formatUtcDateWithNumFmt(res, effectiveNumFmt || 'dd/mm/yyyy');
+        display = formatted;
+        displayText = formatted;
       } else if (typeof res === 'number' && effectiveNumFmt && isExcelDateNumFmt(effectiveNumFmt) && res >= 1 && res < 2958466) {
         const utcDt = excelSerialToUtcDate(res, isDate1904);
         if (!isNaN(utcDt.getTime())) {
-          display = formatUtcDateValue(utcDt);
-          displayText = formatUtcDateWithNumFmt(utcDt, effectiveNumFmt);
+          const formatted = formatUtcDateWithNumFmt(utcDt, effectiveNumFmt);
+          display = formatted;
+          displayText = formatted;
         } else {
           display = res;
         }
@@ -320,9 +497,10 @@ function extractCellDisplayValue(
         display = res;
         if (typeof res === 'number') {
           const rawText = typeof cell.text === 'string' ? cell.text.trim() : '';
-          if (rawText && rawText !== String(res) && !/\[object/i.test(rawText)) {
-            displayText = rawText;
-          }
+          displayText =
+            rawText && rawText !== String(res) && !/\[object/i.test(rawText)
+              ? rawText
+              : formatNumberWithExcelNumFmt(res, effectiveNumFmt);
         }
       } else if (cell.text) {
         display = cell.text;
@@ -471,15 +649,32 @@ export async function parseExcelFileToUploadedDocument(
             const zFmt = typeof wsCell.z === 'string' && wsCell.z !== 'General' ? wsCell.z : undefined;
             if (wsCell.v instanceof Date) {
               targetCell.value = normalizeSheetJsDateToUtc(wsCell.v);
+              targetCell.numFmt = zFmt || 'dd/mm/yyyy';
             } else if (wsCell.t === 'n' && typeof wsCell.v === 'number' && zFmt && isExcelDateNumFmt(zFmt)) {
               targetCell.value = excelSerialToUtcDate(wsCell.v, isLegacy1904);
+              targetCell.numFmt = zFmt;
             } else if (wsCell.f) {
               targetCell.value = { formula: String(wsCell.f), result: wsCell.v ?? undefined };
+              if (zFmt) targetCell.numFmt = zFmt;
             } else {
               targetCell.value = wsCell.v ?? wsCell.w ?? '';
+              if (zFmt) targetCell.numFmt = zFmt;
             }
-            if (zFmt) targetCell.numFmt = zFmt;
           }
+        }
+        if (Array.isArray(wsLegacy['!cols'])) {
+          wsLegacy['!cols'].forEach((cInfo: any, cIdx: number) => {
+            if (cInfo && typeof cInfo.wch === 'number' && cInfo.wch > 0) {
+              wsNew.getColumn(cIdx + 1).width = Math.max(8, cInfo.wch + 2);
+            }
+          });
+        }
+        if (Array.isArray(wsLegacy['!rows'])) {
+          wsLegacy['!rows'].forEach((rInfo: any, rIdx: number) => {
+            if (rInfo && typeof rInfo.hpt === 'number' && rInfo.hpt > 0) {
+              wsNew.getRow(rIdx + 1).height = Math.max(15, rInfo.hpt);
+            }
+          });
         }
         if (Array.isArray(wsLegacy['!merges'])) {
           for (const m of wsLegacy['!merges']) {
@@ -681,8 +876,16 @@ export async function parseExcelFileToUploadedDocument(
           if (bl) { styleInfo.borderLeft = bl; hasStyle = true; }
         }
 
-        if (cell.numFmt && cell.numFmt !== 'General') {
-          styleInfo.numFmt = String(cell.numFmt);
+        const effectiveCellNumFmt =
+          (cell.numFmt && cell.numFmt !== 'General' ? String(cell.numFmt) : '') ||
+          (rowFallbackFmt && rowFallbackFmt !== 'General' ? String(rowFallbackFmt) : '') ||
+          (colFallbackFmt && colFallbackFmt !== 'General' ? String(colFallbackFmt) : '');
+
+        if (effectiveCellNumFmt) {
+          styleInfo.numFmt = effectiveCellNumFmt;
+          hasStyle = true;
+        } else if (cell.value instanceof Date) {
+          styleInfo.numFmt = 'dd/mm/yyyy';
           hasStyle = true;
         }
 
@@ -802,15 +1005,29 @@ const EXTENSION_MIME_MAP: Record<string, string> = {
   webp: 'image/webp',
   gif: 'image/gif',
   bmp: 'image/bmp',
+  svg: 'image/svg+xml',
   txt: 'text/plain;charset=utf-8',
+  md: 'text/markdown;charset=utf-8',
+  markdown: 'text/markdown;charset=utf-8',
+  xml: 'application/xml;charset=utf-8',
+  log: 'text/plain;charset=utf-8',
   json: 'application/json;charset=utf-8',
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
   zip: 'application/zip'
 };
 
 export function inferMimeFromFile(fileName: string, providedMime?: string): string {
   const ext = (fileName.split('.').pop() || '').toLowerCase();
   if (ext && EXTENSION_MIME_MAP[ext]) return EXTENSION_MIME_MAP[ext];
-  if (providedMime && !/html|svg|javascript/i.test(providedMime)) return providedMime;
+  if (providedMime && !/html|javascript/i.test(providedMime)) return providedMime;
   return 'application/octet-stream';
 }
 
@@ -832,7 +1049,10 @@ export async function parseUniversalFileToUploadedDocument(
   let docType: UploadedDocument['type'] = 'otro';
   if (ext === 'pdf' || safeMime === 'application/pdf') {
     docType = 'pdf';
-  } else if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'].includes(ext) || /^image\/(png|jpeg|jpg|webp|gif|bmp)$/i.test(safeMime)) {
+  } else if (
+    ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg'].includes(ext) ||
+    /^image\/(png|jpeg|jpg|webp|gif|bmp|svg\+xml)$/i.test(safeMime)
+  ) {
     docType = 'image';
   }
 
@@ -1003,7 +1223,7 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
             const trimmed = rawVal.trim();
             const parsedUtcDate =
               (isExcelDateNumFmt(targetNumFmt) || cell.value instanceof Date)
-                ? parseFlexibleDateToUtcDate(trimmed, targetNumFmt)
+                ? parseFlexibleDateToUtcDate(trimmed, targetNumFmt || 'dd/mm/yyyy')
                 : null;
             if (parsedUtcDate) {
               cell.value = parsedUtcDate;
@@ -1423,8 +1643,11 @@ export function createSafeDocumentBlobUrl(doc: UploadedDocument): { url: string;
   const safePreviewAllowed =
     rawMime === 'application/pdf' ||
     /^image\/(png|jpeg|jpg|webp|gif|bmp)$/i.test(rawMime) ||
+    rawMime.startsWith('video/') ||
+    rawMime.startsWith('audio/') ||
     (rawMime.startsWith('text/') && !rawMime.includes('html') && !rawMime.includes('javascript')) ||
-    rawMime.startsWith('application/json');
+    rawMime.startsWith('application/json') ||
+    rawMime.startsWith('application/xml');
   if (!safePreviewAllowed) return null;
   const bytes = base64ToUint8Array(doc.rawBase64);
   const blob = new Blob([bytes], { type: doc.mimeType || inferMimeFromFile(doc.name) });

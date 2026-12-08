@@ -88,11 +88,18 @@ export function inferDocumentTypeLabel(doc: UploadedDocument): string {
   if (doc.type === 'excel' || ['xlsx', 'xls', 'xlsm', 'xlsb', 'ods'].includes(ext)) return 'Hoja Excel (.xlsx)';
   if (doc.type === 'csv' || ext === 'csv') return 'Archivo CSV';
   if (doc.type === 'pdf' || mime === 'application/pdf' || ext === 'pdf') return 'Documento PDF';
-  if (ext === 'docx' || ext === 'doc' || mime.includes('wordprocessingml')) return 'Documento Word';
+  if (ext === 'docx' || ext === 'doc' || mime.includes('wordprocessingml') || mime === 'application/msword') return 'Documento Word';
+  if (ext === 'svg' || mime.includes('svg')) return 'Imagen SVG';
   if (doc.type === 'image' || mime.startsWith('image/') || ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'].includes(ext)) {
     return `Imagen (${(ext || 'IMG').toUpperCase()})`;
   }
-  if (['txt', 'json', 'log', 'md', 'csv', 'xml', 'sql'].includes(ext)) return `Texto (${ext.toUpperCase()})`;
+  if (mime.startsWith('video/') || ['mp4', 'webm', 'mov', 'm4v', 'ogv'].includes(ext)) {
+    return `Video (${(ext || 'VID').toUpperCase()})`;
+  }
+  if (mime.startsWith('audio/') || ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac'].includes(ext)) {
+    return `Audio (${(ext || 'AUD').toUpperCase()})`;
+  }
+  if (['txt', 'json', 'log', 'md', 'markdown', 'xml', 'sql', 'yml', 'yaml'].includes(ext)) return `Texto (${ext.toUpperCase()})`;
   return ext ? `Archivo ${ext.toUpperCase()}` : 'Archivo';
 }
 
@@ -105,7 +112,10 @@ export function inferDocumentDefaultCategory(doc: UploadedDocument): string {
   }
   if (doc.type === 'pdf' || mime === 'application/pdf' || ext === 'pdf') return 'Manuales / PDF';
   if (ext === 'docx' || ext === 'doc') return 'Documentos Word';
-  if (doc.type === 'image' || mime.startsWith('image/')) return 'Imágenes / Planos';
+  if (doc.type === 'image' || mime.startsWith('image/') || ext === 'svg') return 'Imágenes / Planos';
+  if (mime.startsWith('video/') || mime.startsWith('audio/') || ['mp4', 'webm', 'mov', 'm4v', 'mp3', 'wav', 'ogg', 'm4a', 'aac'].includes(ext)) {
+    return 'Multimedia';
+  }
   return 'General';
 }
 

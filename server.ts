@@ -4413,8 +4413,56 @@ app.get("/api/uploaded-documents/:id", async (req, res) => {
   }
   res.json(normalized);
 });
-app.get("/api/uploaded-documents/:id/download", async (req, res) => {
-  const { id } = req.params;
+const SERVER_EXTENSION_MIME_MAP: Record<string, string> = {
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  xls: 'application/vnd.ms-excel',
+  csv: 'text/csv;charset=utf-8',
+  pdf: 'application/pdf',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  bmp: 'image/bmp',
+  svg: 'image/svg+xml',
+  txt: 'text/plain;charset=utf-8',
+  md: 'text/markdown;charset=utf-8',
+  markdown: 'text/markdown;charset=utf-8',
+  xml: 'application/xml;charset=utf-8',
+  log: 'text/plain;charset=utf-8',
+  json: 'application/json;charset=utf-8',
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  zip: 'application/zip'
+};
+
+async function resolveStoredDocumentBinary(id: string): Promise<{
+  ok: boolean;
+  status: number;
+  error?: string;
+  doc?: any;
+  buffer?: Buffer;
+  fileName?: string;
+  rawMime?: string;
+  ext?: string;
+}> {
+  if (!id || typeof id !== 'string' || id.length > 160) {
+    return { ok: false, status: 400, error: "Invalid document id" };
+  }
+  if (await isIdDeletedInServer(id)) {
+    return { ok: false, status: 410, error: "Deleted" };
+  }
   const store = getCachedData();
   let doc: any = null;
   if (pgPool) {
@@ -4425,8 +4473,8 @@ app.get("/api/uploaded-documents/:id/download", async (req, res) => {
   if (!doc && Array.isArray(store.uploadedDocuments)) {
     doc = store.uploadedDocuments.find((d: any) => d && d.id === id);
   }
-  if (!doc) return res.status(404).json({ error: "Document not found" });
-  if (!doc.rawBase64) return res.status(404).json({ error: "Original binary not stored for this document" });
+  if (!doc) return { ok: false, status: 404, error: "Document not found" };
+  if (!doc.rawBase64) return { ok: false, status: 404, error: "Original binary not stored for this document" };
 
   const cleanBase64 = String(doc.rawBase64).includes(',') ? String(doc.rawBase64).split(',')[1] : String(doc.rawBase64);
   const buffer = Buffer.from(cleanBase64, 'base64');
@@ -4440,13 +4488,25 @@ app.get("/api/uploaded-documents/:id/download", async (req, res) => {
         ? '.xlsx'
         : '';
   const fileName = hasExt ? rawName : `${rawName}${fallbackExt}`;
-  const rawMime = typeof doc.mimeType === 'string' && doc.mimeType
+  const ext = (String(doc.originalExtension || fileName.split('.').pop() || '')).toLowerCase().replace(/^\./, '');
+  const mappedMime = ext ? SERVER_EXTENSION_MIME_MAP[ext] : '';
+  const rawMime = typeof doc.mimeType === 'string' && doc.mimeType && doc.mimeType !== 'application/octet-stream'
     ? doc.mimeType
-    : doc.type === 'pdf'
+    : mappedMime || (doc.type === 'pdf'
       ? 'application/pdf'
       : (doc.type === 'excel' || doc.type === 'csv')
         ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-        : 'application/octet-stream';
+        : 'application/octet-stream');
+
+  return { ok: true, status: 200, doc, buffer, fileName, rawMime, ext };
+}
+
+app.get("/api/uploaded-documents/:id/download", async (req, res) => {
+  const resolved = await resolveStoredDocumentBinary(req.params.id);
+  if (!resolved.ok || !resolved.buffer) {
+    return res.status(resolved.status).json({ error: resolved.error || "Document error" });
+  }
+  const { buffer, fileName, rawMime } = resolved;
   // Prevent browser active content execution on downloads of untrusted HTML/SVG
   const safeMime = /html|svg|javascript|ecmascript/i.test(rawMime)
     ? 'application/octet-stream'
@@ -4456,6 +4516,56 @@ app.get("/api/uploaded-documents/:id/download", async (req, res) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Content-Type", safeMime);
   res.setHeader("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`);
+  res.send(buffer);
+});
+
+app.get("/api/uploaded-documents/:id/view", async (req, res) => {
+  const resolved = await resolveStoredDocumentBinary(req.params.id);
+  if (!resolved.ok || !resolved.buffer) {
+    return res.status(resolved.status).json({ error: resolved.error || "Document error" });
+  }
+  const { buffer, fileName, rawMime, ext } = resolved;
+  const isUntrustedHtmlOrScript = /html|javascript|ecmascript/i.test(rawMime);
+  const isSvg = ext === 'svg' || /svg/i.test(rawMime);
+  const safeInlineMime = isUntrustedHtmlOrScript
+    ? 'text/plain; charset=utf-8'
+    : rawMime;
+
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Accept-Ranges", "bytes");
+  if (isUntrustedHtmlOrScript || isSvg) {
+    res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline';");
+  }
+  res.setHeader("Content-Type", safeInlineMime);
+  res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(fileName)}`);
+
+  const total = buffer.length;
+  const rangeHeader = req.headers.range;
+  if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=') && total > 0) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+    if (!match) {
+      res.setHeader("Content-Range", `bytes */${total}`);
+      return res.status(416).end();
+    }
+    const start = match[1] ? Number(match[1]) : Math.max(0, total - Number(match[2] || 0));
+    const end = match[1] && match[2]
+      ? Math.min(total - 1, Number(match[2]))
+      : match[1]
+        ? total - 1
+        : total - 1;
+    if (isNaN(start) || isNaN(end) || start < 0 || start >= total || end < start) {
+      res.setHeader("Content-Range", `bytes */${total}`);
+      return res.status(416).end();
+    }
+    const chunk = buffer.subarray(start, end + 1);
+    res.status(206);
+    res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
+    res.setHeader("Content-Length", String(chunk.length));
+    return res.end(chunk);
+  }
+
+  res.setHeader("Content-Length", String(total));
   res.send(buffer);
 });
 const handleUpsertUploadedDocument = async (req: express.Request, res: express.Response) => {

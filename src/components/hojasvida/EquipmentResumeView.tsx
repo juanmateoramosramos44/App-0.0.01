@@ -468,6 +468,7 @@ export const EquipmentResumeView: React.FC = () => {
                               </td>
                               {parsedUploadedDocs[0].sheets[0].headers.slice(0, 8).map((_, cIdx) => {
                                 const st = parsedUploadedDocs[0].sheets[0].cellStyles?.[`${rIdx}-${cIdx}`];
+                                const disp = parsedUploadedDocs[0].sheets[0].cellDisplayValues?.[`${rIdx}-${cIdx}`];
                                 return (
                                   <td
                                     key={cIdx}
@@ -479,7 +480,7 @@ export const EquipmentResumeView: React.FC = () => {
                                     }}
                                     className="px-2.5 py-1 border-r border-slate-200 truncate max-w-[160px]"
                                   >
-                                    {String(row[cIdx] ?? '')}
+                                    {disp !== undefined && disp !== '' ? disp : String(row[cIdx] ?? '')}
                                   </td>
                                 );
                               })}

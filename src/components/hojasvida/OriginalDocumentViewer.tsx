@@ -49,14 +49,22 @@ import {
   Layers,
   ArrowUp,
   ArrowDown,
-  Save
+  Save,
+  Download,
+  ZoomIn,
+  ZoomOut,
+  RotateCcw,
+  Film,
+  Music
 } from 'lucide-react';
 import { UploadedDocument, DocumentFolder, UploadedDocumentSheet } from '../../types';
 import {
   openDocumentInComputerExcel,
   rebuildWorkbookBase64FromDocOffThread,
-  createSafeDocumentBlobUrl
+  createSafeDocumentBlobUrl,
+  formatNumberWithExcelNumFmt
 } from '../../utils/excelEngine';
+import { PdfCanvasViewer } from './PdfCanvasViewer';
 import {
   uploadedDocToFortuneSheets,
   fortuneSheetsToUploadedSheets
@@ -111,7 +119,9 @@ const formatFileSize = (bytes?: number): string => {
 
 type SaveBadgeStatus = 'idle' | 'saving' | 'saved' | 'error';
 
-const getDocVisualType = (doc: UploadedDocument): 'spreadsheet' | 'pdf' | 'image' | 'word' | 'text' | 'other' => {
+type DocVisualType = 'spreadsheet' | 'pdf' | 'image' | 'svg' | 'word' | 'text' | 'video' | 'audio' | 'other';
+
+const getDocVisualType = (doc: UploadedDocument): DocVisualType => {
   const mime = (doc.mimeType || '').toLowerCase();
   const ext = (doc.originalExtension || doc.name.split('.').pop() || '').toLowerCase();
   if (doc.type === 'excel' || doc.type === 'csv' || ['xlsx', 'xls', 'csv', 'xlsm', 'xlsb', 'ods'].includes(ext)) {
@@ -120,18 +130,30 @@ const getDocVisualType = (doc: UploadedDocument): 'spreadsheet' | 'pdf' | 'image
   if (doc.type === 'pdf' || mime === 'application/pdf' || ext === 'pdf') {
     return 'pdf';
   }
-  if (doc.type === 'image' || (mime.startsWith('image/') && !mime.includes('svg')) || ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'].includes(ext)) {
+  if (ext === 'svg' || mime.includes('svg')) {
+    return 'svg';
+  }
+  if (doc.type === 'image' || mime.startsWith('image/') || ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'].includes(ext)) {
     return 'image';
+  }
+  if (['mp4', 'webm', 'mov', 'm4v', 'ogv'].includes(ext) || mime.startsWith('video/')) {
+    return 'video';
+  }
+  if (['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac'].includes(ext) || mime.startsWith('audio/')) {
+    return 'audio';
   }
   if (
     ext === 'docx' ||
-    mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    ext === 'doc' ||
+    mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+    mime === 'application/msword'
   ) {
     return 'word';
   }
   if (
     ['txt', 'json', 'log', 'md', 'markdown', 'xml', 'ini', 'yaml', 'yml', 'conf', 'sql', 'js', 'ts', 'css', 'env'].includes(ext) ||
     mime === 'application/json' ||
+    mime === 'application/xml' ||
     (mime.startsWith('text/') && !mime.includes('html') && !mime.includes('svg'))
   ) {
     return 'text';
@@ -177,6 +199,11 @@ const isRealSheetMutationOp = (op: Op): boolean => {
     rootKey === 'data' ||
     rootKey === 'celldata' ||
     rootKey === 'config' ||
+    rootKey === 'images' ||
+    rootKey === 'defaultRowHeight' ||
+    rootKey === 'defaultColWidth' ||
+    rootKey === 'row' ||
+    rootKey === 'column' ||
     rootKey === 'name' ||
     rootKey === 'frozen' ||
     rootKey === 'showGridLines' ||
@@ -366,10 +393,16 @@ const PrintableDocumentOverlay: React.FC<{ payload: PrintPayload | null }> = Rea
                               const st = sheet.cellStyles?.[key];
                               const disp = sheet.cellDisplayValues?.[key];
                               const rawVal = Array.isArray(row) ? row[cIdx] : '';
+                              const numFmtDisp =
+                                typeof rawVal === 'number' && st?.numFmt
+                                  ? formatNumberWithExcelNumFmt(rawVal, st.numFmt)
+                                  : undefined;
                               const text =
                                 disp !== undefined && disp !== ''
                                   ? disp
-                                  : (rawVal !== null && rawVal !== undefined ? String(rawVal) : '');
+                                  : numFmtDisp !== undefined
+                                    ? numFmtDisp
+                                    : (rawVal !== null && rawVal !== undefined ? String(rawVal) : '');
                               const colW = sheet.colWidths?.[cIdx];
                               const defaultBorder = showGrid ? '1px solid #cbd5e1' : 'none';
                               const cellStyle: React.CSSProperties = {
@@ -507,8 +540,13 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   const [workbookSessionKey, setWorkbookSessionKey] = useState<string>('');
   const [workbookSeedSheets, setWorkbookSeedSheets] = useState<FortuneSheet[]>([]);
   const [docxHtml, setDocxHtml] = useState<string>('');
+  const [isLegacyBinaryDoc, setIsLegacyBinaryDoc] = useState<boolean>(false);
+  const [svgSanitizedHtml, setSvgSanitizedHtml] = useState<string>('');
   const [textPreviewContent, setTextPreviewContent] = useState<string>('');
   const [isDecodingPreview, setIsDecodingPreview] = useState<boolean>(false);
+  const [mediaZoom, setMediaZoom] = useState<number>(1);
+  const pinchStartDistRef = useRef<number | null>(null);
+  const pinchStartZoomRef = useRef<number>(1);
   const [printPayload, setPrintPayload] = useState<PrintPayload | null>(null);
 
   // Windows Explorer state: 8 visual modes, Sort (10+ criteria + native insertion), Group By, Details & Preview panes
@@ -579,11 +617,19 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   const [metaTitleInput, setMetaTitleInput] = useState('');
 
   useEffect(() => {
-    const handleOutside = (e: MouseEvent) => {
-      if (viewMenuRef.current && !viewMenuRef.current.contains(e.target as Node)) {
+    const handleOutside = (e: Event) => {
+      const target = e.target as Node | null;
+      const path = typeof (e as any).composedPath === 'function' ? ((e as any).composedPath() as EventTarget[]) : [];
+      const insideView =
+        viewMenuRef.current &&
+        ((target && viewMenuRef.current.contains(target)) || path.includes(viewMenuRef.current));
+      const insideSort =
+        sortMenuRef.current &&
+        ((target && sortMenuRef.current.contains(target)) || path.includes(sortMenuRef.current));
+      if (!insideView) {
         setIsViewMenuOpen(false);
       }
-      if (sortMenuRef.current && !sortMenuRef.current.contains(e.target as Node)) {
+      if (!insideSort) {
         setIsSortMenuOpen(false);
       }
     };
@@ -593,10 +639,14 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         setIsSortMenuOpen(false);
       }
     };
+    document.addEventListener('pointerdown', handleOutside);
     document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside, { passive: true });
     document.addEventListener('keydown', handleEsc);
     return () => {
+      document.removeEventListener('pointerdown', handleOutside);
       document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
       document.removeEventListener('keydown', handleEsc);
     };
   }, []);
@@ -619,15 +669,18 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       try { localStorage.setItem(WIN_SORT_FIELD_KEY, field); } catch {}
       return field;
     });
+    setIsSortMenuOpen(false);
   }, []);
 
   const handleSetSortDirection = useCallback((dir: ExplorerSortDirection) => {
     setSortDirection(dir);
+    setIsSortMenuOpen(false);
     try { localStorage.setItem(WIN_SORT_DIR_KEY, dir); } catch {}
   }, []);
 
   const handleSetGroupBy = useCallback((grp: ExplorerGroupField) => {
     setGroupBy(grp);
+    setIsSortMenuOpen(false);
     try { localStorage.setItem(WIN_GROUP_FIELD_KEY, grp); } catch {}
   }, []);
 
@@ -637,6 +690,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       try { localStorage.setItem(WIN_DETAILS_PANE_KEY, String(next)); } catch {}
       return next;
     });
+    setIsViewMenuOpen(false);
   }, []);
 
   const togglePreviewPane = useCallback(() => {
@@ -645,6 +699,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       try { localStorage.setItem(WIN_PREVIEW_PANE_KEY, String(next)); } catch {}
       return next;
     });
+    setIsViewMenuOpen(false);
   }, []);
 
   // Auto-Centrar texto toggle (persistido por preferencia local)
@@ -1259,15 +1314,24 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     [currentDoc]
   );
 
-  // Decode Word (.docx) and Text/JSON/Log inline previews when selected
+  // Decode Word (.docx/.doc), SVG, and Text/JSON/Markdown/Log inline previews when selected
   useEffect(() => {
     let cancelled = false;
     setDocxHtml('');
+    setIsLegacyBinaryDoc(false);
+    setSvgSanitizedHtml('');
     setTextPreviewContent('');
     setIsDecodingPreview(false);
+    setMediaZoom(1);
 
     if (!currentDoc || !currentDoc.rawBase64) return;
+    const ext = (currentDoc.originalExtension || currentDoc.name.split('.').pop() || '').toLowerCase();
+
     if (currentVisualType === 'word') {
+      if (ext === 'doc' && currentDoc.mimeType !== 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+        setIsLegacyBinaryDoc(true);
+        return;
+      }
       setIsDecodingPreview(true);
       try {
         const buffer = base64ToArrayBufferSafe(currentDoc.rawBase64);
@@ -1288,11 +1352,30 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       } catch {
         setIsDecodingPreview(false);
       }
+    } else if (currentVisualType === 'svg') {
+      try {
+        const buffer = base64ToArrayBufferSafe(currentDoc.rawBase64);
+        const decoded = new TextDecoder('utf-8').decode(new Uint8Array(buffer));
+        const cleanSvg = DOMPurify.sanitize(decoded, {
+          USE_PROFILES: { svg: true, svgFilters: true }
+        });
+        setSvgSanitizedHtml(cleanSvg);
+      } catch {
+        setSvgSanitizedHtml('');
+      }
     } else if (currentVisualType === 'text') {
       try {
         const buffer = base64ToArrayBufferSafe(currentDoc.rawBase64);
         const decoded = new TextDecoder('utf-8').decode(new Uint8Array(buffer));
-        setTextPreviewContent(decoded);
+        if (ext === 'json' || (currentDoc.mimeType || '').includes('json')) {
+          try {
+            setTextPreviewContent(JSON.stringify(JSON.parse(decoded), null, 2));
+          } catch {
+            setTextPreviewContent(decoded);
+          }
+        } else {
+          setTextPreviewContent(decoded);
+        }
       } catch {
         setTextPreviewContent('');
       }
@@ -1302,15 +1385,25 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     };
   }, [currentDoc, currentVisualType]);
 
-  // Safe Blob URL for inline PDF / Image preview (with proper cleanup)
+  // Safe Blob URL for inline PDF / Image / Video / Audio preview (with proper cleanup)
   const previewBlobInfo = useMemo(() => {
-    if (!currentDoc || (currentVisualType !== 'pdf' && currentVisualType !== 'image')) {
+    if (
+      !currentDoc ||
+      (currentVisualType !== 'pdf' &&
+        currentVisualType !== 'image' &&
+        currentVisualType !== 'video' &&
+        currentVisualType !== 'audio')
+    ) {
       return null;
     }
     return createSafeDocumentBlobUrl(currentDoc);
   }, [currentDoc, currentVisualType]);
 
   const previewBlobUrl = previewBlobInfo?.url || null;
+  const inlineDocumentViewUrl = useMemo(() => {
+    if (!currentDoc?.id) return null;
+    return `/api/uploaded-documents/${encodeURIComponent(currentDoc.id)}/view`;
+  }, [currentDoc?.id]);
 
   useEffect(() => {
     return () => {
@@ -1578,13 +1671,13 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       return;
     }
 
-    if (vType === 'image' && previewBlobUrl) {
-      setPrintPayload({ kind: 'image', title: currentDoc.name, src: previewBlobUrl });
+    if (vType === 'image' && (previewBlobUrl || inlineDocumentViewUrl)) {
+      setPrintPayload({ kind: 'image', title: currentDoc.name, src: previewBlobUrl || inlineDocumentViewUrl || '' });
       return;
     }
 
-    notify('Usa "Abrir / Descargar Archivo" para imprimir este formato binario especial.');
-  }, [currentDoc, previewBlobUrl, docxHtml, textPreviewContent, captureLiveWorkbookSnapshot, notify]);
+    notify('Usa "Descargar" para imprimir o abrir este formato especial.');
+  }, [currentDoc, previewBlobUrl, inlineDocumentViewUrl, docxHtml, textPreviewContent, captureLiveWorkbookSnapshot, notify]);
 
   useEffect(() => {
     if (!printPayload) return;
@@ -1810,7 +1903,16 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                 </button>
 
                 {isSortMenuOpen && (
-                  <div className="absolute right-0 mt-1.5 w-72 bg-white rounded-2xl border border-slate-200 shadow-2xl z-[120] p-1.5 text-xs text-slate-800 max-h-[75vh] overflow-y-auto">
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onTouchStart={(e) => e.stopPropagation()}
+                    onTouchMove={(e) => e.stopPropagation()}
+                    onWheel={(e) => e.stopPropagation()}
+                    onScroll={(e) => e.stopPropagation()}
+                    className="absolute right-0 mt-1.5 w-72 max-w-[calc(100vw-2rem)] bg-white rounded-2xl border border-slate-200 shadow-2xl z-[120] p-1.5 text-xs text-slate-800 max-h-[60vh] overflow-y-auto overscroll-contain touch-pan-y"
+                  >
                     <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
                       Criterio de ordenamiento
                     </div>
@@ -1961,7 +2063,16 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                 </button>
 
                 {isViewMenuOpen && (
-                  <div className="absolute right-0 mt-1.5 w-64 bg-white rounded-2xl border border-slate-200 shadow-2xl z-[120] p-1.5 text-xs text-slate-800">
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onTouchStart={(e) => e.stopPropagation()}
+                    onTouchMove={(e) => e.stopPropagation()}
+                    onWheel={(e) => e.stopPropagation()}
+                    onScroll={(e) => e.stopPropagation()}
+                    className="absolute right-0 mt-1.5 w-64 max-w-[calc(100vw-2rem)] bg-white rounded-2xl border border-slate-200 shadow-2xl z-[120] p-1.5 text-xs text-slate-800 max-h-[60vh] overflow-y-auto overscroll-contain touch-pan-y"
+                  >
                     <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
                       Diseño de archivos y carpetas
                     </div>
@@ -2118,17 +2229,25 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                           ? 'bg-rose-100 text-rose-700 border-rose-200'
                           : vType === 'word'
                             ? 'bg-blue-100 text-blue-700 border-blue-200'
-                            : vType === 'image'
+                            : vType === 'image' || vType === 'svg'
                               ? 'bg-purple-100 text-purple-700 border-purple-200'
-                              : 'bg-slate-100 text-slate-700 border-slate-200';
+                              : vType === 'video'
+                                ? 'bg-amber-100 text-amber-700 border-amber-200'
+                                : vType === 'audio'
+                                  ? 'bg-cyan-100 text-cyan-700 border-cyan-200'
+                                  : 'bg-slate-100 text-slate-700 border-slate-200';
                     const IconC =
                       vType === 'spreadsheet'
                         ? FileSpreadsheet
-                        : vType === 'image'
+                        : vType === 'image' || vType === 'svg'
                           ? ImageIcon
-                          : vType === 'pdf' || vType === 'word' || vType === 'text'
-                            ? FileText
-                            : FileIcon;
+                          : vType === 'video'
+                            ? Film
+                            : vType === 'audio'
+                              ? Music
+                              : vType === 'pdf' || vType === 'word' || vType === 'text'
+                                ? FileText
+                                : FileIcon;
                     return (
                       <div className={`${boxSize} ${fileColor} border flex items-center justify-center shrink-0`}>
                         <IconC className={iconSize} />
@@ -2232,7 +2351,6 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                       );
                     }
 
-                    const vType = getDocVisualType(entry.doc);
                     return (
                       <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
                         {(showDetailsPane || showPreviewPane) && (
@@ -2241,17 +2359,17 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                             onClick={() => openEntry(entry)}
                             className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer"
                           >
-                            Editar
+                            Ver
                           </button>
                         )}
                         <button
                           type="button"
                           onClick={() => handleOpenInComputerExcel(entry.doc)}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                          title="Abrir en computador con formato original"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 hover:bg-emerald-50 text-slate-700 hover:text-emerald-800 border border-slate-200 hover:border-emerald-300 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                          title="Descargar copia al dispositivo"
                         >
-                          <ExternalLink className="w-3 h-3" />
-                          {!compact && <span>{vType === 'spreadsheet' ? 'Excel' : 'PC'}</span>}
+                          <Download className="w-3 h-3" />
+                          {!compact && <span>Descargar</span>}
                         </button>
                         {!compact && onMoveDocument && folders.length > 0 && (
                           <select
@@ -2963,236 +3081,411 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         </div>
       )}
 
-      {/* Main High-Fidelity Document Studio / Viewer Modal */}
+      {/* Main High-Fidelity Universal Integrated Document Studio / Viewer Modal */}
       {isViewerModalOpen && currentDoc && (
         <div
           onClick={() => { void handleCloseViewerModal(); }}
-          className="fixed inset-0 z-[2150] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-2 sm:p-5"
+          className="fixed inset-0 z-[2150] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-1.5 sm:p-4"
         >
           <div
             onClick={(e) => e.stopPropagation()}
             className={`bg-white border border-slate-200 shadow-2xl overflow-hidden flex flex-col ${
               isFullscreen
                 ? 'w-full h-full rounded-none sm:rounded-2xl'
-                : 'w-full max-w-7xl max-h-[92vh] rounded-2xl'
+                : 'w-full max-w-7xl max-h-[94vh] rounded-2xl'
             }`}
           >
-            {/* Document Header Bar */}
-            <div className="p-3.5 sm:p-4 border-b border-slate-200 bg-slate-50/70 flex flex-col xl:flex-row xl:items-center justify-between gap-3 shrink-0">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h4 className="text-sm font-bold text-slate-900 truncate">{currentDoc.name}</h4>
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
-                  <Database className="w-3 h-3" />
-                  <span>PostgreSQL</span>
-                </span>
-
-                {/* Indicador local discreto desacoplado: Guardando... -> ✅ Guardado -> desaparece */}
-                <SaveStatusBadge subscribe={subscribeSaveStatus} initialStatus={saveStatusRef.current} />
-              </div>
-
-              <div className="flex items-center gap-2.5 text-[11px] text-slate-500 mt-1 flex-wrap tabular-nums">
-                <span className="flex items-center gap-1">
-                  <User className="w-3 h-3 text-slate-400" />
-                  <span>Por <strong>{currentDoc.uploadedBy}</strong></span>
-                </span>
-                <span>•</span>
-                {currentVisualType === 'spreadsheet' ? (
-                  <>
-                    <span>{currentDoc.sheets?.length || 1} {(currentDoc.sheets?.length || 1) === 1 ? 'Hoja' : 'Hojas'}</span>
-                    <span>•</span>
-                    <span>{currentDoc.totalRows || 0} Filas</span>
-                    <span>•</span>
-                    <span>Autoguardado activo</span>
-                  </>
-                ) : (
-                  <>
-                    <span>{(currentDoc.originalExtension || currentDoc.type || 'Archivo').toUpperCase()}</span>
-                    <span>•</span>
-                    <span>{formatFileSize(currentDoc.sizeBytes)}</span>
-                  </>
-                )}
-              </div>
-            </div>
-
-            {/* Document Actions */}
-            <div className="flex items-center gap-2 flex-wrap no-print">
-              {currentVisualType === 'spreadsheet' && (
+            {/* Fixed Sticky Viewer Header Bar */}
+            <div className="p-3 sm:p-4 border-b border-slate-200 bg-slate-50/95 backdrop-blur-sm flex flex-col xl:flex-row xl:items-center justify-between gap-2.5 shrink-0 sticky top-0 z-20">
+              <div className="min-w-0 flex items-start sm:items-center gap-2.5">
                 <button
                   type="button"
-                  role="switch"
-                  aria-checked={autoCenterEnabled}
-                  onClick={toggleAutoCenter}
-                  title="Cuando está activo, todo texto nuevo que escribas o pegues se centrará automáticamente"
-                  className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    autoCenterEnabled
-                      ? 'bg-emerald-50 border-emerald-400 text-emerald-800'
-                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                  }`}
+                  onClick={() => { void handleCloseViewerModal(); }}
+                  title="Volver a la carpeta sin perder la posición"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 text-xs font-bold cursor-pointer shrink-0 transition-colors"
                 >
-                  <AlignCenter className={`w-3.5 h-3.5 ${autoCenterEnabled ? 'text-emerald-600' : 'text-slate-500'}`} />
-                  <span>Auto-centrar texto</span>
-                  <span
-                    className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
-                      autoCenterEnabled ? 'bg-emerald-600' : 'bg-slate-300'
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Volver</span>
+                </button>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h4 className="text-sm font-bold text-slate-900 truncate max-w-[60vw] sm:max-w-md">{currentDoc.name}</h4>
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                      <Database className="w-3 h-3" />
+                      <span>PostgreSQL</span>
+                    </span>
+                    <SaveStatusBadge subscribe={subscribeSaveStatus} initialStatus={saveStatusRef.current} />
+                  </div>
+
+                  <div className="flex items-center gap-2 text-[11px] text-slate-500 mt-0.5 flex-wrap tabular-nums">
+                    <span className="flex items-center gap-1">
+                      <User className="w-3 h-3 text-slate-400" />
+                      <span>Por <strong>{currentDoc.uploadedBy}</strong></span>
+                    </span>
+                    <span>•</span>
+                    {currentVisualType === 'spreadsheet' ? (
+                      <>
+                        <span>{currentDoc.sheets?.length || 1} {(currentDoc.sheets?.length || 1) === 1 ? 'Hoja' : 'Hojas'}</span>
+                        <span>•</span>
+                        <span>{currentDoc.totalRows || 0} Filas</span>
+                        <span>•</span>
+                        <span>Autoguardado activo</span>
+                      </>
+                    ) : (
+                      <>
+                        <span>{(currentDoc.originalExtension || currentDoc.type || 'Archivo').toUpperCase()}</span>
+                        <span>•</span>
+                        <span>{formatFileSize(currentDoc.sizeBytes)}</span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Document Controls + Explicit Manual Download Button */}
+              <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap no-print">
+                {currentVisualType === 'spreadsheet' && (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoCenterEnabled}
+                    onClick={toggleAutoCenter}
+                    title="Cuando está activo, todo texto nuevo que escribas o pegues se centrará automáticamente"
+                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      autoCenterEnabled
+                        ? 'bg-emerald-50 border-emerald-400 text-emerald-800'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
                     }`}
                   >
+                    <AlignCenter className={`w-3.5 h-3.5 ${autoCenterEnabled ? 'text-emerald-600' : 'text-slate-500'}`} />
+                    <span>Auto-centrar</span>
                     <span
-                      className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
-                        autoCenterEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
+                      className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+                        autoCenterEnabled ? 'bg-emerald-600' : 'bg-slate-300'
                       }`}
-                    />
-                  </span>
-                </button>
-              )}
+                    >
+                      <span
+                        className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
+                          autoCenterEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
+                        }`}
+                      />
+                    </span>
+                  </button>
+                )}
 
-              {currentVisualType !== 'other' && (
+                {(currentVisualType === 'image' ||
+                  currentVisualType === 'svg' ||
+                  currentVisualType === 'word' ||
+                  currentVisualType === 'text') && (
+                  <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white overflow-hidden shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setMediaZoom((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))))}
+                      className="px-2 py-1.5 hover:bg-slate-100 text-slate-700 cursor-pointer"
+                      title="Alejar zoom"
+                    >
+                      <ZoomOut className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMediaZoom(1)}
+                      className="px-2 py-1.5 text-[11px] font-bold text-slate-800 hover:bg-slate-100 border-x border-slate-200 tabular-nums cursor-pointer"
+                      title="Restablecer zoom al 100%"
+                    >
+                      {Math.round(mediaZoom * 100)}%
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMediaZoom((z) => Math.min(3, Number((z + 0.15).toFixed(2))))}
+                      className="px-2 py-1.5 hover:bg-slate-100 text-slate-700 cursor-pointer"
+                      title="Acercar zoom"
+                    >
+                      <ZoomIn className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {currentVisualType !== 'other' &&
+                  currentVisualType !== 'video' &&
+                  currentVisualType !== 'audio' &&
+                  currentVisualType !== 'pdf' && (
+                  <button
+                    type="button"
+                    onClick={handlePrintDocument}
+                    title="Imprimir documento conservando formato limpio"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Printer className="w-3.5 h-3.5 text-slate-600" />
+                    <span>Imprimir</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={handlePrintDocument}
-                  title="Imprimir documento conservando formato limpio"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  onClick={() => handleOpenInComputerExcel(currentDoc)}
+                  title="Descargar archivo original manualmente al dispositivo"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <Printer className="w-3.5 h-3.5 text-slate-600" />
-                  <span>Imprimir</span>
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Descargar</span>
                 </button>
-              )}
 
-              <button
-                type="button"
-                onClick={() => handleOpenInComputerExcel(currentDoc)}
-                title="Abrir archivo original idéntico en el computador"
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                <span>{currentVisualType === 'spreadsheet' ? 'Abrir en Excel (PC)' : 'Abrir / Descargar Archivo'}</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setIsFullscreen(!isFullscreen)}
+                  title={isFullscreen ? 'Salir de pantalla completa' : 'Pantalla completa'}
+                  className="p-1.5 rounded-lg text-slate-600 hover:bg-slate-200/80 border border-slate-200 bg-white cursor-pointer"
+                >
+                  {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                </button>
 
-              <button
-                type="button"
-                onClick={() => setIsFullscreen(!isFullscreen)}
-                title={isFullscreen ? 'Salir de pantalla completa' : 'Pantalla completa'}
-                className="p-1.5 rounded-lg text-slate-600 hover:bg-slate-200/80 border border-slate-200 bg-white cursor-pointer"
-              >
-                {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => { void handleCloseViewerModal(); }}
-                title="Cerrar visor interno"
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-slate-700 hover:text-rose-700 hover:bg-rose-50 border border-slate-200 hover:border-rose-200 bg-white text-xs font-bold cursor-pointer transition-colors"
-              >
-                <X className="w-4 h-4" />
-                <span className="hidden sm:inline">Cerrar</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Interactive Renderer by File Type */}
-          {currentVisualType === 'spreadsheet' ? (
-            <div
-              ref={editorContainerRef}
-              onInputCapture={handleEditorInputCapture}
-              onBlurCapture={handleEditorBlurCapture}
-              className={`w-full relative z-0 isolate overflow-hidden bg-white excel-precision-scroll ${
-                isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[460px]'
-              }`}
-            >
-              {!isHydratingDoc && workbookSessionKey && workbookSeedSheets.length > 0 ? (
-                <MemoizedFortuneWorkbook
-                  workbookRef={workbookRef}
-                  sessionKey={workbookSessionKey}
-                  seedSheets={workbookSeedSheets}
-                  hooks={workbookHooks}
-                  onOp={handleFortuneSheetOp}
-                  onChange={handleFortuneSheetChange}
-                />
-              ) : (
-                <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
-                  <Loader2 className="w-5 h-5 animate-spin text-emerald-600" />
-                  <span>{isHydratingDoc ? 'Cargando hoja de cálculo desde PostgreSQL...' : 'Cargando hoja de cálculo...'}</span>
-                </div>
-              )}
-            </div>
-          ) : currentVisualType === 'pdf' && previewBlobUrl ? (
-            <div className={`w-full bg-slate-100 excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[75vh] min-h-[480px]'}`}>
-              <object
-                data={previewBlobUrl}
-                type="application/pdf"
-                className="w-full h-full border-0"
-              >
-                <iframe
-                  ref={pdfFrameRef}
-                  src={previewBlobUrl}
-                  title={currentDoc.name}
-                  className="w-full h-full border-0"
-                />
-              </object>
-            </div>
-          ) : currentVisualType === 'image' && previewBlobUrl ? (
-            <div className={`w-full bg-slate-950/5 flex items-center justify-center p-4 overflow-auto excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[440px]'}`}>
-              <img
-                src={previewBlobUrl}
-                alt={currentDoc.name}
-                className="max-w-full max-h-full object-contain rounded-xl shadow-sm border border-slate-200 bg-white"
-              />
-            </div>
-          ) : currentVisualType === 'word' ? (
-            <div className={`w-full bg-slate-50 overflow-auto p-6 excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[460px]'}`}>
-              {isHydratingDoc || isDecodingPreview ? (
-                <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
-                  <Loader2 className="w-5 h-5 animate-spin text-emerald-600" />
-                  <span>Renderizando documento Word desde PostgreSQL...</span>
-                </div>
-              ) : docxHtml ? (
-                <div className="max-w-4xl mx-auto bg-white rounded-xl border border-slate-200 shadow-sm p-6 sm:p-10 text-slate-800 text-sm leading-relaxed space-y-3 [&_h1]:text-xl [&_h1]:font-bold [&_h2]:text-lg [&_h2]:font-bold [&_h3]:text-base [&_h3]:font-semibold [&_table]:w-full [&_table]:border-collapse [&_td]:border [&_td]:border-slate-300 [&_td]:p-2 [&_th]:border [&_th]:border-slate-300 [&_th]:bg-slate-100 [&_th]:p-2 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5">
-                  <div dangerouslySetInnerHTML={{ __html: docxHtml }} />
-                </div>
-              ) : (
-                <div className="h-full flex flex-col items-center justify-center gap-3 text-xs text-slate-500">
-                  <FileText className="w-8 h-8 text-blue-500" />
-                  <span>No se pudo generar la vista previa de este documento Word. Puedes descargarlo directamente.</span>
-                </div>
-              )}
-            </div>
-          ) : currentVisualType === 'text' ? (
-            <div className={`w-full bg-slate-900 text-slate-100 overflow-auto p-5 excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[460px]'}`}>
-              {isHydratingDoc ? (
-                <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-300">
-                  <Loader2 className="w-5 h-5 animate-spin text-emerald-400" />
-                  <span>Cargando contenido de texto desde PostgreSQL...</span>
-                </div>
-              ) : (
-                <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-slate-100">
-                  {textPreviewContent || '(Archivo vacío)'}
-                </pre>
-              )}
-            </div>
-          ) : (
-            <div className="p-10 text-center space-y-4 bg-slate-50/40">
-              <div className="w-14 h-14 rounded-2xl bg-blue-50 border border-blue-200 text-blue-600 flex items-center justify-center mx-auto">
-                <FileText className="w-7 h-7" />
+                <button
+                  type="button"
+                  onClick={() => { void handleCloseViewerModal(); }}
+                  title="Cerrar visor interno"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-slate-700 hover:text-rose-700 hover:bg-rose-50 border border-slate-200 hover:border-rose-200 bg-white text-xs font-bold cursor-pointer transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                  <span className="hidden sm:inline">Cerrar</span>
+                </button>
               </div>
-              <div className="max-w-md mx-auto space-y-1">
-                <h4 className="text-sm font-bold text-slate-900">{currentDoc.name}</h4>
-                <p className="text-xs text-slate-500">
-                  Archivo almacenado bit a bit en PostgreSQL ({currentDoc.mimeType || 'Formato binario original'} • {formatFileSize(currentDoc.sizeBytes)}).
-                </p>
-                <p className="text-xs text-slate-500">
-                  Pulsa el botón inferior para abrirlo directamente en la aplicación correspondiente de tu computador.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => handleOpenInComputerExcel(currentDoc)}
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors cursor-pointer"
-              >
-                <ExternalLink className="w-4 h-4" />
-                <span>Abrir / Descargar Archivo Original</span>
-              </button>
             </div>
-          )}
+
+            {/* Interactive Renderer by File Type (100% Inside the App, Zero Auto-Download) */}
+            {currentVisualType === 'spreadsheet' ? (
+              <div
+                ref={editorContainerRef}
+                onInputCapture={handleEditorInputCapture}
+                onBlurCapture={handleEditorBlurCapture}
+                className={`w-full relative z-0 isolate overflow-hidden bg-white excel-precision-scroll ${
+                  isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[460px]'
+                }`}
+              >
+                {!isHydratingDoc && workbookSessionKey && workbookSeedSheets.length > 0 ? (
+                  <MemoizedFortuneWorkbook
+                    workbookRef={workbookRef}
+                    sessionKey={workbookSessionKey}
+                    seedSheets={workbookSeedSheets}
+                    hooks={workbookHooks}
+                    onOp={handleFortuneSheetOp}
+                    onChange={handleFortuneSheetChange}
+                  />
+                ) : (
+                  <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
+                    <Loader2 className="w-5 h-5 animate-spin text-emerald-600" />
+                    <span>{isHydratingDoc ? 'Cargando hoja de cálculo desde PostgreSQL...' : 'Cargando hoja de cálculo...'}</span>
+                  </div>
+                )}
+              </div>
+            ) : currentVisualType === 'pdf' ? (
+              isHydratingDoc && !currentDoc.rawBase64 && !inlineDocumentViewUrl ? (
+                <div className="h-[72vh] min-h-[460px] flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
+                  <Loader2 className="w-6 h-6 animate-spin text-emerald-600" />
+                  <span>Cargando documento PDF desde PostgreSQL...</span>
+                </div>
+              ) : (
+                <PdfCanvasViewer
+                  rawBase64={currentDoc.rawBase64}
+                  viewUrl={inlineDocumentViewUrl || undefined}
+                  fileName={currentDoc.name}
+                  isFullscreen={isFullscreen}
+                  onManualDownload={() => handleOpenInComputerExcel(currentDoc)}
+                />
+              )
+            ) : currentVisualType === 'image' ? (
+              <div
+                onTouchStart={(e) => {
+                  if (e.touches.length === 2) {
+                    const dx = e.touches[0].clientX - e.touches[1].clientX;
+                    const dy = e.touches[0].clientY - e.touches[1].clientY;
+                    pinchStartDistRef.current = Math.hypot(dx, dy);
+                    pinchStartZoomRef.current = mediaZoom;
+                  }
+                }}
+                onTouchMove={(e) => {
+                  if (e.touches.length === 2 && pinchStartDistRef.current) {
+                    const dx = e.touches[0].clientX - e.touches[1].clientX;
+                    const dy = e.touches[0].clientY - e.touches[1].clientY;
+                    const dist = Math.hypot(dx, dy);
+                    const nextZoom = Math.max(0.5, Math.min(3, pinchStartZoomRef.current * (dist / pinchStartDistRef.current)));
+                    setMediaZoom(Number(nextZoom.toFixed(2)));
+                  }
+                }}
+                onTouchEnd={() => {
+                  pinchStartDistRef.current = null;
+                }}
+                className={`w-full bg-slate-900/95 flex items-center justify-center p-4 overflow-auto overscroll-contain excel-precision-scroll ${
+                  isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[440px]'
+                }`}
+              >
+                {previewBlobUrl || inlineDocumentViewUrl ? (
+                  <img
+                    src={previewBlobUrl || inlineDocumentViewUrl || ''}
+                    alt={currentDoc.name}
+                    style={{
+                      transform: `scale(${mediaZoom})`,
+                      transformOrigin: 'center center'
+                    }}
+                    className="max-w-full max-h-full object-contain rounded-xl shadow-lg bg-white transition-transform duration-150"
+                  />
+                ) : (
+                  <div className="flex flex-col items-center gap-2 text-xs text-slate-300">
+                    <Loader2 className="w-6 h-6 animate-spin text-emerald-400" />
+                    <span>Cargando imagen desde PostgreSQL...</span>
+                  </div>
+                )}
+              </div>
+            ) : currentVisualType === 'svg' ? (
+              <div
+                className={`w-full bg-slate-100 flex items-center justify-center p-6 overflow-auto overscroll-contain excel-precision-scroll ${
+                  isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[440px]'
+                }`}
+              >
+                {svgSanitizedHtml ? (
+                  <div
+                    style={{
+                      transform: `scale(${mediaZoom})`,
+                      transformOrigin: 'center center'
+                    }}
+                    className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm max-w-full overflow-auto [&_svg]:max-w-full [&_svg]:h-auto transition-transform duration-150"
+                    dangerouslySetInnerHTML={{ __html: svgSanitizedHtml }}
+                  />
+                ) : (
+                  <div className="flex flex-col items-center gap-2 text-xs text-slate-500">
+                    <Loader2 className="w-5 h-5 animate-spin text-emerald-600" />
+                    <span>Cargando gráfico vectorial SVG...</span>
+                  </div>
+                )}
+              </div>
+            ) : currentVisualType === 'video' ? (
+              <div
+                className={`w-full bg-slate-950 flex flex-col items-center justify-center p-4 overflow-auto ${
+                  isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[440px]'
+                }`}
+              >
+                {previewBlobUrl || inlineDocumentViewUrl ? (
+                  <video
+                    key={currentDoc.id}
+                    src={previewBlobUrl || inlineDocumentViewUrl || ''}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    className="max-w-full max-h-full rounded-xl shadow-2xl border border-slate-800 bg-black"
+                  >
+                    Tu navegador no soporta la reproducción directa de este video.
+                  </video>
+                ) : (
+                  <div className="flex flex-col items-center gap-2 text-xs text-slate-300">
+                    <Loader2 className="w-6 h-6 animate-spin text-emerald-400" />
+                    <span>Preparando video...</span>
+                  </div>
+                )}
+              </div>
+            ) : currentVisualType === 'audio' ? (
+              <div className="p-8 sm:p-12 bg-slate-50 flex flex-col items-center justify-center gap-5 min-h-[320px]">
+                <div className="w-16 h-16 rounded-2xl bg-cyan-100 border border-cyan-200 text-cyan-700 flex items-center justify-center shadow-sm">
+                  <Music className="w-8 h-8" />
+                </div>
+                <div className="text-center space-y-1 max-w-md">
+                  <h4 className="text-sm font-bold text-slate-900 break-words">{currentDoc.name}</h4>
+                  <p className="text-xs text-slate-500">
+                    {formatFileSize(currentDoc.sizeBytes)} • Reproducción interna sin descargas
+                  </p>
+                </div>
+                {previewBlobUrl || inlineDocumentViewUrl ? (
+                  <audio
+                    key={currentDoc.id}
+                    src={previewBlobUrl || inlineDocumentViewUrl || ''}
+                    controls
+                    preload="metadata"
+                    className="w-full max-w-lg"
+                  >
+                    Tu navegador no soporta la reproducción directa de este audio.
+                  </audio>
+                ) : (
+                  <Loader2 className="w-6 h-6 animate-spin text-emerald-600" />
+                )}
+              </div>
+            ) : currentVisualType === 'word' ? (
+              <div className={`w-full bg-slate-100 overflow-auto overscroll-contain p-4 sm:p-6 excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[460px]'}`}>
+                {isHydratingDoc || isDecodingPreview ? (
+                  <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
+                    <Loader2 className="w-5 h-5 animate-spin text-emerald-600" />
+                    <span>Renderizando documento Word desde PostgreSQL...</span>
+                  </div>
+                ) : docxHtml ? (
+                  <div
+                    style={{ fontSize: `${Math.round(14 * mediaZoom)}px` }}
+                    className="max-w-4xl mx-auto bg-white rounded-xl border border-slate-200 shadow-sm p-6 sm:p-10 text-slate-800 leading-relaxed space-y-3 [&_h1]:text-xl [&_h1]:font-bold [&_h2]:text-lg [&_h2]:font-bold [&_h3]:text-base [&_h3]:font-semibold [&_table]:w-full [&_table]:border-collapse [&_td]:border [&_td]:border-slate-300 [&_td]:p-2 [&_th]:border [&_th]:border-slate-300 [&_th]:bg-slate-100 [&_th]:p-2 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5"
+                  >
+                    <div dangerouslySetInnerHTML={{ __html: docxHtml }} />
+                  </div>
+                ) : (
+                  <div className="h-full flex flex-col items-center justify-center gap-3 text-center max-w-md mx-auto text-xs text-slate-600">
+                    <div className="w-12 h-12 rounded-2xl bg-blue-100 text-blue-700 flex items-center justify-center">
+                      <FileText className="w-6 h-6" />
+                    </div>
+                    <p className="font-bold text-slate-900">{currentDoc.name}</p>
+                    <p>
+                      {isLegacyBinaryDoc
+                        ? 'Este archivo usa el formato binario antiguo Word (.doc 97-2003). Puedes almacenarlo de forma segura aquí y descargarlo manualmente cuando necesites editarlo en Word.'
+                        : 'No se pudo generar la vista previa directa de este documento Word. Puedes descargarlo manualmente con el botón inferior.'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenInComputerExcel(currentDoc)}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>Descargar Documento</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : currentVisualType === 'text' ? (
+              <div className={`w-full bg-slate-900 text-slate-100 overflow-auto overscroll-contain p-5 excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[460px]'}`}>
+                {isHydratingDoc ? (
+                  <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-300">
+                    <Loader2 className="w-5 h-5 animate-spin text-emerald-400" />
+                    <span>Cargando contenido de texto desde PostgreSQL...</span>
+                  </div>
+                ) : (
+                  <pre
+                    style={{ fontSize: `${Math.round(12 * mediaZoom)}px` }}
+                    className="whitespace-pre-wrap break-words font-mono leading-relaxed text-slate-100"
+                  >
+                    {textPreviewContent || '(Archivo vacío)'}
+                  </pre>
+                )}
+              </div>
+            ) : (
+              <div className="p-8 sm:p-12 text-center space-y-4 bg-slate-50/60">
+                <div className="w-14 h-14 rounded-2xl bg-blue-50 border border-blue-200 text-blue-600 flex items-center justify-center mx-auto">
+                  <FileIcon className="w-7 h-7" />
+                </div>
+                <div className="max-w-md mx-auto space-y-1.5">
+                  <h4 className="text-sm font-bold text-slate-900 break-words">{currentDoc.name}</h4>
+                  <p className="text-xs text-slate-600">
+                    Tipo: <strong>{currentDoc.mimeType || (currentDoc.originalExtension || 'Binario').toUpperCase()}</strong> • Tamaño: <strong>{formatFileSize(currentDoc.sizeBytes)}</strong>
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    Subido por {currentDoc.uploadedBy} el{' '}
+                    {currentDoc.uploadDate ? new Date(currentDoc.uploadDate).toLocaleDateString('es-ES') : '—'}
+                  </p>
+                  <p className="text-xs text-slate-500 pt-1">
+                    Este formato especial se conserva intacto en PostgreSQL. Usa el botón de descarga si deseas abrirlo externamente.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleOpenInComputerExcel(currentDoc)}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Descargar Archivo</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

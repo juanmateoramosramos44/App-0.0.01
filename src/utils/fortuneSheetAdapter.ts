@@ -6,7 +6,13 @@ import type {
   UploadedDocument,
   UploadedDocumentSheet
 } from '../types';
-import { excelSerialToUtcDate, formatUtcDateValue, getExcelColLetter, isExcelDateNumFmt } from './excelEngine';
+import {
+  excelSerialToUtcDate,
+  formatNumberWithExcelNumFmt,
+  formatUtcDateValue,
+  getExcelColLetter,
+  isExcelDateNumFmt
+} from './excelEngine';
 
 // Mapeo exacto entre CSS de borde (ExcelJS -> App) y códigos numéricos de borde de FortuneSheet
 // 1: thin, 3: dotted, 4: dashed, 7: double, 8: medium, 13: thick
@@ -218,7 +224,16 @@ export function uploadedDocToFortuneSheets(doc: UploadedDocument): Sheet[] {
           const normalizedRaw =
             (rawVal as unknown) instanceof Date ? formatUtcDateValue(rawVal as unknown as Date) : rawVal;
           cellObj.v = normalizedRaw as string | number | boolean;
-          cellObj.m = displayVal !== undefined && displayVal !== '' ? displayVal : String(normalizedRaw);
+          const fallbackFormattedNum =
+            typeof normalizedRaw === 'number' && st?.numFmt
+              ? formatNumberWithExcelNumFmt(normalizedRaw, st.numFmt)
+              : undefined;
+          cellObj.m =
+            displayVal !== undefined && displayVal !== ''
+              ? displayVal
+              : fallbackFormattedNum !== undefined
+                ? fallbackFormattedNum
+                : String(normalizedRaw);
         }
         if (hasFormula && formula) {
           cellObj.f = formula.startsWith('=') ? formula : `=${formula}`;
@@ -247,7 +262,7 @@ export function uploadedDocToFortuneSheets(doc: UploadedDocument): Sheet[] {
             const isDateFmt = isExcelDateNumFmt(st.numFmt);
             cellObj.ct = {
               fa: st.numFmt,
-              t: isDateFmt ? 'd' : typeof rawVal === 'number' ? 'n' : 'g'
+              t: isDateFmt ? (typeof rawVal === 'number' ? 'd' : 'g') : typeof rawVal === 'number' ? 'n' : 'g'
             };
           }
         }
@@ -548,15 +563,24 @@ export function fortuneSheetsToUploadedSheets(
             (rawCellVal as unknown) instanceof Date
               ? formatUtcDateValue(rawCellVal as unknown as Date)
               : isNumericSerialDate
-                ? formatUtcDateValue(excelSerialToUtcDate(rawCellVal as number))
+                ? (typeof cell.m === 'string' && cell.m.trim() && !/^\d+(\.\d+)?$/.test(cell.m.trim())
+                    ? cell.m.trim()
+                    : formatUtcDateValue(excelSerialToUtcDate(rawCellVal as number)))
                 : (rawCellVal as string | number | boolean | null);
           rowArr.push(normalizedVal);
 
           const prevStyle = prevSheet?.cellStyles?.[coord];
           const prevDisplay = prevSheet?.cellDisplayValues?.[coord];
           const prevVal = prevSheet?.rows?.[r]?.[c];
+          const effectiveFmt = cell.ct?.fa && cell.ct.fa !== 'General' ? cell.ct.fa : prevStyle?.numFmt;
+          const computedNumericDisplay =
+            typeof normalizedVal === 'number' && effectiveFmt
+              ? formatNumberWithExcelNumFmt(normalizedVal, effectiveFmt)
+              : undefined;
           if (typeof cell.m === 'string' && cell.m !== '' && (cell.m !== String(normalizedVal) || (cell.ct?.fa && cell.ct.fa !== 'General'))) {
             cellDisplayValues[coord] = cell.m;
+          } else if (computedNumericDisplay) {
+            cellDisplayValues[coord] = computedNumericDisplay;
           } else if (prevDisplay && prevVal === normalizedVal && cell.m === undefined) {
             cellDisplayValues[coord] = prevDisplay;
           }
