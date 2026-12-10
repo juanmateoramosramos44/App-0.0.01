@@ -149,24 +149,74 @@ const BeautifulSelect: React.FC<BeautifulSelectProps> = ({
   className = ''
 }) => {
   const [isOpen, setIsOpen] = useState(false);
+  const [openUpward, setOpenUpward] = useState(false);
+  const [maxMenuHeight, setMaxMenuHeight] = useState<number>(256);
   const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const scrollbarDragActiveRef = useRef(false);
+
+  const computeMenuPlacement = useCallback(() => {
+    const triggerEl = triggerRef.current;
+    if (!triggerEl) return;
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const appMain = document.getElementById('app-main-container') || document.querySelector('main');
+    const headerEl = document.querySelector('header');
+    const containerRect = appMain ? appMain.getBoundingClientRect() : null;
+    const headerBottom = headerEl ? headerEl.getBoundingClientRect().bottom : 0;
+
+    const topBoundary = Math.max(12, headerBottom + 8, containerRect ? containerRect.top + 8 : 12);
+    const bottomBoundary = Math.min(
+      window.innerHeight - 12,
+      containerRect ? containerRect.bottom - 12 : window.innerHeight - 12
+    );
+
+    const spaceBelow = Math.max(0, Math.floor(bottomBoundary - triggerRect.bottom - 6));
+    const spaceAbove = Math.max(0, Math.floor(triggerRect.top - topBoundary - 6));
+
+    const shouldFlipUp = spaceBelow < 180 && spaceAbove > spaceBelow;
+    const chosenSpace = shouldFlipUp ? spaceAbove : spaceBelow;
+    const clampedHeight = Math.max(110, Math.min(320, chosenSpace));
+
+    setOpenUpward(shouldFlipUp);
+    setMaxMenuHeight(clampedHeight);
+  }, []);
 
   useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+    if (!isOpen) return;
+    computeMenuPlacement();
+    const handlePointerDownOutside = (e: PointerEvent) => {
+      if (scrollbarDragActiveRef.current) return;
+      const target = e.target as Node | null;
+      if (containerRef.current && target && !containerRef.current.contains(target)) {
         setIsOpen(false);
+      }
+    };
+    const handlePointerUpGlobal = () => {
+      if (scrollbarDragActiveRef.current) {
+        setTimeout(() => {
+          scrollbarDragActiveRef.current = false;
+        }, 60);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setIsOpen(false);
     };
-    document.addEventListener('mousedown', handleClickOutside);
+    const handleReposition = () => computeMenuPlacement();
+
+    document.addEventListener('pointerdown', handlePointerDownOutside, true);
+    window.addEventListener('pointerup', handlePointerUpGlobal, true);
     document.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('resize', handleReposition);
+    window.addEventListener('scroll', handleReposition, true);
     return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('pointerdown', handlePointerDownOutside, true);
+      window.removeEventListener('pointerup', handlePointerUpGlobal, true);
       document.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('resize', handleReposition);
+      window.removeEventListener('scroll', handleReposition, true);
     };
-  }, []);
+  }, [isOpen, computeMenuPlacement]);
 
   const safeOptions = Array.isArray(options) ? options : [];
   const valStr = String(value ?? '').toLowerCase();
@@ -190,9 +240,13 @@ const BeautifulSelect: React.FC<BeautifulSelectProps> = ({
         </label>
       )}
       <button
+        ref={triggerRef}
         type="button"
         disabled={disabled}
-        onClick={() => setIsOpen(prev => !prev)}
+        onClick={() => {
+          if (!isOpen) computeMenuPlacement();
+          setIsOpen(prev => !prev);
+        }}
         className={`w-full px-3 py-2 bg-slate-50 hover:bg-white border rounded-xl text-xs font-semibold text-slate-800 flex items-center justify-between transition-all duration-150 shadow-2xs text-left cursor-pointer ${
           isOpen ? 'ring-2 ring-emerald-500 border-emerald-500 bg-white shadow-sm' : 'border-slate-200 hover:border-slate-300'
         } ${disabled ? 'opacity-60 cursor-not-allowed bg-slate-100' : ''}`}
@@ -211,7 +265,19 @@ const BeautifulSelect: React.FC<BeautifulSelectProps> = ({
       </button>
 
       {isOpen && (
-        <div className="absolute top-full left-0 right-0 mt-1.5 bg-white rounded-2xl border border-slate-200 shadow-xl overflow-hidden z-50 max-h-64 overflow-y-auto p-1.5 space-y-0.5 animate-in fade-in zoom-in-95 duration-150">
+        <div
+          ref={menuRef}
+          style={{ maxHeight: `${maxMenuHeight}px` }}
+          onPointerDown={(e) => {
+            scrollbarDragActiveRef.current = true;
+            e.stopPropagation();
+          }}
+          onMouseDown={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+          onWheel={(e) => e.stopPropagation()}
+          onScroll={(e) => e.stopPropagation()}
+          className={`absolute ${openUpward ? 'bottom-full mb-1.5' : 'top-full mt-1.5'} left-0 right-0 bg-white rounded-2xl border border-slate-200 shadow-2xl z-[120] app-dropdown-scroll p-1.5 space-y-0.5 animate-in fade-in zoom-in-95 duration-150`}
+        >
           {safeOptions.map((opt) => {
             const isSelected = value === opt.value;
             return (

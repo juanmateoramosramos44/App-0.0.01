@@ -289,6 +289,7 @@ export interface UploadedDocumentSheet {
   frozenCols?: number;
   headerBgColor?: string;
   headerTextColor?: string;
+  tabColor?: string;
   isDeferred?: boolean;
 }
 
@@ -306,6 +307,7 @@ export interface UploadedDocument {
   totalRows: number;
   totalColumns: number;
   rawBase64?: string;
+  masterRawBase64?: string;
   hasRawBinary?: boolean;
   isDeferredPayload?: boolean;
   sheetsModifiedAfterRaw?: boolean;

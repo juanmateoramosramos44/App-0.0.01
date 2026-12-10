@@ -342,6 +342,7 @@ export function uploadedDocToFortuneSheets(doc: UploadedDocument): Sheet[] {
     return {
       id: `${doc.id}_sheet_${sIdx}`,
       name: sheet.name || `Hoja ${sIdx + 1}`,
+      color: sheet.tabColor || undefined,
       order: sIdx,
       status: sIdx === 0 ? 1 : 0,
       hide: 0,
@@ -577,10 +578,10 @@ export function fortuneSheetsToUploadedSheets(
             typeof normalizedVal === 'number' && effectiveFmt
               ? formatNumberWithExcelNumFmt(normalizedVal, effectiveFmt)
               : undefined;
-          if (typeof cell.m === 'string' && cell.m !== '' && (cell.m !== String(normalizedVal) || (cell.ct?.fa && cell.ct.fa !== 'General'))) {
-            cellDisplayValues[coord] = cell.m;
-          } else if (computedNumericDisplay) {
+          if (computedNumericDisplay) {
             cellDisplayValues[coord] = computedNumericDisplay;
+          } else if (typeof cell.m === 'string' && cell.m !== '' && (cell.m !== String(normalizedVal) || (cell.ct?.fa && cell.ct.fa !== 'General'))) {
+            cellDisplayValues[coord] = cell.m;
           } else if (prevDisplay && prevVal === normalizedVal && cell.m === undefined) {
             cellDisplayValues[coord] = prevDisplay;
           }
@@ -617,7 +618,7 @@ export function fortuneSheetsToUploadedSheets(
           if (cell.ct?.fa && cell.ct.fa !== 'General') {
             st.numFmt = String(cell.ct.fa);
             hasStyle = true;
-          } else if (prevStyle?.numFmt && prevVal === normalizedVal) {
+          } else if (prevStyle?.numFmt) {
             st.numFmt = prevStyle.numFmt;
             hasStyle = true;
           }
@@ -692,7 +693,8 @@ export function fortuneSheetsToUploadedSheets(
       isRawGrid: true,
       showGridLines: fs.showGridLines !== 0 && fs.showGridLines !== false,
       frozenRows,
-      frozenCols
+      frozenCols,
+      ...(typeof fs.color === 'string' && fs.color ? { tabColor: fs.color } : prevSheet?.tabColor ? { tabColor: prevSheet.tabColor } : {})
     };
   });
 }

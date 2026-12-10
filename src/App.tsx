@@ -171,7 +171,7 @@ function AppContent() {
       )}
 
       {/* Main Content Area: módulos visitados permanecen montados en el DOM ocultos por CSS para transición instantánea */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
+      <main id="app-main-container" className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
         <ErrorBoundary sectionTitle="este módulo">
           <Suspense fallback={null}>
             {(effectiveTab === 'dashboard' || visitedTabs['dashboard']) && isSectionAllowed('dashboard') && (

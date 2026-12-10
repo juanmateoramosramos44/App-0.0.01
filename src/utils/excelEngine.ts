@@ -1,4 +1,5 @@
 import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
 import type {
   CellStyleInfo,
   ExcelMergeRange,
@@ -7,7 +8,7 @@ import type {
   UploadedDocumentSheet
 } from '../types';
 
-// Standard Office 2013-2024 default theme palette (indices 0..9)
+// Standard Office 2013-2024 default theme palette (indices 0..11)
 const OFFICE_THEME_COLORS: string[] = [
   '#FFFFFF', // 0: lt1 (Background 1 - White)
   '#000000', // 1: dk1 (Text 1 - Black)
@@ -18,10 +19,18 @@ const OFFICE_THEME_COLORS: string[] = [
   '#A5A5A5', // 6: accent3
   '#FFC000', // 7: accent4
   '#5B9BD5', // 8: accent5
-  '#70AD47'  // 9: accent6
+  '#70AD47', // 9: accent6
+  '#0563C1', // 10: hlink
+  '#954F72'  // 11: folHlink
 ];
 
-// Standard Excel legacy indexed palette (indices 0..64)
+const THEME_TAG_ORDER = [
+  'lt1', 'dk1', 'lt2', 'dk2',
+  'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6',
+  'hlink', 'folHlink'
+] as const;
+
+// Standard Excel legacy indexed palette (indices 0..65)
 const INDEXED_COLORS: Record<number, string> = {
   0: '#000000', 1: '#FFFFFF', 2: '#FF0000', 3: '#00FF00', 4: '#0000FF', 5: '#FFFF00', 6: '#FF00FF', 7: '#00FFFF',
   8: '#000000', 9: '#FFFFFF', 10: '#FF0000', 11: '#00FF00', 12: '#0000FF', 13: '#FFFF00', 14: '#FF00FF', 15: '#00FFFF',
@@ -31,56 +40,145 @@ const INDEXED_COLORS: Record<number, string> = {
   40: '#00CCFF', 41: '#CCFFFF', 42: '#CCFFCC', 43: '#FFFF99', 44: '#99CCFF', 45: '#FF99CC', 46: '#CC99FF', 47: '#FFCC99',
   48: '#3366FF', 49: '#33CCCC', 50: '#99CC00', 51: '#FFCC00', 52: '#FF9900', 53: '#FF6600', 54: '#666699', 55: '#969696',
   56: '#003366', 57: '#339966', 58: '#003300', 59: '#333300', 60: '#993300', 61: '#993366', 62: '#333399', 63: '#333333',
-  64: '#000000'
+  64: '#000000', 65: '#FFFFFF'
 };
 
-function applyTintToHex(hex: string, tint?: number): string {
-  if (!tint || Math.abs(tint) < 0.001) return hex;
-  const clean = hex.replace('#', '');
-  if (clean.length !== 6) return hex;
-  const r = parseInt(clean.slice(0, 2), 16);
-  const g = parseInt(clean.slice(2, 4), 16);
-  const b = parseInt(clean.slice(4, 6), 16);
-  const applyChannel = (c: number) => {
-    const val = tint < 0 ? c * (1 + tint) : c + (255 - c) * tint;
-    return Math.max(0, Math.min(255, Math.round(val)));
-  };
-  const nr = applyChannel(r).toString(16).padStart(2, '0');
-  const ng = applyChannel(g).toString(16).padStart(2, '0');
-  const nb = applyChannel(b).toString(16).padStart(2, '0');
-  return `#${nr}${ng}${nb}`.toUpperCase();
+/**
+ * Extracts actual workbook color scheme from xl/theme/theme1.xml using JSZip.
+ * Uses XML regex parsing (no DOMParser) so it runs identically on both UI thread and Web Workers.
+ */
+async function extractThemeColorsFromXlsxBuffer(buffer: ArrayBuffer): Promise<string[]> {
+  const palette = [...OFFICE_THEME_COLORS];
+  try {
+    const zip = await JSZip.loadAsync(buffer);
+    const themeFile =
+      zip.file('xl/theme/theme1.xml') ||
+      zip.file(/^xl\/theme\/theme\d+\.xml$/i)[0];
+    if (!themeFile) return palette;
+    const xml = await themeFile.async('string');
+    const schemeMatch = /<a:clrScheme\b[^>]*>([\s\S]*?)<\/a:clrScheme>/i.exec(xml);
+    const schemeBody = schemeMatch ? schemeMatch[1] : xml;
+
+    THEME_TAG_ORDER.forEach((tag, idx) => {
+      const tagRegex = new RegExp(`<a:${tag}\\b[^>]*>([\\s\\S]*?)<\\/a:${tag}>`, 'i');
+      const blockMatch = tagRegex.exec(schemeBody);
+      if (!blockMatch) return;
+      const inner = blockMatch[1];
+      const srgb = /<a:srgbClr\b[^>]*\bval=["']([0-9A-Fa-f]{6})["']/i.exec(inner);
+      if (srgb) {
+        palette[idx] = `#${srgb[1].toUpperCase()}`;
+        return;
+      }
+      const sys = /<a:sysClr\b[^>]*\blastClr=["']([0-9A-Fa-f]{6})["']/i.exec(inner);
+      if (sys) {
+        palette[idx] = `#${sys[1].toUpperCase()}`;
+      }
+    });
+  } catch {
+    // Keep standard Office default palette
+  }
+  return palette;
 }
 
-function resolveExcelColor(colorObj: any): string | undefined {
+/**
+ * Official OpenXML luminance tint formula in HLS color space (§18.8.3):
+ * tint < 0 -> L * (1 + tint)
+ * tint > 0 -> L * (1 - tint) + tint
+ */
+function applyTintToHex(hex: string, tint?: number): string {
+  if (typeof tint !== 'number' || isNaN(tint) || Math.abs(tint) < 0.0005) return hex;
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return hex;
+
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  let h = 0;
+  let s = 0;
+  let l = (max + min) / 2;
+
+  if (max !== min) {
+    const d = max - min;
+    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    switch (max) {
+      case r:
+        h = (g - b) / d + (g < b ? 6 : 0);
+        break;
+      case g:
+        h = (b - r) / d + 2;
+        break;
+      default:
+        h = (r - g) / d + 4;
+        break;
+    }
+    h /= 6;
+  }
+
+  l = tint < 0 ? l * (1 + tint) : l * (1 - tint) + tint;
+  l = Math.max(0, Math.min(1, l));
+
+  let nr: number;
+  let ng: number;
+  let nb: number;
+  if (s === 0) {
+    nr = ng = nb = l;
+  } else {
+    const hue2rgb = (p: number, q: number, t: number) => {
+      let tt = t;
+      if (tt < 0) tt += 1;
+      if (tt > 1) tt -= 1;
+      if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+      if (tt < 1 / 2) return q;
+      if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+      return p;
+    };
+    const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+    const p = 2 * l - q;
+    nr = hue2rgb(p, q, h + 1 / 3);
+    ng = hue2rgb(p, q, h);
+    nb = hue2rgb(p, q, h - 1 / 3);
+  }
+
+  const toHex = (c: number) => Math.max(0, Math.min(255, Math.round(c * 255))).toString(16).padStart(2, '0');
+  return `#${toHex(nr)}${toHex(ng)}${toHex(nb)}`.toUpperCase();
+}
+
+function resolveExcelColor(
+  colorObj: any,
+  themeColors: string[] = OFFICE_THEME_COLORS,
+  context: 'fill' | 'font' | 'border' | 'tab' = 'font'
+): string | undefined {
   if (!colorObj || typeof colorObj !== 'object') return undefined;
   if (typeof colorObj.argb === 'string' && colorObj.argb.length >= 6) {
     const clean = colorObj.argb.replace(/^0x/i, '');
     if (clean.length === 8) {
-      // Skip completely transparent (alpha === '00') unless non-zero
-      if (clean.slice(0, 2) === '00' && clean !== '00000000') {
-        return `#${clean.slice(2).toUpperCase()}`;
-      }
       if (clean === '00000000') return undefined;
       return `#${clean.slice(2).toUpperCase()}`;
     }
     if (clean.length === 6) return `#${clean.toUpperCase()}`;
   }
   if (typeof colorObj.theme === 'number') {
-    const baseHex = OFFICE_THEME_COLORS[colorObj.theme];
+    const baseHex = themeColors[colorObj.theme] ?? OFFICE_THEME_COLORS[colorObj.theme];
     if (baseHex) {
       return applyTintToHex(baseHex, typeof colorObj.tint === 'number' ? colorObj.tint : undefined);
     }
   }
   if (typeof colorObj.indexed === 'number') {
+    if (colorObj.indexed === 64) {
+      return context === 'fill' ? undefined : '#000000';
+    }
     return INDEXED_COLORS[colorObj.indexed];
   }
   return undefined;
 }
 
-function resolveBorderCss(borderSide: any): string | undefined {
+function resolveBorderCss(borderSide: any, themeColors: string[] = OFFICE_THEME_COLORS): string | undefined {
   if (!borderSide || !borderSide.style) return undefined;
   const style = String(borderSide.style);
-  const color = resolveExcelColor(borderSide.color) || '#CBD5E1';
+  const color = resolveExcelColor(borderSide.color, themeColors, 'border') || '#CBD5E1';
   if (style === 'medium') return `2px solid ${color}`;
   if (style === 'thick') return `3px solid ${color}`;
   if (style === 'double') return `3px double ${color}`;
@@ -179,13 +277,14 @@ export function isExcelDateNumFmt(numFmt?: string): boolean {
   if (!numFmt || typeof numFmt !== 'string') return false;
   const cleaned = numFmt
     .split(';')[0]
-    .replace(/\[[^\]]*\]/g, '')
+    .replace(/\[(?!h|m|s\])[^\]]*\]/gi, '')
     .replace(/"[^"]*"/g, '')
     .replace(/\\./g, '')
     .replace(/s+\.0+/gi, 's');
   if (!cleaned || cleaned.toLowerCase() === 'general' || cleaned.includes('@')) return false;
   if (/[#?0]/.test(cleaned)) return false;
-  return /[yd]/i.test(cleaned);
+  if (/[yd]/i.test(cleaned)) return true;
+  return /h{1,2}:m{1,2}|m{1,2}:s{1,2}|\b(am\/pm|a\/p)\b/i.test(cleaned);
 }
 
 function formatUtcDateWithNumFmt(val: Date, numFmt?: string): string {
@@ -206,16 +305,23 @@ function formatUtcDateWithNumFmt(val: Date, numFmt?: string): string {
   const hh = val.getUTCHours();
   const mm = val.getUTCMinutes();
   const ss = val.getUTCSeconds();
-  const hasTime = (hh !== 0 || mm !== 0 || ss !== 0) && /h{1,2}:m{1,2}/i.test(lower);
-  const timeSuffix = hasTime
-    ? ` ${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}${ss > 0 ? `:${String(ss).padStart(2, '0')}` : ''}`
-    : '';
+  const wantsAmPm = /\b(am\/pm|a\/p)\b/i.test(lower);
+  const wantsSeconds = /:s{1,2}/i.test(lower) || ss > 0;
+  const formatClock = () => {
+    const hVal = wantsAmPm ? (hh % 12 || 12) : hh;
+    const hPad = /hh/i.test(lower) ? String(hVal).padStart(2, '0') : String(hVal);
+    const core = `${hPad}:${String(mm).padStart(2, '0')}${wantsSeconds ? `:${String(ss).padStart(2, '0')}` : ''}`;
+    return wantsAmPm ? `${core} ${hh >= 12 ? 'PM' : 'AM'}` : core;
+  };
 
-  if (y <= 1900 && val.getUTCMonth() === 11 && (val.getUTCDate() === 30 || val.getUTCDate() === 31) && (hh !== 0 || mm !== 0 || ss !== 0)) {
-    return ss > 0
-      ? `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`
-      : `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+  const hasDateTokens = /(y|d|m{3,}|m+\s*[\/.\-]|\s*[\/.\-]\s*m+)/i.test(lower);
+  const isEpochOnlyTime = y <= 1900 && val.getUTCMonth() === 11 && (val.getUTCDate() === 30 || val.getUTCDate() === 31);
+  if (isEpochOnlyTime || (!hasDateTokens && (/h{1,2}:m{1,2}/i.test(lower) || /m{1,2}:s{1,2}/i.test(lower)))) {
+    return formatClock();
   }
+
+  const hasTime = (hh !== 0 || mm !== 0 || ss !== 0 || /h{1,2}:m{1,2}/i.test(lower)) && /h{1,2}:m{1,2}/i.test(lower);
+  const timeSuffix = hasTime ? ` ${formatClock()}` : '';
 
   if (lower.includes('yyyy-mm-dd')) return `${y}-${m}-${d}${timeSuffix}`;
   if (lower.includes('yyyy/mm/dd')) return `${y}/${m}/${d}${timeSuffix}`;
@@ -271,6 +377,8 @@ export function formatNumberWithExcelNumFmt(num: number, numFmt?: string): strin
         ? sections[2]
         : sections[0];
   const sec = rawSection
+    // Extract currency symbols from OOXML currency tokens like [$COP], [$$-409], [$€-2], [$£-809] before stripping condition/locale brackets
+    .replace(/\[\$([^\]-]+)(?:-[^\]]*)?\]/g, (_m, sym) => (sym ? `${sym} ` : ''))
     .replace(/\[[^\]]*\]/g, '')
     .replace(/_./g, '')
     .replace(/\*./g, '')
@@ -278,8 +386,8 @@ export function formatNumberWithExcelNumFmt(num: number, numFmt?: string): strin
 
   // If zero section represents dash (accounting style)
   if (num === 0 && sections[2] && sec.includes('-')) {
-    const hasCurrencyZero = /[$€£]/.test(sec);
-    return hasCurrencyZero ? '$ -' : '-';
+    const currencyMatch = /([$€£]|COP|USD|EUR)/i.exec(sec);
+    return currencyMatch ? `${currencyMatch[1]} -` : '-';
   }
 
   const isNegativeParens = num < 0 && /\([^)]*[#0][^)]*\)/.test(sec);
@@ -295,10 +403,15 @@ export function formatNumberWithExcelNumFmt(num: number, numFmt?: string): strin
   const beforeSkeleton = sec.slice(0, numPatternMatch.index).replace(/"/g, '').trim();
   const afterSkeleton = sec.slice(numPatternMatch.index + skeleton.length).replace(/"/g, '').trim();
 
-  // Extract trailing decimal dot/digits count
+  // Handle both US (#,##0.00) and European/Colombian (#.##0,00) decimal/group skeletons
   const dotIdx = skeleton.lastIndexOf('.');
   const commaIdx = skeleton.lastIndexOf(',');
-  const usesCommaDecimal = commaIdx > dotIdx && skeleton.slice(commaIdx + 1).length <= 3 && !skeleton.includes('.');
+  const trailingAfterComma = commaIdx >= 0 ? skeleton.slice(commaIdx + 1) : '';
+  const usesCommaDecimal =
+    commaIdx > dotIdx &&
+    (dotIdx >= 0 ||
+      (trailingAfterComma.length > 0 && trailingAfterComma.length <= 2) ||
+      (/^0+$/.test(trailingAfterComma) && trailingAfterComma.length <= 4));
   const decPart = usesCommaDecimal
     ? skeleton.slice(commaIdx + 1)
     : dotIdx >= 0
@@ -321,7 +434,6 @@ export function formatNumberWithExcelNumFmt(num: number, numFmt?: string): strin
     : rawInt;
   const numStr = rawDec !== undefined && decimals > 0 ? `${formattedInt}${decSep}${rawDec}` : formattedInt;
 
-  // Clean prefix/suffix signs so negative values don't double-print '-'
   let prefix = beforeSkeleton.replace(/[()]/g, '').trim();
   let suffix = afterSkeleton.replace(/[()]/g, '').trim();
 
@@ -330,7 +442,6 @@ export function formatNumberWithExcelNumFmt(num: number, numFmt?: string): strin
     return undefined;
   }
 
-  // Normalize clean spacing for currency prefix like "$" or "$ "
   const currencyPrefix = prefix
     ? prefix.replace(/-\s*$/, '').trim()
     : '';
@@ -443,7 +554,7 @@ function extractCellDisplayValue(
     (fallbackNumFmt && fallbackNumFmt !== 'General' ? fallbackNumFmt : '');
 
   if (typeof val === 'number') {
-    if (effectiveNumFmt && isExcelDateNumFmt(effectiveNumFmt) && val >= 1 && val < 2958466) {
+    if (effectiveNumFmt && isExcelDateNumFmt(effectiveNumFmt) && val >= 0 && val < 2958466) {
       const utcDt = excelSerialToUtcDate(val, isDate1904);
       if (!isNaN(utcDt.getTime())) {
         const formatted = formatUtcDateWithNumFmt(utcDt, effectiveNumFmt);
@@ -454,10 +565,10 @@ function extractCellDisplayValue(
       }
     }
     const rawText = typeof cell.text === 'string' ? cell.text.trim() : '';
+    const computedFmt = formatNumberWithExcelNumFmt(val, effectiveNumFmt);
     const formattedNum =
-      rawText && rawText !== String(val) && !/\[object/i.test(rawText)
-        ? rawText
-        : formatNumberWithExcelNumFmt(val, effectiveNumFmt);
+      computedFmt ||
+      (rawText && rawText !== String(val) && !/\[object/i.test(rawText) ? rawText : undefined);
     return { value: val, displayText: formattedNum };
   }
 
@@ -482,7 +593,7 @@ function extractCellDisplayValue(
         const formatted = formatUtcDateWithNumFmt(res, effectiveNumFmt || 'dd/mm/yyyy');
         display = formatted;
         displayText = formatted;
-      } else if (typeof res === 'number' && effectiveNumFmt && isExcelDateNumFmt(effectiveNumFmt) && res >= 1 && res < 2958466) {
+      } else if (typeof res === 'number' && effectiveNumFmt && isExcelDateNumFmt(effectiveNumFmt) && res >= 0 && res < 2958466) {
         const utcDt = excelSerialToUtcDate(res, isDate1904);
         if (!isNaN(utcDt.getTime())) {
           const formatted = formatUtcDateWithNumFmt(utcDt, effectiveNumFmt);
@@ -497,10 +608,10 @@ function extractCellDisplayValue(
         display = res;
         if (typeof res === 'number') {
           const rawText = typeof cell.text === 'string' ? cell.text.trim() : '';
+          const computedFmt = formatNumberWithExcelNumFmt(res, effectiveNumFmt);
           displayText =
-            rawText && rawText !== String(res) && !/\[object/i.test(rawText)
-              ? rawText
-              : formatNumberWithExcelNumFmt(res, effectiveNumFmt);
+            computedFmt ||
+            (rawText && rawText !== String(res) && !/\[object/i.test(rawText) ? rawText : undefined);
         }
       } else if (cell.text) {
         display = cell.text;
@@ -615,6 +726,332 @@ function toBase64ImageDataUrl(buffer: any, ext?: string): string | null {
   }
 }
 
+function parseRfc4180CsvRows(text: string): string[][] {
+  const clean = text.replace(/^\uFEFF/, '');
+  const firstLine = clean.split(/\r?\n/)[0] || '';
+  const semiCount = (firstLine.match(/;/g) || []).length;
+  const commaCount = (firstLine.match(/,/g) || []).length;
+  const sep = semiCount > commaCount ? ';' : ',';
+
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (clean[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === sep) {
+      row.push(field);
+      field = '';
+    } else if (ch === '\r') {
+      if (clean[i + 1] === '\n') i++;
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else if (ch === '\n') {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+  if (field !== '' || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows;
+}
+
+function extractSheetSnapshotFromWorksheet(
+  ws: ExcelJS.Worksheet,
+  workbook: ExcelJS.Workbook,
+  wbDate1904: boolean,
+  themeColors: string[],
+  sheetIndex: number,
+  includeImages: boolean = true
+): UploadedDocumentSheet {
+  const actualRows = Math.max(ws.rowCount || 0, 1);
+  let maxColCount = Math.max(ws.columnCount || 0, 1);
+
+  const rawModelMerges: string[] = Array.isArray((ws as any).model?.merges) ? (ws as any).model.merges : [];
+  const parsedMerges: ExcelMergeRange[] = [];
+  for (const mStr of rawModelMerges) {
+    const pm = parseMergeString(String(mStr));
+    if (pm) {
+      parsedMerges.push(pm);
+      if (pm.endCol + 1 > maxColCount) {
+        maxColCount = pm.endCol + 1;
+      }
+    }
+  }
+
+  const rawWsImages: any[] = typeof (ws as any).getImages === 'function' ? ((ws as any).getImages() || []) : [];
+  const imageBoundRowsCols: Array<{ maxRow: number; maxCol: number }> = [];
+  for (const imgRef of rawWsImages) {
+    const rng = imgRef?.range;
+    if (!rng) continue;
+    const tlCol = normalizeAnchorCoord(rng.tl, 'col');
+    const tlRow = normalizeAnchorCoord(rng.tl, 'row');
+    const brCol = rng.br ? normalizeAnchorCoord(rng.br, 'col') : tlCol + 2;
+    const brRow = rng.br ? normalizeAnchorCoord(rng.br, 'row') : tlRow + 4;
+    imageBoundRowsCols.push({
+      maxRow: Math.ceil(Math.max(tlRow, brRow)) + 1,
+      maxCol: Math.ceil(Math.max(tlCol, brCol)) + 1
+    });
+    if (Math.ceil(brCol) + 1 > maxColCount) {
+      maxColCount = Math.ceil(brCol) + 1;
+    }
+  }
+
+  let lastNonEmptyRow = 0;
+  let lastNonEmptyCol = 0;
+  for (let r = 1; r <= actualRows; r++) {
+    const row = ws.getRow(r);
+    let rowHasAnyContentOrStyle = false;
+    for (let c = 1; c <= maxColCount; c++) {
+      const cell = row.getCell(c);
+      const hasVal = cell.value !== null && cell.value !== undefined && cell.value !== '';
+      const hasFill = Boolean(cell.fill && (cell.fill as any).type === 'pattern' && (cell.fill as any).pattern !== 'none' && (cell.fill as any).fgColor);
+      const hasBorder = Boolean(
+        cell.border && (cell.border.top?.style || cell.border.bottom?.style || cell.border.left?.style || cell.border.right?.style)
+      );
+      const hasNumFmt = Boolean(cell.numFmt && cell.numFmt !== 'General');
+      const hasExplicitFontOrAlign = Boolean(
+        cell.font?.bold ||
+        cell.font?.color ||
+        (cell.alignment && (cell.alignment.horizontal || cell.alignment.vertical))
+      );
+      if (hasVal || hasFill || hasBorder || hasNumFmt || hasExplicitFontOrAlign) {
+        rowHasAnyContentOrStyle = true;
+        if (c > lastNonEmptyCol) lastNonEmptyCol = c;
+      }
+    }
+    if (rowHasAnyContentOrStyle) lastNonEmptyRow = r;
+  }
+
+  for (const m of parsedMerges) {
+    if (m.endRow + 1 > lastNonEmptyRow) lastNonEmptyRow = m.endRow + 1;
+    if (m.endCol + 1 > lastNonEmptyCol) lastNonEmptyCol = m.endCol + 1;
+  }
+  for (const ib of imageBoundRowsCols) {
+    if (ib.maxRow > lastNonEmptyRow) lastNonEmptyRow = ib.maxRow;
+    if (ib.maxCol > lastNonEmptyCol) lastNonEmptyCol = ib.maxCol;
+  }
+
+  const finalRowCount = Math.max(lastNonEmptyRow, Math.min(actualRows, 12), 1);
+  const finalColCount = Math.max(lastNonEmptyCol, Math.min(maxColCount, 6), 1);
+
+  const headers: string[] = [];
+  const colWidths: number[] = [];
+  for (let c = 1; c <= finalColCount; c++) {
+    headers.push(getExcelColLetter(c - 1));
+    const colObj = ws.getColumn(c);
+    const charWidth = typeof colObj?.width === 'number' && colObj.width > 0 ? colObj.width : 14;
+    colWidths.push(Math.max(56, Math.min(540, Math.round(charWidth * 7.8 + 10))));
+  }
+
+  const rows: (string | number | boolean | null)[][] = [];
+  const rowHeights: Record<number, number> = {};
+  const cellStyles: Record<string, CellStyleInfo> = {};
+  const cellFormulas: Record<string, string> = {};
+  const cellDisplayValues: Record<string, string> = {};
+
+  for (let r = 1; r <= finalRowCount; r++) {
+    const excelRow = ws.getRow(r);
+    const rIdx = r - 1;
+    if (typeof excelRow.height === 'number' && excelRow.height > 0) {
+      rowHeights[rIdx] = Math.max(22, Math.round(excelRow.height * 1.333));
+    }
+
+    const rowArr: (string | number | boolean | null)[] = [];
+    for (let c = 1; c <= finalColCount; c++) {
+      const cIdx = c - 1;
+      const cell = excelRow.getCell(c);
+      const colObj = ws.getColumn(c);
+      const colFallbackFmt = typeof colObj?.numFmt === 'string' ? colObj.numFmt : undefined;
+      const rowFallbackFmt = typeof excelRow.numFmt === 'string' ? excelRow.numFmt : undefined;
+      const extracted = extractCellDisplayValue(cell, wbDate1904, rowFallbackFmt || colFallbackFmt);
+      rowArr.push(extracted.value);
+      if (extracted.formula) {
+        cellFormulas[`${rIdx}-${cIdx}`] = extracted.formula;
+      }
+      if (extracted.displayText) {
+        cellDisplayValues[`${rIdx}-${cIdx}`] = extracted.displayText;
+      }
+
+      const styleInfo: CellStyleInfo = {};
+      let hasStyle = false;
+
+      const fill: any = (cell.fill && (cell.fill as any).type === 'pattern')
+        ? cell.fill
+        : ((excelRow as any).fill?.type === 'pattern' ? (excelRow as any).fill : (colObj as any)?.fill?.type === 'pattern' ? (colObj as any).fill : null);
+      if (fill && fill.type === 'pattern' && fill.pattern !== 'none') {
+        const bg = resolveExcelColor(fill.fgColor, themeColors, 'fill');
+        if (bg) {
+          styleInfo.bgColor = bg;
+          hasStyle = true;
+        }
+      }
+
+      const font: any = cell.font || (excelRow as any).font || (colObj as any)?.font;
+      if (font) {
+        const textColor = resolveExcelColor(font.color, themeColors, 'font');
+        if (textColor) {
+          styleInfo.textColor = textColor;
+          hasStyle = true;
+        }
+        if (font.bold) { styleInfo.bold = true; hasStyle = true; }
+        if (font.italic) { styleInfo.italic = true; hasStyle = true; }
+        if (font.underline) { styleInfo.underline = true; hasStyle = true; }
+        if (font.strike) { styleInfo.strike = true; hasStyle = true; }
+        if (typeof font.size === 'number') { styleInfo.fontSize = font.size; hasStyle = true; }
+        if (typeof font.name === 'string') { styleInfo.fontFamily = font.name; hasStyle = true; }
+      }
+
+      const align: any = cell.alignment || (excelRow as any).alignment || (colObj as any)?.alignment;
+      if (align) {
+        if (align.horizontal && ['left', 'center', 'right', 'justify'].includes(align.horizontal)) {
+          styleInfo.align = align.horizontal;
+          hasStyle = true;
+        }
+        if (align.vertical && ['top', 'middle', 'bottom'].includes(align.vertical)) {
+          styleInfo.valign = align.vertical;
+          hasStyle = true;
+        }
+        if (align.wrapText) {
+          styleInfo.wrapText = true;
+          hasStyle = true;
+        }
+      }
+
+      const border: any = cell.border;
+      if (border) {
+        const bt = resolveBorderCss(border.top, themeColors);
+        const br = resolveBorderCss(border.right, themeColors);
+        const bb = resolveBorderCss(border.bottom, themeColors);
+        const bl = resolveBorderCss(border.left, themeColors);
+        if (bt) { styleInfo.borderTop = bt; hasStyle = true; }
+        if (br) { styleInfo.borderRight = br; hasStyle = true; }
+        if (bb) { styleInfo.borderBottom = bb; hasStyle = true; }
+        if (bl) { styleInfo.borderLeft = bl; hasStyle = true; }
+      }
+
+      const effectiveCellNumFmt =
+        (cell.numFmt && cell.numFmt !== 'General' ? String(cell.numFmt) : '') ||
+        (rowFallbackFmt && rowFallbackFmt !== 'General' ? String(rowFallbackFmt) : '') ||
+        (colFallbackFmt && colFallbackFmt !== 'General' ? String(colFallbackFmt) : '');
+
+      if (effectiveCellNumFmt) {
+        styleInfo.numFmt = effectiveCellNumFmt;
+        hasStyle = true;
+      } else if (cell.value instanceof Date) {
+        styleInfo.numFmt = 'dd/mm/yyyy';
+        hasStyle = true;
+      }
+
+      if (hasStyle) {
+        cellStyles[`${rIdx}-${cIdx}`] = styleInfo;
+      }
+    }
+    rows.push(rowArr);
+  }
+
+  const extractedImages: ExcelSheetImage[] = [];
+  if (includeImages) {
+    for (let imgIdx = 0; imgIdx < rawWsImages.length; imgIdx++) {
+      const imgRef = rawWsImages[imgIdx];
+      try {
+        const media = workbook.getImage(Number(imgRef.imageId));
+        if (!media || !media.buffer) continue;
+        const extName = normalizeImageExt((media as any).extension);
+        const dataUrl = toBase64ImageDataUrl(media.buffer, extName);
+        if (!dataUrl) continue;
+
+        const rng = imgRef.range || {};
+        const tlCol = normalizeAnchorCoord(rng.tl, 'col');
+        const tlRow = normalizeAnchorCoord(rng.tl, 'row');
+        const left = Math.max(0, Math.round(getColAnchorPx(tlCol, colWidths)));
+        const top = Math.max(0, Math.round(getRowAnchorPx(tlRow, rowHeights)));
+
+        let brCol: number | undefined;
+        let brRow: number | undefined;
+        let width = 160;
+        let height = 80;
+
+        if (rng.br) {
+          brCol = normalizeAnchorCoord(rng.br, 'col');
+          brRow = normalizeAnchorCoord(rng.br, 'row');
+          const brLeft = getColAnchorPx(brCol, colWidths);
+          const brTop = getRowAnchorPx(brRow, rowHeights);
+          width = Math.max(20, Math.round(brLeft - left));
+          height = Math.max(20, Math.round(brTop - top));
+        } else if (rng.ext && (rng.ext.width || rng.ext.height)) {
+          const rawW = Number(rng.ext.width || 160);
+          const rawH = Number(rng.ext.height || 80);
+          width = Math.max(20, Math.round(rawW > 5000 ? rawW / 9525 : rawW));
+          height = Math.max(20, Math.round(rawH > 5000 ? rawH / 9525 : rawH));
+        }
+
+        extractedImages.push({
+          id: `img_${sheetIndex}_${imgIdx}_${String(imgRef.imageId)}`,
+          src: dataUrl,
+          extension: extName,
+          left,
+          top,
+          width,
+          height,
+          tlCol,
+          tlRow,
+          brCol,
+          brRow,
+          editAs: rng.editAs ? String(rng.editAs) : undefined
+        });
+      } catch (imgErr) {
+        console.warn('No se pudo extraer una imagen incrustada del Excel:', imgErr);
+      }
+    }
+  }
+
+  const firstView: any = Array.isArray(ws.views) && ws.views[0] ? ws.views[0] : {};
+  const tabColor = resolveExcelColor((ws.properties as any)?.tabColor, themeColors, 'tab');
+
+  return {
+    name: ws.name || `Hoja ${sheetIndex + 1}`,
+    headers,
+    rows,
+    totalRows: rows.length,
+    totalColumns: headers.length,
+    colWidths,
+    rowHeights,
+    merges: parsedMerges,
+    cellStyles,
+    cellFormulas,
+    cellDisplayValues: Object.keys(cellDisplayValues).length > 0 ? cellDisplayValues : undefined,
+    images: extractedImages.length > 0 ? extractedImages : undefined,
+    isRawGrid: true,
+    showGridLines: firstView.showGridLines !== false,
+    frozenRows: typeof firstView.ySplit === 'number' ? firstView.ySplit : 0,
+    frozenCols: typeof firstView.xSplit === 'number' ? firstView.xSplit : 0,
+    ...(tabColor ? { tabColor } : {})
+  };
+}
+
 export async function parseExcelFileToUploadedDocument(
   file: File,
   uploadedBy: string,
@@ -626,8 +1063,33 @@ export async function parseExcelFileToUploadedDocument(
   let workingBuffer: ArrayBuffer = buffer;
   let rawBase64 = '';
 
-  // For legacy .xls or .csv files, upgrade cleanly to .xlsx binary via SheetJS -> ExcelJS preserving cellDates & numFmt uniformly across ALL sheets
-  if (ext === 'xls' || ext === 'csv') {
+  if (ext === 'csv') {
+    const text = new TextDecoder('utf-8').decode(buffer);
+    const parsedRows = parseRfc4180CsvRows(text);
+    const csvWb = new ExcelJS.Workbook();
+    const ws = csvWb.addWorksheet('Datos');
+    parsedRows.forEach((rArr, rIdx) => {
+      const excelRow = ws.getRow(rIdx + 1);
+      rArr.forEach((rawCell, cIdx) => {
+        const trimmed = rawCell.trim();
+        const cell = excelRow.getCell(cIdx + 1);
+        if (
+          trimmed !== '' &&
+          !/^0\d+/.test(trimmed) &&
+          /^-?(0|[1-9]\d*)(\.\d+)?$/.test(trimmed) &&
+          isFinite(Number(trimmed))
+        ) {
+          cell.value = Number(trimmed);
+        } else {
+          cell.value = rawCell;
+        }
+      });
+    });
+    const xlsxOut = await csvWb.xlsx.writeBuffer();
+    workingBuffer = xlsxOut as ArrayBuffer;
+    rawBase64 = arrayBufferToBase64DataUrl(workingBuffer);
+  } else if (ext === 'xls') {
+    // Legacy binary BIFF8 .xls upgrade via SheetJS -> clean OpenXML .xlsx
     const XLSX = await import('xlsx');
     const wbLegacy = XLSX.read(buffer, { type: 'array', cellDates: true, cellNF: true, cellStyles: true });
     const convertedWb = new ExcelJS.Workbook();
@@ -692,6 +1154,7 @@ export async function parseExcelFileToUploadedDocument(
     rawBase64 = arrayBufferToBase64DataUrl(workingBuffer);
   }
 
+  const themeColors = await extractThemeColorsFromXlsxBuffer(workingBuffer);
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(workingBuffer);
   const wbDate1904 = Boolean((workbook.properties as any)?.date1904);
@@ -704,273 +1167,12 @@ export async function parseExcelFileToUploadedDocument(
   let maxColsGlobal = 0;
   let totalRowsGlobal = 0;
 
-  for (const ws of workbook.worksheets) {
-    const actualRows = Math.max(ws.rowCount || 0, 1);
-    let maxColCount = Math.max(ws.columnCount || 0, 1);
-
-    const rawModelMerges: string[] = Array.isArray((ws as any).model?.merges) ? (ws as any).model.merges : [];
-    const parsedMerges: ExcelMergeRange[] = [];
-    for (const mStr of rawModelMerges) {
-      const pm = parseMergeString(String(mStr));
-      if (pm) {
-        parsedMerges.push(pm);
-        if (pm.endCol + 1 > maxColCount) {
-          maxColCount = pm.endCol + 1;
-        }
-      }
-    }
-
-    // Check floating/embedded images on this worksheet so logos & pictures expand bounds and are preserved
-    const rawWsImages: any[] = typeof (ws as any).getImages === 'function' ? ((ws as any).getImages() || []) : [];
-    const imageBoundRowsCols: Array<{ maxRow: number; maxCol: number }> = [];
-    for (const imgRef of rawWsImages) {
-      const rng = imgRef?.range;
-      if (!rng) continue;
-      const tlCol = normalizeAnchorCoord(rng.tl, 'col');
-      const tlRow = normalizeAnchorCoord(rng.tl, 'row');
-      const brCol = rng.br ? normalizeAnchorCoord(rng.br, 'col') : tlCol + 2;
-      const brRow = rng.br ? normalizeAnchorCoord(rng.br, 'row') : tlRow + 4;
-      imageBoundRowsCols.push({
-        maxRow: Math.ceil(Math.max(tlRow, brRow)) + 1,
-        maxCol: Math.ceil(Math.max(tlCol, brCol)) + 1
-      });
-      if (Math.ceil(brCol) + 1 > maxColCount) {
-        maxColCount = Math.ceil(brCol) + 1;
-      }
-    }
-
-    // Clamp overly large trailing empty dimensions (e.g. formatted 1000 blank rows) while keeping all styled/non-empty rows
-    let lastNonEmptyRow = 0;
-    let lastNonEmptyCol = 0;
-    for (let r = 1; r <= actualRows; r++) {
-      const row = ws.getRow(r);
-      let rowHasAnyContentOrStyle = false;
-      for (let c = 1; c <= maxColCount; c++) {
-        const cell = row.getCell(c);
-        const hasVal = cell.value !== null && cell.value !== undefined && cell.value !== '';
-        const hasFill = Boolean(cell.fill && (cell.fill as any).type === 'pattern' && (cell.fill as any).fgColor);
-        const hasBorder = Boolean(
-          cell.border && (cell.border.top?.style || cell.border.bottom?.style || cell.border.left?.style || cell.border.right?.style)
-        );
-        const hasNumFmt = Boolean(cell.numFmt && cell.numFmt !== 'General');
-        const hasExplicitFontOrAlign = Boolean(
-          cell.font?.bold ||
-          cell.font?.color ||
-          (cell.alignment && (cell.alignment.horizontal || cell.alignment.vertical))
-        );
-        if (hasVal || hasFill || hasBorder || hasNumFmt || hasExplicitFontOrAlign) {
-          rowHasAnyContentOrStyle = true;
-          if (c > lastNonEmptyCol) lastNonEmptyCol = c;
-        }
-      }
-      if (rowHasAnyContentOrStyle) lastNonEmptyRow = r;
-    }
-
-    for (const m of parsedMerges) {
-      if (m.endRow + 1 > lastNonEmptyRow) lastNonEmptyRow = m.endRow + 1;
-      if (m.endCol + 1 > lastNonEmptyCol) lastNonEmptyCol = m.endCol + 1;
-    }
-    for (const ib of imageBoundRowsCols) {
-      if (ib.maxRow > lastNonEmptyRow) lastNonEmptyRow = ib.maxRow;
-      if (ib.maxCol > lastNonEmptyCol) lastNonEmptyCol = ib.maxCol;
-    }
-
-    const finalRowCount = Math.max(lastNonEmptyRow, Math.min(actualRows, 12), 1);
-    const finalColCount = Math.max(lastNonEmptyCol, Math.min(maxColCount, 6), 1);
-    if (finalColCount > maxColsGlobal) maxColsGlobal = finalColCount;
-    totalRowsGlobal += finalRowCount;
-
-    const headers: string[] = [];
-    const colWidths: number[] = [];
-    for (let c = 1; c <= finalColCount; c++) {
-      headers.push(getExcelColLetter(c - 1));
-      const colObj = ws.getColumn(c);
-      const charWidth = typeof colObj?.width === 'number' && colObj.width > 0 ? colObj.width : 14;
-      colWidths.push(Math.max(56, Math.min(540, Math.round(charWidth * 7.8 + 10))));
-    }
-
-    const rows: (string | number | boolean | null)[][] = [];
-    const rowHeights: Record<number, number> = {};
-    const cellStyles: Record<string, CellStyleInfo> = {};
-    const cellFormulas: Record<string, string> = {};
-    const cellDisplayValues: Record<string, string> = {};
-
-    for (let r = 1; r <= finalRowCount; r++) {
-      const excelRow = ws.getRow(r);
-      const rIdx = r - 1;
-      if (typeof excelRow.height === 'number' && excelRow.height > 0) {
-        rowHeights[rIdx] = Math.max(22, Math.round(excelRow.height * 1.333));
-      }
-
-      const rowArr: (string | number | boolean | null)[] = [];
-      for (let c = 1; c <= finalColCount; c++) {
-        const cIdx = c - 1;
-        const cell = excelRow.getCell(c);
-        const colFallbackFmt = typeof ws.getColumn(c)?.numFmt === 'string' ? ws.getColumn(c).numFmt : undefined;
-        const rowFallbackFmt = typeof excelRow.numFmt === 'string' ? excelRow.numFmt : undefined;
-        const extracted = extractCellDisplayValue(cell, wbDate1904, rowFallbackFmt || colFallbackFmt);
-        rowArr.push(extracted.value);
-        if (extracted.formula) {
-          cellFormulas[`${rIdx}-${cIdx}`] = extracted.formula;
-        }
-        if (extracted.displayText) {
-          cellDisplayValues[`${rIdx}-${cIdx}`] = extracted.displayText;
-        }
-
-        const styleInfo: CellStyleInfo = {};
-        let hasStyle = false;
-
-        // Fill
-        const fill: any = cell.fill;
-        if (fill && fill.type === 'pattern' && fill.pattern !== 'none') {
-          const bg = resolveExcelColor(fill.fgColor);
-          if (bg) {
-            styleInfo.bgColor = bg;
-            hasStyle = true;
-          }
-        }
-
-        // Font
-        const font: any = cell.font;
-        if (font) {
-          const textColor = resolveExcelColor(font.color);
-          if (textColor) {
-            styleInfo.textColor = textColor;
-            hasStyle = true;
-          }
-          if (font.bold) { styleInfo.bold = true; hasStyle = true; }
-          if (font.italic) { styleInfo.italic = true; hasStyle = true; }
-          if (font.underline) { styleInfo.underline = true; hasStyle = true; }
-          if (font.strike) { styleInfo.strike = true; hasStyle = true; }
-          if (typeof font.size === 'number') { styleInfo.fontSize = font.size; hasStyle = true; }
-          if (typeof font.name === 'string') { styleInfo.fontFamily = font.name; hasStyle = true; }
-        }
-
-        // Alignment
-        const align: any = cell.alignment;
-        if (align) {
-          if (align.horizontal && ['left', 'center', 'right', 'justify'].includes(align.horizontal)) {
-            styleInfo.align = align.horizontal;
-            hasStyle = true;
-          }
-          if (align.vertical && ['top', 'middle', 'bottom'].includes(align.vertical)) {
-            styleInfo.valign = align.vertical;
-            hasStyle = true;
-          }
-          if (align.wrapText) {
-            styleInfo.wrapText = true;
-            hasStyle = true;
-          }
-        }
-
-        // Borders
-        const border: any = cell.border;
-        if (border) {
-          const bt = resolveBorderCss(border.top);
-          const br = resolveBorderCss(border.right);
-          const bb = resolveBorderCss(border.bottom);
-          const bl = resolveBorderCss(border.left);
-          if (bt) { styleInfo.borderTop = bt; hasStyle = true; }
-          if (br) { styleInfo.borderRight = br; hasStyle = true; }
-          if (bb) { styleInfo.borderBottom = bb; hasStyle = true; }
-          if (bl) { styleInfo.borderLeft = bl; hasStyle = true; }
-        }
-
-        const effectiveCellNumFmt =
-          (cell.numFmt && cell.numFmt !== 'General' ? String(cell.numFmt) : '') ||
-          (rowFallbackFmt && rowFallbackFmt !== 'General' ? String(rowFallbackFmt) : '') ||
-          (colFallbackFmt && colFallbackFmt !== 'General' ? String(colFallbackFmt) : '');
-
-        if (effectiveCellNumFmt) {
-          styleInfo.numFmt = effectiveCellNumFmt;
-          hasStyle = true;
-        } else if (cell.value instanceof Date) {
-          styleInfo.numFmt = 'dd/mm/yyyy';
-          hasStyle = true;
-        }
-
-        if (hasStyle) {
-          cellStyles[`${rIdx}-${cIdx}`] = styleInfo;
-        }
-      }
-      rows.push(rowArr);
-    }
-
-    // Extract embedded images / company logos into sheet.images with pixel coordinates
-    const extractedImages: ExcelSheetImage[] = [];
-    for (let imgIdx = 0; imgIdx < rawWsImages.length; imgIdx++) {
-      const imgRef = rawWsImages[imgIdx];
-      try {
-        const media = workbook.getImage(Number(imgRef.imageId));
-        if (!media || !media.buffer) continue;
-        const extName = normalizeImageExt((media as any).extension);
-        const dataUrl = toBase64ImageDataUrl(media.buffer, extName);
-        if (!dataUrl) continue;
-
-        const rng = imgRef.range || {};
-        const tlCol = normalizeAnchorCoord(rng.tl, 'col');
-        const tlRow = normalizeAnchorCoord(rng.tl, 'row');
-        const left = Math.max(0, Math.round(getColAnchorPx(tlCol, colWidths)));
-        const top = Math.max(0, Math.round(getRowAnchorPx(tlRow, rowHeights)));
-
-        let brCol: number | undefined;
-        let brRow: number | undefined;
-        let width = 160;
-        let height = 80;
-
-        if (rng.br) {
-          brCol = normalizeAnchorCoord(rng.br, 'col');
-          brRow = normalizeAnchorCoord(rng.br, 'row');
-          const brLeft = getColAnchorPx(brCol, colWidths);
-          const brTop = getRowAnchorPx(brRow, rowHeights);
-          width = Math.max(20, Math.round(brLeft - left));
-          height = Math.max(20, Math.round(brTop - top));
-        } else if (rng.ext && (rng.ext.width || rng.ext.height)) {
-          const rawW = Number(rng.ext.width || 160);
-          const rawH = Number(rng.ext.height || 80);
-          width = Math.max(20, Math.round(rawW > 5000 ? rawW / 9525 : rawW));
-          height = Math.max(20, Math.round(rawH > 5000 ? rawH / 9525 : rawH));
-        }
-
-        extractedImages.push({
-          id: `img_${extractedSheets.length}_${imgIdx}_${String(imgRef.imageId)}`,
-          src: dataUrl,
-          extension: extName,
-          left,
-          top,
-          width,
-          height,
-          tlCol,
-          tlRow,
-          brCol,
-          brRow,
-          editAs: rng.editAs ? String(rng.editAs) : undefined
-        });
-      } catch (imgErr) {
-        console.warn('No se pudo extraer una imagen incrustada del Excel:', imgErr);
-      }
-    }
-
-    const firstView: any = Array.isArray(ws.views) && ws.views[0] ? ws.views[0] : {};
-
-    extractedSheets.push({
-      name: ws.name || `Hoja ${extractedSheets.length + 1}`,
-      headers,
-      rows,
-      totalRows: rows.length,
-      totalColumns: headers.length,
-      colWidths,
-      rowHeights,
-      merges: parsedMerges,
-      cellStyles,
-      cellFormulas,
-      cellDisplayValues: Object.keys(cellDisplayValues).length > 0 ? cellDisplayValues : undefined,
-      images: extractedImages.length > 0 ? extractedImages : undefined,
-      isRawGrid: true,
-      showGridLines: firstView.showGridLines !== false,
-      frozenRows: typeof firstView.ySplit === 'number' ? firstView.ySplit : 0,
-      frozenCols: typeof firstView.xSplit === 'number' ? firstView.xSplit : 0
-    });
+  for (let sIdx = 0; sIdx < workbook.worksheets.length; sIdx++) {
+    const ws = workbook.worksheets[sIdx];
+    const snap = extractSheetSnapshotFromWorksheet(ws, workbook, wbDate1904, themeColors, sIdx, true);
+    if ((snap.totalColumns || 0) > maxColsGlobal) maxColsGlobal = snap.totalColumns || 0;
+    totalRowsGlobal += snap.totalRows || snap.rows.length;
+    extractedSheets.push(snap);
   }
 
   return {
@@ -986,6 +1188,7 @@ export async function parseExcelFileToUploadedDocument(
     totalRows: totalRowsGlobal,
     totalColumns: maxColsGlobal,
     rawBase64,
+    masterRawBase64: rawBase64,
     folderId: folderId || undefined
   };
 }
@@ -1037,7 +1240,7 @@ export async function parseUniversalFileToUploadedDocument(
   folderId?: string
 ): Promise<Omit<UploadedDocument, 'id'>> {
   const ext = (file.name.split('.').pop() || '').toLowerCase();
-  if (ext === 'xlsx' || ext === 'xls' || ext === 'csv') {
+  if (ext === 'xlsx' || ext === 'xlsm' || ext === 'xls' || ext === 'csv') {
     return parseExcelFileToUploadedDocument(file, uploadedBy, folderId);
   }
 
@@ -1076,14 +1279,18 @@ export async function parseUniversalFileToUploadedDocument(
 export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promise<string> {
   const wb = new ExcelJS.Workbook();
   let loadedFromRaw = false;
+  let themeColors = OFFICE_THEME_COLORS;
 
-  if (doc.rawBase64) {
+  const baseRawSource = doc.masterRawBase64 || doc.rawBase64;
+  if (baseRawSource) {
     try {
-      const bytes = base64ToUint8Array(doc.rawBase64);
-      await wb.xlsx.load(bytes.buffer as ArrayBuffer);
+      const bytes = base64ToUint8Array(baseRawSource);
+      const rawBuf = bytes.buffer as ArrayBuffer;
+      themeColors = await extractThemeColorsFromXlsxBuffer(rawBuf);
+      await wb.xlsx.load(rawBuf);
       loadedFromRaw = wb.worksheets.length > 0;
     } catch (e) {
-      console.warn('Could not load rawBase64 into ExcelJS, rebuilding cleanly from sheets:', e);
+      console.warn('Could not load raw binary into ExcelJS, rebuilding cleanly from sheets:', e);
     }
   }
 
@@ -1118,7 +1325,10 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
 
   (doc.sheets || []).forEach((sheet, sIdx) => {
     const targetName = (sheet.name || `Hoja ${sIdx + 1}`).substring(0, 31);
-    let ws = wb.getWorksheet(targetName) || wb.worksheets[sIdx];
+    const matchedExistingWs = loadedFromRaw ? (wb.getWorksheet(targetName) || wb.worksheets[sIdx]) : undefined;
+    const existedInRaw = Boolean(matchedExistingWs);
+    let ws = matchedExistingWs;
+
     if (!ws) {
       let uniqueName = targetName;
       let suffix = 1;
@@ -1129,22 +1339,56 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
       existingNames.add(uniqueName);
     }
 
-    ws.properties.defaultRowHeight = 18;
-    ws.properties.defaultColWidth = 14;
+    const origSnapshot = existedInRaw
+      ? extractSheetSnapshotFromWorksheet(ws, wb, wbDate1904, themeColors, sIdx, false)
+      : null;
+
+    if (existedInRaw && targetName && ws.name !== targetName && !existingNames.has(targetName)) {
+      existingNames.delete(ws.name);
+      ws.name = targetName;
+      existingNames.add(targetName);
+    }
+
+    if (sheet.tabColor && (!origSnapshot || sheet.tabColor !== origSnapshot.tabColor)) {
+      ws.properties.tabColor = { argb: hexToArgb(sheet.tabColor) };
+    }
+
     const rowOffset = sheet.isRawGrid ? 1 : 2;
     const frozenRows = sheet.frozenRows || 0;
     const frozenCols = sheet.frozenCols || 0;
-    ws.views = [
-      {
-        showGridLines: sheet.showGridLines !== false,
-        ...(frozenRows > 0 || frozenCols > 0
-          ? { state: 'frozen', ySplit: frozenRows + (sheet.isRawGrid ? 0 : 1), xSplit: frozenCols }
-          : {})
-      }
-    ];
 
-    // If legacy non-rawGrid sheet, write header row at row 1
-    if (!sheet.isRawGrid && Array.isArray(sheet.headers)) {
+    if (!existedInRaw) {
+      ws.properties.defaultRowHeight = 18;
+      ws.properties.defaultColWidth = 14;
+      ws.views = [
+        {
+          showGridLines: sheet.showGridLines !== false,
+          ...(frozenRows > 0 || frozenCols > 0
+            ? { state: 'frozen', ySplit: frozenRows + (sheet.isRawGrid ? 0 : 1), xSplit: frozenCols }
+            : {})
+        }
+      ];
+    } else if (origSnapshot) {
+      const viewsChanged =
+        (sheet.showGridLines !== false) !== (origSnapshot.showGridLines !== false) ||
+        frozenRows !== (origSnapshot.frozenRows || 0) ||
+        frozenCols !== (origSnapshot.frozenCols || 0);
+      if (viewsChanged) {
+        const prevView = (Array.isArray(ws.views) && ws.views[0] ? ws.views[0] : {}) as any;
+        ws.views = [
+          {
+            ...prevView,
+            showGridLines: sheet.showGridLines !== false,
+            ...(frozenRows > 0 || frozenCols > 0
+              ? { state: 'frozen', ySplit: frozenRows + (sheet.isRawGrid ? 0 : 1), xSplit: frozenCols }
+              : { state: undefined, ySplit: undefined, xSplit: undefined })
+          }
+        ];
+      }
+    }
+
+    // Legacy non-rawGrid sheet headers (new sheets only)
+    if (!existedInRaw && !sheet.isRawGrid && Array.isArray(sheet.headers)) {
       const headerRow = ws.getRow(1);
       sheet.headers.forEach((h, cIdx) => {
         const cell = headerRow.getCell(cIdx + 1);
@@ -1155,11 +1399,14 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
       });
     }
 
-    // Column widths
+    // Column widths: patch ONLY columns actually modified by user (never touch original binary widths otherwise)
     if (Array.isArray(sheet.colWidths)) {
       sheet.colWidths.forEach((px, cIdx) => {
-        const col = ws.getColumn(cIdx + 1);
-        col.width = Math.max(8, Number(((px - 10) / 7.8).toFixed(2)));
+        const origPx = origSnapshot?.colWidths?.[cIdx];
+        if (!existedInRaw || (typeof px === 'number' && px > 0 && Math.abs(px - (origPx ?? px)) >= 2)) {
+          const col = ws.getColumn(cIdx + 1);
+          col.width = Math.max(8, Number(((px - 10) / 7.8).toFixed(2)));
+        }
       });
     }
 
@@ -1176,45 +1423,45 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
       }
     }
 
-    // Data rows + styles (covering styled empty cells as well)
     const totalRowsToWrite = Math.max(sheetRows.length, styledMaxRow + 1);
     for (let rIdx = 0; rIdx < totalRowsToWrite; rIdx++) {
       const rowArr = sheetRows[rIdx] || [];
       const excelRowNum = rIdx + rowOffset;
       const excelRow = ws.getRow(excelRowNum);
-      if (sheet.rowHeights && sheet.rowHeights[rIdx]) {
-        excelRow.height = Math.max(15, Number((sheet.rowHeights[rIdx] / 1.333).toFixed(1)));
+
+      const newRowPx = sheet.rowHeights?.[rIdx];
+      const origRowPx = origSnapshot?.rowHeights?.[rIdx];
+      if (newRowPx && (!existedInRaw || Math.abs(newRowPx - (origRowPx ?? newRowPx)) >= 2)) {
+        excelRow.height = Math.max(15, Number((newRowPx / 1.333).toFixed(1)));
       }
 
       const numCols = Math.max(rowArr.length, sheet.headers?.length || 0, styledMaxCol + 1);
       for (let cIdx = 0; cIdx < numCols; cIdx++) {
         const coord = `${rIdx}-${cIdx}`;
         const cell = excelRow.getCell(cIdx + 1);
-        const formula = sheet.cellFormulas?.[coord];
+        const targetFormula = sheet.cellFormulas?.[coord] || '';
         const rawVal = rowArr[cIdx];
-        const st = sheet.cellStyles?.[coord];
-        const targetNumFmt = st?.numFmt || '';
+        const newSt = sheet.cellStyles?.[coord];
+        const origSt = origSnapshot?.cellStyles?.[coord];
 
-        const existingExtracted = loadedFromRaw ? extractCellDisplayValue(cell, wbDate1904) : null;
-        const existingFormula = existingExtracted?.formula || '';
-        const targetFormula = formula || '';
-        const existingValStr =
-          existingExtracted && existingExtracted.value !== null && existingExtracted.value !== undefined
-            ? String(existingExtracted.value)
-            : '';
+        const origVal = origSnapshot?.rows?.[rIdx]?.[cIdx];
+        const origFormula = origSnapshot?.cellFormulas?.[coord] || '';
+        const origValStr = origVal === null || origVal === undefined ? '' : String(origVal);
         const targetValStr = rawVal === null || rawVal === undefined ? '' : String(rawVal);
-        const existingNumFmt = cell.numFmt && cell.numFmt !== 'General' ? String(cell.numFmt) : '';
+
+        const targetNumFmt = newSt?.numFmt || '';
+        const origNumFmt = origSt?.numFmt || '';
+
         const isCellValueUnchanged =
-          loadedFromRaw &&
-          existingValStr === targetValStr &&
-          existingFormula === targetFormula &&
-          existingNumFmt === targetNumFmt;
+          existedInRaw &&
+          origValStr === targetValStr &&
+          origFormula === targetFormula;
 
         if (!isCellValueUnchanged) {
-          if (formula && formula.startsWith('=')) {
-            cell.value = { formula: formula.slice(1), result: rawVal ?? undefined };
+          if (targetFormula && targetFormula.startsWith('=')) {
+            cell.value = { formula: targetFormula.slice(1), result: rawVal ?? undefined };
           } else if (typeof rawVal === 'number') {
-            if (isExcelDateNumFmt(targetNumFmt) && rawVal >= 1 && rawVal < 2958466) {
+            if (isExcelDateNumFmt(targetNumFmt) && rawVal >= 0 && rawVal < 2958466) {
               cell.value = excelSerialToUtcDate(rawVal, wbDate1904);
             } else {
               cell.value = rawVal;
@@ -1243,62 +1490,82 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
           }
         }
 
-        if (st) {
-          if (st.numFmt && cell.numFmt !== st.numFmt) {
-            cell.numFmt = st.numFmt;
+        // Strict diff-only style patching: untouched styles keep original theme, tint, fills, borders, numFmt & fonts 100% intact
+        if (targetNumFmt !== origNumFmt) {
+          if (targetNumFmt) {
+            cell.numFmt = targetNumFmt;
+          } else if (existedInRaw) {
+            cell.numFmt = 'General';
           }
-          if (st.bgColor) {
+        }
+
+        const newBg = newSt?.bgColor || '';
+        const origBg = origSt?.bgColor || '';
+        if (newBg !== origBg) {
+          if (newBg) {
             cell.fill = {
               type: 'pattern',
               pattern: 'solid',
-              fgColor: { argb: hexToArgb(st.bgColor) }
+              fgColor: { argb: hexToArgb(newBg) }
             };
-          } else if (loadedFromRaw && doc.sheetsModifiedAfterRaw && cell.fill) {
+          } else if (existedInRaw) {
             cell.fill = { type: 'pattern', pattern: 'none' };
           }
-          const hasFontProps = Boolean(
-            st.textColor ||
-            st.bold !== undefined ||
-            st.italic !== undefined ||
-            st.underline !== undefined ||
-            st.strike !== undefined ||
-            st.fontSize ||
-            st.fontFamily
-          );
-          if (hasFontProps) {
-            const nextFont: Partial<ExcelJS.Font> = { ...(cell.font || {}) };
-            if (st.fontFamily) nextFont.name = st.fontFamily;
-            if (st.fontSize) nextFont.size = st.fontSize;
-            if (st.bold !== undefined) nextFont.bold = Boolean(st.bold);
-            if (st.italic !== undefined) nextFont.italic = Boolean(st.italic);
-            if (st.underline !== undefined) nextFont.underline = Boolean(st.underline);
-            if (st.strike !== undefined) nextFont.strike = Boolean(st.strike);
-            if (st.textColor) nextFont.color = { argb: hexToArgb(st.textColor) };
-            cell.font = nextFont;
+        }
+
+        const fontChanged =
+          (newSt?.textColor || '') !== (origSt?.textColor || '') ||
+          Boolean(newSt?.bold) !== Boolean(origSt?.bold) ||
+          Boolean(newSt?.italic) !== Boolean(origSt?.italic) ||
+          Boolean(newSt?.underline) !== Boolean(origSt?.underline) ||
+          Boolean(newSt?.strike) !== Boolean(origSt?.strike) ||
+          (newSt?.fontSize || 0) !== (origSt?.fontSize || 0) ||
+          (newSt?.fontFamily || '') !== (origSt?.fontFamily || '');
+        if (fontChanged && newSt) {
+          const nextFont: Partial<ExcelJS.Font> = { ...(cell.font || {}) };
+          if ((newSt.fontFamily || '') !== (origSt?.fontFamily || '')) nextFont.name = newSt.fontFamily || 'Calibri';
+          if ((newSt.fontSize || 0) !== (origSt?.fontSize || 0) && newSt.fontSize) nextFont.size = newSt.fontSize;
+          if (Boolean(newSt.bold) !== Boolean(origSt?.bold)) nextFont.bold = Boolean(newSt.bold);
+          if (Boolean(newSt.italic) !== Boolean(origSt?.italic)) nextFont.italic = Boolean(newSt.italic);
+          if (Boolean(newSt.underline) !== Boolean(origSt?.underline)) nextFont.underline = Boolean(newSt.underline);
+          if (Boolean(newSt.strike) !== Boolean(origSt?.strike)) nextFont.strike = Boolean(newSt.strike);
+          if ((newSt.textColor || '') !== (origSt?.textColor || '')) {
+            nextFont.color = newSt.textColor ? { argb: hexToArgb(newSt.textColor) } : undefined;
           }
-          const hasAlignProps = Boolean(st.align || st.valign || st.wrapText !== undefined);
-          if (hasAlignProps) {
-            const nextAlign: Partial<ExcelJS.Alignment> = { ...(cell.alignment || {}) };
-            if (st.align !== undefined) nextAlign.horizontal = st.align;
-            if (st.valign !== undefined) nextAlign.vertical = st.valign;
-            else if (!nextAlign.vertical && !loadedFromRaw) nextAlign.vertical = 'middle';
-            if (st.wrapText !== undefined) nextAlign.wrapText = Boolean(st.wrapText);
-            cell.alignment = nextAlign;
-          }
-          if (st.borderTop || st.borderRight || st.borderBottom || st.borderLeft) {
-            cell.border = {
-              ...(cell.border || {}),
-              ...(st.borderTop ? { top: parseSide(st.borderTop) } : {}),
-              ...(st.borderRight ? { right: parseSide(st.borderRight) } : {}),
-              ...(st.borderBottom ? { bottom: parseSide(st.borderBottom) } : {}),
-              ...(st.borderLeft ? { left: parseSide(st.borderLeft) } : {})
-            };
-          }
+          cell.font = nextFont;
+        }
+
+        const alignChanged =
+          (newSt?.align || '') !== (origSt?.align || '') ||
+          (newSt?.valign || '') !== (origSt?.valign || '') ||
+          Boolean(newSt?.wrapText) !== Boolean(origSt?.wrapText);
+        if (alignChanged) {
+          const nextAlign: Partial<ExcelJS.Alignment> = { ...(cell.alignment || {}) };
+          if ((newSt?.align || '') !== (origSt?.align || '')) nextAlign.horizontal = newSt?.align;
+          if ((newSt?.valign || '') !== (origSt?.valign || '')) nextAlign.vertical = newSt?.valign;
+          if (Boolean(newSt?.wrapText) !== Boolean(origSt?.wrapText)) nextAlign.wrapText = Boolean(newSt?.wrapText);
+          cell.alignment = nextAlign;
+        } else if (!existedInRaw && newSt && !cell.alignment?.vertical) {
+          cell.alignment = { ...(cell.alignment || {}), vertical: 'middle' };
+        }
+
+        const topChanged = (newSt?.borderTop || '') !== (origSt?.borderTop || '');
+        const rightChanged = (newSt?.borderRight || '') !== (origSt?.borderRight || '');
+        const bottomChanged = (newSt?.borderBottom || '') !== (origSt?.borderBottom || '');
+        const leftChanged = (newSt?.borderLeft || '') !== (origSt?.borderLeft || '');
+        if (topChanged || rightChanged || bottomChanged || leftChanged) {
+          cell.border = {
+            ...(cell.border || {}),
+            ...(topChanged ? { top: parseSide(newSt?.borderTop) } : {}),
+            ...(rightChanged ? { right: parseSide(newSt?.borderRight) } : {}),
+            ...(bottomChanged ? { bottom: parseSide(newSt?.borderBottom) } : {}),
+            ...(leftChanged ? { left: parseSide(newSt?.borderLeft) } : {})
+          };
         }
       }
     }
 
-    // Apply merges even when loadedFromRaw if edited/created, and replicate outer perimeter borders onto merged cells
+    // Apply merges (only missing merges on existing binary, all merges on new sheets)
     const horizontalMergedOrigins = new Set<string>();
     if (Array.isArray(sheet.merges) && sheet.merges.length > 0) {
       const existingMergesSet = new Set<string>(
@@ -1313,33 +1580,26 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
         const r2 = m.endRow + rowOffset;
         const c2 = m.endCol + 1;
         const refRange = `${getExcelColLetter(m.startCol)}${r1}:${getExcelColLetter(m.endCol)}${r2}`;
-        if (!loadedFromRaw || !existingMergesSet.has(refRange)) {
+        const isNewMerge = !existedInRaw || !existingMergesSet.has(refRange);
+        if (isNewMerge) {
           try {
             ws.mergeCells(r1, c1, r2, c2);
           } catch {}
-        }
-        // Replicate master perimeter borders across merged rectangle so Excel desktop never drops right/bottom edges
-        const masterSt = sheet.cellStyles?.[`${m.startRow}-${m.startCol}`];
-        if (masterSt && (masterSt.borderTop || masterSt.borderRight || masterSt.borderBottom || masterSt.borderLeft)) {
-          const topSide = parseSide(masterSt.borderTop);
-          const rightSide = parseSide(masterSt.borderRight);
-          const bottomSide = parseSide(masterSt.borderBottom);
-          const leftSide = parseSide(masterSt.borderLeft);
-          for (let mr = r1; mr <= r2; mr++) {
-            for (let mc = c1; mc <= c2; mc++) {
-              const mCell = ws.getRow(mr).getCell(mc);
-              const nextBorder: Partial<ExcelJS.Borders> = { ...(mCell.border || {}) };
-              if (mr === r1 && topSide) nextBorder.top = topSide;
-              if (mr === r2 && bottomSide) nextBorder.bottom = bottomSide;
-              if (mc === c1 && leftSide) nextBorder.left = leftSide;
-              if (mc === c2 && rightSide) nextBorder.right = rightSide;
-              mCell.border = nextBorder;
-              if (masterSt.bgColor && !mCell.fill) {
-                mCell.fill = {
-                  type: 'pattern',
-                  pattern: 'solid',
-                  fgColor: { argb: hexToArgb(masterSt.bgColor) }
-                };
+          const masterSt = sheet.cellStyles?.[`${m.startRow}-${m.startCol}`];
+          if (masterSt && (masterSt.borderTop || masterSt.borderRight || masterSt.borderBottom || masterSt.borderLeft)) {
+            const topSide = parseSide(masterSt.borderTop);
+            const rightSide = parseSide(masterSt.borderRight);
+            const bottomSide = parseSide(masterSt.borderBottom);
+            const leftSide = parseSide(masterSt.borderLeft);
+            for (let mr = r1; mr <= r2; mr++) {
+              for (let mc = c1; mc <= c2; mc++) {
+                const mCell = ws.getRow(mr).getCell(mc);
+                const nextBorder: Partial<ExcelJS.Borders> = { ...(mCell.border || {}) };
+                if (mr === r1 && topSide) nextBorder.top = topSide;
+                if (mr === r2 && bottomSide) nextBorder.bottom = bottomSide;
+                if (mc === c1 && leftSide) nextBorder.left = leftSide;
+                if (mc === c2 && rightSide) nextBorder.right = rightSide;
+                mCell.border = nextBorder;
               }
             }
           }
@@ -1347,44 +1607,46 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
       }
     }
 
-    // Auto-Fit inteligente por columna: garantiza que textos, fechas y nombres nunca queden cortados ni salgan como ###
-    const exportColCount = Math.max(sheet.headers?.length || 0, styledMaxCol + 1, 1);
-    for (let cIdx = 0; cIdx < exportColCount; cIdx++) {
-      const col = ws.getColumn(cIdx + 1);
-      const userWidthChars =
-        Array.isArray(sheet.colWidths) && typeof sheet.colWidths[cIdx] === 'number' && sheet.colWidths[cIdx] > 0
-          ? Number(((sheet.colWidths[cIdx] - 10) / 7.8).toFixed(2))
-          : 0;
-      const existingWidthChars = typeof col.width === 'number' && col.width > 0 ? col.width : 0;
-      let autoFitChars = !sheet.isRawGrid && sheet.headers?.[cIdx]
-        ? String(sheet.headers[cIdx]).length + 4
-        : 10;
+    // Apply intelligent Auto-Fit only on brand new sheets (!existedInRaw) so existing workbook dimensions remain 1:1
+    if (!existedInRaw) {
+      const exportColCount = Math.max(sheet.headers?.length || 0, styledMaxCol + 1, 1);
+      for (let cIdx = 0; cIdx < exportColCount; cIdx++) {
+        const col = ws.getColumn(cIdx + 1);
+        const userWidthChars =
+          Array.isArray(sheet.colWidths) && typeof sheet.colWidths[cIdx] === 'number' && sheet.colWidths[cIdx] > 0
+            ? Number(((sheet.colWidths[cIdx] - 10) / 7.8).toFixed(2))
+            : 0;
+        const existingWidthChars = typeof col.width === 'number' && col.width > 0 ? col.width : 0;
+        let autoFitChars = !sheet.isRawGrid && sheet.headers?.[cIdx]
+          ? String(sheet.headers[cIdx]).length + 4
+          : 10;
 
-      for (let rIdx = 0; rIdx < totalRowsToWrite; rIdx++) {
-        const coord = `${rIdx}-${cIdx}`;
-        if (horizontalMergedOrigins.has(coord)) continue;
-        const disp = sheet.cellDisplayValues?.[coord];
-        const raw = sheetRows[rIdx]?.[cIdx];
-        const cellText = disp !== undefined && disp !== ''
-          ? disp
-          : raw !== null && raw !== undefined
-            ? String(raw)
-            : '';
-        if (!cellText) continue;
-        const st = sheet.cellStyles?.[coord];
-        const lines = cellText.split(/\r?\n/);
-        const maxLineLen = lines.reduce((m, l) => Math.max(m, l.length), 0);
-        const fontFactor = (st?.fontSize && st.fontSize > 11 ? st.fontSize / 11 : 1) * (st?.bold ? 1.08 : 1);
-        const needed = Math.ceil(maxLineLen * fontFactor) + 3.5;
-        if (needed > autoFitChars) {
-          autoFitChars = needed;
+        for (let rIdx = 0; rIdx < totalRowsToWrite; rIdx++) {
+          const coord = `${rIdx}-${cIdx}`;
+          if (horizontalMergedOrigins.has(coord)) continue;
+          const disp = sheet.cellDisplayValues?.[coord];
+          const raw = sheetRows[rIdx]?.[cIdx];
+          const cellText = disp !== undefined && disp !== ''
+            ? disp
+            : raw !== null && raw !== undefined
+              ? String(raw)
+              : '';
+          if (!cellText) continue;
+          const st = sheet.cellStyles?.[coord];
+          const lines = cellText.split(/\r?\n/);
+          const maxLineLen = lines.reduce((m, l) => Math.max(m, l.length), 0);
+          const fontFactor = (st?.fontSize && st.fontSize > 11 ? st.fontSize / 11 : 1) * (st?.bold ? 1.08 : 1);
+          const needed = Math.ceil(maxLineLen * fontFactor) + 3.5;
+          if (needed > autoFitChars) {
+            autoFitChars = needed;
+          }
         }
+        const targetCharWidth = Math.min(68, Math.max(10, userWidthChars, existingWidthChars, autoFitChars));
+        col.width = Number(targetCharWidth.toFixed(2));
       }
-      const targetCharWidth = Math.min(68, Math.max(10, userWidthChars, existingWidthChars, autoFitChars));
-      col.width = Number(targetCharWidth.toFixed(2));
     }
 
-    // Re-incrustar imágenes / logos cuando la hoja no las tiene aún en el binario base
+    // Re-embed images only when missing from the underlying worksheet binary
     const currentWsImages = typeof (ws as any).getImages === 'function' ? ((ws as any).getImages() || []) : [];
     if (currentWsImages.length === 0 && Array.isArray(sheet.images) && sheet.images.length > 0) {
       for (const img of sheet.images) {
@@ -1584,6 +1846,7 @@ export async function createExcelDocumentFromTemplate(
     totalRows: draftDoc.totalRows,
     totalColumns: draftDoc.totalColumns,
     rawBase64,
+    masterRawBase64: rawBase64,
     folderId: folderId || undefined
   };
 }
@@ -1666,11 +1929,10 @@ export async function openDocumentInComputerExcel(doc: UploadedDocument): Promis
         : '';
   const safeName = hasAnyExt ? doc.name : `${doc.name}${fallbackExt}`;
 
-  // Ensure exact binary is used (either original preserved rawBase64 or rebuilt with full styles when edited in-app)
-  let base64ToUse = doc.rawBase64;
-  if (isSpreadsheet && doc.sheetsModifiedAfterRaw) {
-    base64ToUse = await rebuildWorkbookBase64FromDocOffThread(doc);
-  }
+  // Ensure exact binary is used (either untouched original rawBase64 or diff-patched original when edited in-app)
+  let base64ToUse = doc.sheetsModifiedAfterRaw
+    ? await rebuildWorkbookBase64FromDocOffThread(doc)
+    : (doc.masterRawBase64 || doc.rawBase64);
   if (!base64ToUse && doc.id && !doc.sheetsModifiedAfterRaw) {
     try {
       const res = await fetch(`/api/uploaded-documents/${encodeURIComponent(doc.id)}/download?_t=${Date.now()}`, { cache: 'no-store' });

@@ -4263,7 +4263,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       if (fullDocs.length > 0 && fullDocs.length === uploadedDocuments.length) {
         idbSet(STORAGE_KEYS.DOCUMENTS, uploadedDocuments).catch(() => {});
       }
-      const lightweight = uploadedDocuments.map(d => ({ ...d, rawBase64: undefined }));
+      const lightweight = uploadedDocuments.map(d => ({ ...d, rawBase64: undefined, masterRawBase64: undefined }));
       safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(lightweight));
     }, 350);
     return () => clearTimeout(handle);
@@ -5984,9 +5984,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             }
             return localMatch;
           }
-          if (doc.rawBase64) return doc;
-          const fallbackRaw = serverMatch?.rawBase64 || localMatch?.rawBase64;
-          return fallbackRaw ? { ...doc, rawBase64: fallbackRaw } : doc;
+          const fallbackRaw = doc.rawBase64 || serverMatch?.rawBase64 || localMatch?.rawBase64;
+          const fallbackMaster = doc.masterRawBase64 || serverMatch?.masterRawBase64 || localMatch?.masterRawBase64 || fallbackRaw;
+          if (!fallbackRaw && !fallbackMaster) return doc;
+          return {
+            ...doc,
+            ...(fallbackRaw ? { rawBase64: fallbackRaw } : {}),
+            ...(fallbackMaster ? { masterRawBase64: fallbackMaster } : {})
+          };
         });
         if (JSON.stringify(mergedDocs) !== JSON.stringify(uploadedDocumentsRef.current)) {
           uploadedDocumentsRef.current = mergedDocs;
@@ -5995,7 +6000,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           if (hasOnlyFullDocs) {
             idbSet(STORAGE_KEYS.DOCUMENTS, mergedDocs).catch(() => {});
           }
-          safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(mergedDocs.map(d => ({ ...d, rawBase64: undefined }))));
+          safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(mergedDocs.map(d => ({ ...d, rawBase64: undefined, masterRawBase64: undefined }))));
         }
       }
 
@@ -6617,6 +6622,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             const mergedDocItem: UploadedDocument = {
               ...docItem,
               rawBase64: docItem.rawBase64 || existingDoc?.rawBase64,
+              masterRawBase64: docItem.masterRawBase64 || existingDoc?.masterRawBase64 || existingDoc?.rawBase64,
               isDeferredPayload: docItem.isDeferredPayload ?? false
             };
             const prevDocsList = uploadedDocumentsRef.current || [];
@@ -6628,7 +6634,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             setUploadedDocuments(updated);
             if (!mergedDocItem.isDeferredPayload) {
               idbSet(STORAGE_KEYS.DOCUMENTS, updated).catch(() => {});
-              safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined }))));
+              safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined, masterRawBase64: undefined }))));
             }
           } else if (payload && payload.type === 'uploaded_document_deleted' && payload.documentId) {
             const delId = payload.documentId;
@@ -6638,7 +6644,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             uploadedDocumentsRef.current = updated;
             setUploadedDocuments(updated);
             idbSet(STORAGE_KEYS.DOCUMENTS, updated).catch(() => {});
-            safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined }))));
+            safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined, masterRawBase64: undefined }))));
           } else if (payload && payload.type === 'document_folder_updated' && payload.folder) {
             if (payload.clientId && payload.clientId === clientSessionId.current) return;
             const folderItem = payload.folder as DocumentFolder;
@@ -7001,6 +7007,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         const mergedDocItem: UploadedDocument = {
           ...docItem,
           rawBase64: docItem.rawBase64 || existingDoc?.rawBase64,
+          masterRawBase64: docItem.masterRawBase64 || existingDoc?.masterRawBase64 || existingDoc?.rawBase64,
           isDeferredPayload: docItem.isDeferredPayload ?? false
         };
         const prevDocsList = uploadedDocumentsRef.current || [];
@@ -7011,7 +7018,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         uploadedDocumentsRef.current = updated;
         setUploadedDocuments(updated);
         idbSet(STORAGE_KEYS.DOCUMENTS, updated).catch(() => {});
-        safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined }))));
+        safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined, masterRawBase64: undefined }))));
       } else if (e.data && e.data.type === 'uploaded_document_deleted' && e.data.documentId) {
         const delId = e.data.documentId;
         trackLocalDeletion(delId);
@@ -7182,7 +7189,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         settings: settingsRef.current,
         uploadedDocuments: (uploadedDocumentsRef.current || [])
           .filter(d => d && d.id && !delDocs.has(d.id) && !isRecentlyLocallyDeleted(d.id))
-          .map(d => ({ ...d, rawBase64: undefined })),
+          .map(d => ({ ...d, rawBase64: undefined, masterRawBase64: undefined })),
         documentFolders: (documentFoldersRef.current || []).filter(f => f && f.id && !delFolders.has(f.id) && !isRecentlyLocallyDeleted(f.id)),
         users: (usersRef.current || []).filter(u => u && u.id && !delUsers.has(u.id) && !isRecentlyLocallyDeleted(u.id) && !FAKE_USER_IDS.has(u.id) && u.displayName !== 'Administrador Principal'),
         schedules: (schedulesRef.current || []).filter(s => s && s.id && !delSchedules.has(s.id) && !isRecentlyLocallyDeleted(s.id) && !isLegacyMockSchedule(s)),
@@ -8831,7 +8838,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
   const savePendingDocRecovery = (docPayload: UploadedDocument) => {
     try {
-      const { rawBase64: _raw, isDeferredPayload: _def, hasRawBinary: _has, ...slimPayload } = docPayload;
+      const { rawBase64: _raw, masterRawBase64: _masterRaw, isDeferredPayload: _def, hasRawBinary: _has, ...slimPayload } = docPayload;
       localStorage.setItem(`${DOC_RECOVERY_KEY_PREFIX}${docPayload.id}`, JSON.stringify(slimPayload));
     } catch {}
   };
@@ -8897,10 +8904,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     uploadedDocumentsRef.current = updated;
     setUploadedDocuments(updated);
     idbSet(STORAGE_KEYS.DOCUMENTS, updated).catch(() => {});
-    safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined }))));
+    safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined, masterRawBase64: undefined }))));
 
     try {
-      roundsChannel.current?.postMessage({ type: 'uploaded_document_updated', document: { ...newDoc, rawBase64: undefined } });
+      roundsChannel.current?.postMessage({ type: 'uploaded_document_updated', document: { ...newDoc, rawBase64: undefined, masterRawBase64: undefined } });
     } catch {}
 
     options?.onOptimistic?.(newDoc);
@@ -8936,6 +8943,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     const stampedDoc: UploadedDocument = {
       ...updatedDoc,
       rawBase64: updatedDoc.rawBase64 || existingLocal?.rawBase64,
+      masterRawBase64: updatedDoc.masterRawBase64 || existingLocal?.masterRawBase64 || existingLocal?.rawBase64,
       isDeferredPayload: false,
       updatedAt: new Date(Math.max(Date.now(), prevTs + 1)).toISOString()
     };
@@ -8947,20 +8955,20 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       setTimeout(() => {
         const snapshotList = uploadedDocumentsRef.current || updated;
         idbSet(STORAGE_KEYS.DOCUMENTS, snapshotList).catch(() => {});
-        safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(snapshotList.map(d => ({ ...d, rawBase64: undefined }))));
+        safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(snapshotList.map(d => ({ ...d, rawBase64: undefined, masterRawBase64: undefined }))));
       }, 120);
     } else {
       idbSet(STORAGE_KEYS.DOCUMENTS, updated).catch(() => {});
-      safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined }))));
+      safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined, masterRawBase64: undefined }))));
     }
 
     const { isDeferredPayload: _omitDef, hasRawBinary: _omitHasRaw, ...cleanStamped } = stampedDoc;
     const payloadDoc: UploadedDocument = options?.omitRawBase64
-      ? { ...cleanStamped, rawBase64: undefined }
+      ? { ...cleanStamped, rawBase64: undefined, masterRawBase64: undefined }
       : cleanStamped;
 
     try {
-      roundsChannel.current?.postMessage({ type: 'uploaded_document_updated', document: { ...payloadDoc, rawBase64: undefined } });
+      roundsChannel.current?.postMessage({ type: 'uploaded_document_updated', document: { ...payloadDoc, rawBase64: undefined, masterRawBase64: undefined } });
     } catch {}
 
     const skipGlobalBadge = options?.skipGlobalSyncBadge !== false;
@@ -9010,22 +9018,23 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     const stampedDoc: UploadedDocument = {
       ...updatedDoc,
       rawBase64: updatedDoc.rawBase64 || existingLocal?.rawBase64,
+      masterRawBase64: updatedDoc.masterRawBase64 || existingLocal?.masterRawBase64 || existingLocal?.rawBase64,
       isDeferredPayload: false,
       updatedAt: new Date(Math.max(Date.now(), prevTs + 1)).toISOString()
     };
     trackLocalCreation(stampedDoc.id);
     const updated = (uploadedDocumentsRef.current || []).map(d => d.id === stampedDoc.id ? stampedDoc : d);
     uploadedDocumentsRef.current = updated;
-    safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined }))));
+    safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined, masterRawBase64: undefined }))));
 
     const { isDeferredPayload: _omitDef, hasRawBinary: _omitHasRaw, ...cleanStamped } = stampedDoc;
     const payloadDoc: UploadedDocument = options?.omitRawBase64 !== false
-      ? { ...cleanStamped, rawBase64: undefined }
+      ? { ...cleanStamped, rawBase64: undefined, masterRawBase64: undefined }
       : cleanStamped;
 
     savePendingDocRecovery(payloadDoc);
     try {
-      roundsChannel.current?.postMessage({ type: 'uploaded_document_updated', document: { ...payloadDoc, rawBase64: undefined } });
+      roundsChannel.current?.postMessage({ type: 'uploaded_document_updated', document: { ...payloadDoc, rawBase64: undefined, masterRawBase64: undefined } });
     } catch {}
 
     try {
@@ -9071,7 +9080,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     uploadedDocumentsRef.current = updated;
     setUploadedDocuments(updated);
     idbSet(STORAGE_KEYS.DOCUMENTS, updated).catch(() => {});
-    safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined }))));
+    safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined, masterRawBase64: undefined }))));
     try {
       roundsChannel.current?.postMessage({ type: 'uploaded_document_deleted', documentId: id });
     } catch {}

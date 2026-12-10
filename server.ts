@@ -627,7 +627,7 @@ function buildLiteUploadedDocServer(doc: any): any {
         isDeferred: true
       }))
     : [];
-  const { rawBase64, ...rest } = doc;
+  const { rawBase64, masterRawBase64: _masterRaw, ...rest } = doc;
   return {
     ...rest,
     sheets: liteSheets,
@@ -2007,6 +2007,9 @@ function mergeAppData(incoming: any) {
           if (key === 'uploadedDocuments') {
             if (!chosen.rawBase64 && (existing.rawBase64 || cleanItem.rawBase64)) {
               chosen.rawBase64 = cleanItem.rawBase64 || existing.rawBase64;
+            }
+            if (!chosen.masterRawBase64 && (existing.masterRawBase64 || cleanItem.masterRawBase64 || existing.rawBase64)) {
+              chosen.masterRawBase64 = cleanItem.masterRawBase64 || existing.masterRawBase64 || existing.rawBase64;
             }
             if (cleanItem.isDeferredPayload && Array.isArray(existing.sheets) && existing.sheets.length > 0) {
               chosen.sheets = existing.sheets;
@@ -4608,7 +4611,12 @@ const handleUpsertUploadedDocument = async (req: express.Request, res: express.R
         savedDoc = {
           ...(existing || {}),
           ...patchPayload,
-          ...(existing?.rawBase64 ? { rawBase64: existing.rawBase64 } : {})
+          ...(existing?.rawBase64 ? { rawBase64: existing.rawBase64 } : {}),
+          ...(existing?.masterRawBase64
+            ? { masterRawBase64: existing.masterRawBase64 }
+            : existing?.rawBase64
+              ? { masterRawBase64: existing.rawBase64 }
+              : {})
         };
       }
     } catch (patchErr) {
@@ -4627,6 +4635,9 @@ const handleUpsertUploadedDocument = async (req: express.Request, res: express.R
     if (!savedDoc.rawBase64 && dbExisting?.rawBase64) {
       savedDoc.rawBase64 = dbExisting.rawBase64;
     }
+    if (!savedDoc.masterRawBase64) {
+      savedDoc.masterRawBase64 = dbExisting?.masterRawBase64 || dbExisting?.rawBase64 || savedDoc.rawBase64;
+    }
     pgOk = await pgUpsert('uploaded_documents', savedDoc.id, savedDoc, Boolean(item.forceRestore));
     if (pgPool && !pgOk) {
       return res.status(503).json({ error: "PostgreSQL save failed for uploaded document" });
@@ -4637,7 +4648,7 @@ const handleUpsertUploadedDocument = async (req: express.Request, res: express.R
   else store.uploadedDocuments.push(savedDoc);
 
   scheduleSaveToDisk();
-  const { rawBase64: savedBinary, ...savedMeta } = savedDoc;
+  const { rawBase64: savedBinary, masterRawBase64: _savedMaster, ...savedMeta } = savedDoc;
   const slimDoc = {
     ...savedMeta,
     hasRawBinary: Boolean(savedBinary || existing?.hasRawBinary),

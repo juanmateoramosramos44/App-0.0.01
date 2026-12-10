@@ -90,6 +90,7 @@ export const EquipmentResumeView: React.FC = () => {
   // Excel Import & Document Extraction State
   const [excelFileName, setExcelFileName] = useState<string>('');
   const [parsedUploadedDocs, setParsedUploadedDocs] = useState<Omit<UploadedDocument, 'id'>[]>([]);
+  const [previewSheetIdx, setPreviewSheetIdx] = useState<number>(0);
   const [uploadTargetFolderId, setUploadTargetFolderId] = useState<string>('');
   const [isParsingExcel, setIsParsingExcel] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
@@ -117,6 +118,7 @@ export const EquipmentResumeView: React.FC = () => {
       );
 
       setParsedUploadedDocs(parsedList);
+      setPreviewSheetIdx(0);
     } catch (err: any) {
       console.error('Error parsing file:', err);
       setImportError(err?.message || 'Error al procesar el archivo seleccionado.');
@@ -458,37 +460,73 @@ export const EquipmentResumeView: React.FC = () => {
                       </span>
                     </div>
 
-                    <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white max-h-52">
-                      <table className="min-w-full text-left text-[11px] border-collapse">
-                        <tbody className="divide-y divide-slate-100 text-slate-700">
-                          {parsedUploadedDocs[0].sheets[0].rows.slice(0, 6).map((row, rIdx) => (
-                            <tr key={rIdx}>
-                              <td className="px-2 py-1 text-slate-400 border-r border-slate-200 bg-slate-50 font-mono text-[10px] w-8 text-center">
-                                {rIdx + 1}
-                              </td>
-                              {parsedUploadedDocs[0].sheets[0].headers.slice(0, 8).map((_, cIdx) => {
-                                const st = parsedUploadedDocs[0].sheets[0].cellStyles?.[`${rIdx}-${cIdx}`];
-                                const disp = parsedUploadedDocs[0].sheets[0].cellDisplayValues?.[`${rIdx}-${cIdx}`];
-                                return (
-                                  <td
-                                    key={cIdx}
-                                    style={{
-                                      backgroundColor: st?.bgColor || undefined,
-                                      color: st?.textColor || undefined,
-                                      fontWeight: st?.bold ? 700 : undefined,
-                                      textAlign: st?.align || undefined
-                                    }}
-                                    className="px-2.5 py-1 border-r border-slate-200 truncate max-w-[160px]"
-                                  >
-                                    {disp !== undefined && disp !== '' ? disp : String(row[cIdx] ?? '')}
+                    {parsedUploadedDocs[0].sheets.length > 1 && (
+                      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                        {parsedUploadedDocs[0].sheets.map((sh, sIdx) => {
+                          const activeTab = Math.min(previewSheetIdx, parsedUploadedDocs[0].sheets.length - 1) === sIdx;
+                          return (
+                            <button
+                              key={`${sh.name}-${sIdx}`}
+                              type="button"
+                              onClick={() => setPreviewSheetIdx(sIdx)}
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                                activeTab
+                                  ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
+                                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                              }`}
+                            >
+                              {sh.tabColor && (
+                                <span
+                                  className="w-2 h-2 rounded-full shrink-0 border border-black/15"
+                                  style={{ backgroundColor: sh.tabColor }}
+                                />
+                              )}
+                              <span>{sh.name}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {(() => {
+                      const activePreviewSheet =
+                        parsedUploadedDocs[0].sheets[
+                          Math.min(previewSheetIdx, Math.max(0, parsedUploadedDocs[0].sheets.length - 1))
+                        ] || parsedUploadedDocs[0].sheets[0];
+                      return (
+                        <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white max-h-52">
+                          <table className="min-w-full text-left text-[11px] border-collapse">
+                            <tbody className="divide-y divide-slate-100 text-slate-700">
+                              {activePreviewSheet.rows.slice(0, 8).map((row, rIdx) => (
+                                <tr key={rIdx}>
+                                  <td className="px-2 py-1 text-slate-400 border-r border-slate-200 bg-slate-50 font-mono text-[10px] w-8 text-center">
+                                    {rIdx + 1}
                                   </td>
-                                );
-                              })}
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
+                                  {activePreviewSheet.headers.slice(0, 8).map((_, cIdx) => {
+                                    const st = activePreviewSheet.cellStyles?.[`${rIdx}-${cIdx}`];
+                                    const disp = activePreviewSheet.cellDisplayValues?.[`${rIdx}-${cIdx}`];
+                                    return (
+                                      <td
+                                        key={cIdx}
+                                        style={{
+                                          backgroundColor: st?.bgColor || undefined,
+                                          color: st?.textColor || undefined,
+                                          fontWeight: st?.bold ? 700 : undefined,
+                                          textAlign: st?.align || undefined
+                                        }}
+                                        className="px-2.5 py-1 border-r border-slate-200 truncate max-w-[160px]"
+                                      >
+                                        {disp !== undefined && disp !== '' ? disp : String(row[cIdx] ?? '')}
+                                      </td>
+                                    );
+                                  })}
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      );
+                    })()}
                   </div>
                 ) : (
                   <div className="border border-slate-200 rounded-2xl p-4 bg-slate-50/60 flex items-center justify-between gap-3">
