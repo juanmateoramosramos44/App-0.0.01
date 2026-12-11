@@ -4893,13 +4893,16 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
   const fileName = hasExt ? rawName : `${rawName}${fallbackExt}`;
   const ext = (String(doc.originalExtension || fileName.split('.').pop() || '')).toLowerCase().replace(/^\./, '');
   const mappedMime = ext ? SERVER_EXTENSION_MIME_MAP[ext] : '';
-  const rawMime = typeof doc.mimeType === 'string' && doc.mimeType && doc.mimeType !== 'application/octet-stream'
-    ? doc.mimeType
-    : mappedMime || (doc.type === 'pdf'
-      ? 'application/pdf'
-      : (doc.type === 'excel' || doc.type === 'csv')
-        ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-        : 'application/octet-stream');
+  const storedMime = typeof doc.mimeType === 'string' ? doc.mimeType.trim() : '';
+  const rawMime = mappedMime
+    ? mappedMime
+    : (storedMime && storedMime !== 'application/octet-stream' && storedMime !== 'binary/octet-stream'
+      ? storedMime
+      : (doc.type === 'pdf'
+        ? 'application/pdf'
+        : (doc.type === 'excel' || doc.type === 'csv')
+          ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+          : 'application/octet-stream'));
 
   return { ok: true, status: 200, doc, buffer, fileName, rawMime, ext };
 }
@@ -4916,7 +4919,7 @@ function streamBinaryResponse(
   const ext = resolved.ext || '';
 
   res.setTimeout(0);
-  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Cache-Control", disposition === 'inline' ? "private, max-age=3600" : "no-store");
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Accept-Ranges", "bytes");
 

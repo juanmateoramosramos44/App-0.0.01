@@ -391,7 +391,7 @@ export function uploadedDocToFortuneSheets(doc: UploadedDocument): Sheet[] {
       column: minVisibleCols,
       showGridLines: sheet.showGridLines === false ? 0 : 1,
       defaultColWidth: 110,
-      defaultRowHeight: 24,
+      defaultRowHeight: sheet.defaultRowHeightPx || 24,
       celldata,
       images,
       config: {
@@ -411,12 +411,19 @@ export function uploadedDocToFortuneSheets(doc: UploadedDocument): Sheet[] {
  */
 export function fortuneSheetsToUploadedSheets(
   fortuneSheets: Sheet[],
-  prevSheets?: UploadedDocumentSheet[]
+  prevSheets?: UploadedDocumentSheet[],
+  editedStyleCoordsBySheet?: Record<number, Set<string>>
 ): UploadedDocumentSheet[] {
   return (fortuneSheets || []).map((fs, sIdx) => {
     const prevSheet =
       prevSheets?.find(ps => ps && fs.name && ps.name === fs.name) ||
       prevSheets?.[sIdx];
+    const sheetEditedCoords = editedStyleCoordsBySheet?.[sIdx];
+    const mergedEditedStyleCoords =
+      editedStyleCoordsBySheet !== undefined
+        ? Array.from(new Set([...(prevSheet?.editedStyleCoords || []), ...(sheetEditedCoords ? Array.from(sheetEditedCoords) : [])]))
+        : prevSheet?.editedStyleCoords;
+    const editedSet = mergedEditedStyleCoords ? new Set(mergedEditedStyleCoords) : null;
 
     // Recolectar celdas desde `data` (matriz 2D activa en FortuneSheet) o `celldata`
     const cellMap = new Map<string, Cell>();
@@ -656,7 +663,13 @@ export function fortuneSheetsToUploadedSheets(
           const ffVal = cell.ff ?? firstInlineRun?.ff;
           if (typeof ffVal === 'string' && ffVal) { st.fontFamily = ffVal; hasStyle = true; }
           const align = fortuneHtToAlign(cell.ht);
-          if (align) { st.align = align; hasStyle = true; }
+          if (align) {
+            st.align = align;
+            hasStyle = true;
+          } else if (prevStyle?.align === 'justify' && !editedSet?.has(coord)) {
+            st.align = 'justify';
+            hasStyle = true;
+          }
           const valign = fortuneVtToValign(cell.vt);
           if (valign) { st.valign = valign; hasStyle = true; }
           if (String(cell.tb) === '2') { st.wrapText = true; hasStyle = true; }
@@ -737,6 +750,8 @@ export function fortuneSheetsToUploadedSheets(
       totalColumns: headers.length,
       colWidths,
       rowHeights,
+      ...(prevSheet?.defaultRowHeightPx ? { defaultRowHeightPx: prevSheet.defaultRowHeightPx } : {}),
+      ...(mergedEditedStyleCoords !== undefined ? { editedStyleCoords: mergedEditedStyleCoords } : {}),
       merges,
       cellStyles,
       cellFormulas,

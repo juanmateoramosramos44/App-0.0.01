@@ -566,20 +566,67 @@ export function downloadSchedulePdf(params: ScheduleExportParams): void {
 export async function downloadScheduleExcel(params: ScheduleExportParams): Promise<void> {
   const { periodLabel, periodSublabel, displayedDays, technicians, schedules, hotelInfo } = params;
 
-  const XLSX = await import('xlsx');
+  const ExcelJS = (await import('exceljs')).default;
   const hotelName = (hotelInfo?.hotelName || 'HOTEL MANTENIMIENTO').toUpperCase();
+  const rgbToArgb = (rgb: [number, number, number]): string =>
+    `FF${rgb.map(n => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0')).join('').toUpperCase()}`;
 
-  const sheetData: any[][] = [];
+  const wb = new ExcelJS.Workbook();
+  const now = new Date();
+  wb.creator = hotelName;
+  wb.created = now;
+  wb.modified = now;
 
-  // Header Title Rows
-  sheetData.push([hotelName]);
-  sheetData.push(['DEPARTAMENTO DE MANTENIMIENTO E INGENIERÍA HOTELERA']);
-  sheetData.push([`PROGRAMACIÓN OFICIAL DE TURNOS - PERÍODO: ${periodLabel} (${periodSublabel})`]);
-  sheetData.push([`Fecha de Generación: ${new Date().toLocaleDateString('es-CO')} ${new Date().toLocaleTimeString('es-CO')}`]);
-  sheetData.push([]); // blank separator
+  const totalCols = 3 + displayedDays.length + 3;
+  const ws = wb.addWorksheet('Turnos_Quincenales', {
+    views: [{ showGridLines: true, state: 'frozen', ySplit: 6, xSplit: 3 }]
+  });
 
-  // Table Column Headers
-  const headerRow = [
+  const thinBorder = {
+    top: { style: 'thin' as const, color: { argb: 'FFCBD5E1' } },
+    right: { style: 'thin' as const, color: { argb: 'FFCBD5E1' } },
+    bottom: { style: 'thin' as const, color: { argb: 'FFCBD5E1' } },
+    left: { style: 'thin' as const, color: { argb: 'FFCBD5E1' } }
+  };
+
+  // Column widths
+  ws.getColumn(1).width = 6;
+  ws.getColumn(2).width = 28;
+  ws.getColumn(3).width = 18;
+  for (let i = 0; i < displayedDays.length; i++) {
+    ws.getColumn(4 + i).width = 15;
+  }
+  ws.getColumn(4 + displayedDays.length).width = 13;
+  ws.getColumn(5 + displayedDays.length).width = 13;
+  ws.getColumn(6 + displayedDays.length).width = 15;
+
+  // Title banner rows 1..4
+  const bannerRows: Array<{ text: string; bg: string; fg: string; size: number; height: number }> = [
+    { text: hotelName, bg: 'FF0F172A', fg: 'FFFFFFFF', size: 13, height: 24 },
+    { text: 'DEPARTAMENTO DE MANTENIMIENTO E INGENIERÍA HOTELERA', bg: 'FF1E293B', fg: 'FFE2E8F0', size: 10, height: 20 },
+    { text: `PROGRAMACIÓN OFICIAL DE TURNOS - PERÍODO: ${periodLabel} (${periodSublabel})`, bg: 'FF0F766E', fg: 'FFFFFFFF', size: 11, height: 22 },
+    { text: `Fecha de Generación: ${now.toLocaleDateString('es-CO')} ${now.toLocaleTimeString('es-CO')}`, bg: 'FFF1F5F9', fg: 'FF334155', size: 10, height: 18 }
+  ];
+
+  bannerRows.forEach((b, idx) => {
+    const r = ws.getRow(idx + 1);
+    r.height = b.height;
+    r.getCell(1).value = b.text;
+    for (let c = 1; c <= totalCols; c++) {
+      const cell = r.getCell(c);
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: b.bg } };
+      cell.font = { bold: idx < 3, size: b.size, color: { argb: b.fg } };
+      cell.alignment = { horizontal: 'center', vertical: 'middle' };
+    }
+    if (totalCols > 1) {
+      ws.mergeCells(idx + 1, 1, idx + 1, totalCols);
+    }
+  });
+
+  ws.getRow(5).height = 10;
+
+  // Table Column Headers (row 6)
+  const headerTitles = [
     'N°',
     'Colaborador / Técnico',
     'Cargo',
@@ -588,24 +635,47 @@ export async function downloadScheduleExcel(params: ScheduleExportParams): Promi
     'Total Horas',
     'Total Descansos'
   ];
-  sheetData.push(headerRow);
+  const headerRow = ws.getRow(6);
+  headerRow.height = 26;
+  headerTitles.forEach((title, idx) => {
+    const cell = headerRow.getCell(idx + 1);
+    cell.value = title;
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F766E' } };
+    cell.font = { bold: true, size: 10, color: { argb: 'FFFFFFFF' } };
+    cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+    cell.border = {
+      ...thinBorder,
+      bottom: { style: 'medium', color: { argb: 'FF065F46' } }
+    };
+  });
 
   // Technician Rows
+  let currentRowIdx = 7;
   technicians.forEach((tech, idx) => {
     let workedCount = 0;
     let restCount = 0;
     let totalHours = 0;
+    const row = ws.getRow(currentRowIdx++);
+    row.height = 22;
+    const zebraBg = idx % 2 === 0 ? 'FFFFFFFF' : 'FFF8FAFC';
 
-    const row = [
-      idx + 1,
-      tech.displayName || tech.email || 'Técnico',
-      tech.role === 'admin' ? 'Administrador' : (tech.role || 'Técnico')
-    ];
+    const setBaseCell = (col: number, value: string | number, align: 'center' | 'left' = 'center', bold = false) => {
+      const cell = row.getCell(col);
+      cell.value = value;
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: zebraBg } };
+      cell.font = { bold, size: 10, color: { argb: 'FF0F172A' } };
+      cell.alignment = { horizontal: align, vertical: 'middle' };
+      cell.border = thinBorder;
+    };
 
-    displayedDays.forEach(day => {
-      const sched = schedules.find(s => 
-        (s.technicianId === tech.id || 
-         (!s.technicianId && s.technicianName && tech.displayName && s.technicianName.toLowerCase().trim() === tech.displayName.toLowerCase().trim())
+    setBaseCell(1, idx + 1, 'center', true);
+    setBaseCell(2, tech.displayName || tech.email || 'Técnico', 'left', true);
+    setBaseCell(3, tech.role === 'admin' ? 'Administrador' : (tech.role || 'Técnico'), 'center', false);
+
+    displayedDays.forEach((day, dIdx) => {
+      const sched = schedules.find(s =>
+        (s.technicianId === tech.id ||
+          (!s.technicianId && s.technicianName && tech.displayName && s.technicianName.toLowerCase().trim() === tech.displayName.toLowerCase().trim())
         ) && s.date === day.dateIso
       );
 
@@ -616,56 +686,96 @@ export async function downloadScheduleExcel(params: ScheduleExportParams): Promi
         totalHours += getExportShiftHours(sched);
       }
 
-      row.push(cellInfo.code);
+      const cell = row.getCell(4 + dIdx);
+      cell.value = cellInfo.code;
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: rgbToArgb(cellInfo.bgColor) } };
+      cell.font = { bold: !cellInfo.isOff, size: 10, color: { argb: rgbToArgb(cellInfo.textColor) } };
+      cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+      cell.border = thinBorder;
     });
 
-    row.push(workedCount);
-    row.push(Math.round(totalHours * 10) / 10);
-    row.push(restCount);
-    sheetData.push(row);
+    setBaseCell(4 + displayedDays.length, workedCount, 'center', true);
+    setBaseCell(5 + displayedDays.length, Math.round(totalHours * 10) / 10, 'center', true);
+    setBaseCell(6 + displayedDays.length, restCount, 'center', true);
   });
 
   // Daily Coverage Summary Row
-  const coverageRow: any[] = ['-', 'PERSONAL ACTIVO EN TURNO', '-'];
-  displayedDays.forEach(day => {
+  const covRow = ws.getRow(currentRowIdx++);
+  covRow.height = 22;
+  const setCovCell = (col: number, value: string | number, align: 'center' | 'left' = 'center') => {
+    const cell = covRow.getCell(col);
+    cell.value = value;
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
+    cell.font = { bold: true, size: 10, color: { argb: 'FF0F172A' } };
+    cell.alignment = { horizontal: align, vertical: 'middle' };
+    cell.border = thinBorder;
+  };
+  setCovCell(1, '-', 'center');
+  setCovCell(2, 'PERSONAL ACTIVO EN TURNO', 'left');
+  setCovCell(3, '-', 'center');
+  displayedDays.forEach((day, dIdx) => {
     const active = technicians.filter(tech => {
-      const s = schedules.find(x => 
-        (x.technicianId === tech.id || 
-         (!x.technicianId && x.technicianName && tech.displayName && x.technicianName.toLowerCase().trim() === tech.displayName.toLowerCase().trim())
+      const s = schedules.find(x =>
+        (x.technicianId === tech.id ||
+          (!x.technicianId && x.technicianName && tech.displayName && x.technicianName.toLowerCase().trim() === tech.displayName.toLowerCase().trim())
         ) && x.date === day.dateIso
       );
       return s && s.shiftType !== 'descanso';
     }).length;
-    coverageRow.push(active);
+    setCovCell(4 + dIdx, active, 'center');
   });
-  coverageRow.push('-');
-  coverageRow.push('-');
-  coverageRow.push('-');
-  sheetData.push(coverageRow);
+  setCovCell(4 + displayedDays.length, '-', 'center');
+  setCovCell(5 + displayedDays.length, '-', 'center');
+  setCovCell(6 + displayedDays.length, '-', 'center');
 
-  sheetData.push([]);
-  sheetData.push(['CONVENCIONES:', 'M: Mañana (06:00-15:00)', 'T: Tarde (13:00-22:00)', 'N: Noche (21:00-06:00)', 'SUP: Supervisor (10:00-19:00)', 'INT: Turno Intermedio (08:00-17:00)', 'DESC: Descanso']);
-  sheetData.push([]);
-  sheetData.push(['Elaborado por: Juan Mateo Ramos (Jefe de Mantenimiento)', '', 'Aprobado por: Gerencia General', '', 'Notificado a Operaciones: Mauricio Marín']);
+  currentRowIdx += 1;
+  const convRow = ws.getRow(currentRowIdx++);
+  convRow.height = 20;
+  [
+    'CONVENCIONES:',
+    'M: Mañana (06:00-15:00)',
+    'T: Tarde (13:00-22:00)',
+    'N: Noche (21:00-06:00)',
+    'SUP: Supervisor (10:00-19:00)',
+    'INT: Turno Intermedio (08:00-17:00)',
+    'DESC: Descanso'
+  ].forEach((txt, cIdx) => {
+    const c = convRow.getCell(cIdx + 1);
+    c.value = txt;
+    c.font = { bold: cIdx === 0, size: 9.5, color: { argb: 'FF334155' } };
+    c.alignment = { vertical: 'middle' };
+  });
 
-  const ws = XLSX.utils.aoa_to_sheet(sheetData);
+  currentRowIdx += 1;
+  const sigRow = ws.getRow(currentRowIdx);
+  sigRow.height = 20;
+  [
+    'Elaborado por: Juan Mateo Ramos (Jefe de Mantenimiento)',
+    '',
+    'Aprobado por: Gerencia General',
+    '',
+    'Notificado a Operaciones: Mauricio Marín'
+  ].forEach((txt, cIdx) => {
+    if (!txt) return;
+    const c = sigRow.getCell(cIdx + 1);
+    c.value = txt;
+    c.font = { bold: true, size: 9.5, color: { argb: 'FF1E293B' } };
+  });
 
-  // Set column widths
-  ws['!cols'] = [
-    { wch: 5 },  // N°
-    { wch: 28 }, // Técnico
-    { wch: 20 }, // Cargo
-    ...displayedDays.map(() => ({ wch: 14 })),
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 }
-  ];
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Turnos_Quincenales');
-
+  const outBuf = await wb.xlsx.writeBuffer();
+  const blob = new Blob([outBuf], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  });
+  const url = URL.createObjectURL(blob);
   const cleanFileName = `Programacion_Turnos_${periodLabel.replace(/\s+/g, '_')}_${periodSublabel.replace(/\s+/g, '_')}.xlsx`;
-  XLSX.writeFile(wb, cleanFileName);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = cleanFileName;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
 /**

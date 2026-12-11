@@ -9,21 +9,20 @@ import {
   Maximize,
   Loader2,
   AlertCircle,
-  FileText,
-  Download,
-  ExternalLink
+  FileText
 } from 'lucide-react';
-import { base64ToUint8Array } from '../../utils/excelEngine';
+import { getCachedDocumentBinary, loadDocumentBinary } from '../../utils/documentBinaryCache';
 
-// Configure bundled local Vite worker so PDFs process cleanly off the main thread
+// Local bundled Vite worker (zero external CDNs)
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 interface PdfCanvasViewerProps {
+  docId?: string;
+  updatedAt?: string;
   rawBase64?: string;
   viewUrl?: string;
   fileName: string;
   isFullscreen?: boolean;
-  onManualDownload?: () => void;
 }
 
 interface PdfPageCanvasProps {
@@ -41,8 +40,7 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
     const wrapperRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const renderTaskRef = useRef<pdfjsLib.RenderTask | null>(null);
-    // Progressive/lazy: render visible page 1 immediately, others lazily via IntersectionObserver
-    const [shouldRender, setShouldRender] = useState<boolean>(pageNumber === 1);
+    const [shouldRender, setShouldRender] = useState<boolean>(pageNumber <= 2);
     const [pageDims, setPageDims] = useState<{ width: number; height: number } | null>(null);
 
     const setRefs = useCallback(
@@ -68,14 +66,13 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
               if (entry.intersectionRatio >= 0.3 && onBecameVisible) {
                 onBecameVisible(pageNumber);
               }
-            } else if (totalPages > 12 && pageNumber > 1) {
-              // Release off-screen page canvases on heavy multi-page PDFs to save mobile RAM
+            } else if (totalPages > 18 && pageNumber > 2) {
               setShouldRender(false);
             }
           }
         },
         {
-          rootMargin: totalPages > 12 ? '350px 0px' : '500px 0px',
+          rootMargin: totalPages > 18 ? '550px 0px' : '800px 0px',
           threshold: [0.01, 0.3, 0.65]
         }
       );
@@ -105,7 +102,7 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
           const autoFitScale = targetContainerWidth / baseViewport.width;
           const effectiveScale = Math.max(0.35, Math.min(4, autoFitScale * zoomScale));
           const viewport = page.getViewport({ scale: effectiveScale });
-          const outputScale = Math.min(window.devicePixelRatio || 1, 2);
+          const outputScale = Math.max(1, Math.min(window.devicePixelRatio || 1, 3));
 
           if (!cancelled) {
             setPageDims({
@@ -142,7 +139,7 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
           await renderTask.promise;
         } catch (err: any) {
           if (err?.name !== 'RenderingCancelledException') {
-            console.warn(`Error renderizando página PDF ${pageNumber}:`, err);
+            console.error(`[Visor PDF] Error renderizando página ${pageNumber}:`, err);
           }
         }
       };
@@ -186,22 +183,23 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
 );
 
 export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
+  docId,
+  updatedAt,
   rawBase64,
   viewUrl,
   fileName,
-  isFullscreen = false,
-  onManualDownload
+  isFullscreen = false
 }) => {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const pageElementsRef = useRef<Map<number, HTMLDivElement>>(new Map());
+  const hasSyncCache = Boolean(getCachedDocumentBinary(docId, updatedAt) || rawBase64);
+
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
-  const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [numPages, setNumPages] = useState<number>(0);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [zoomScale, setZoomScale] = useState<number>(1);
   const [containerWidth, setContainerWidth] = useState<number>(820);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [loadProgressPct, setLoadProgressPct] = useState<number | null>(null);
+  const [isLoading, setIsLoading] = useState<boolean>(!hasSyncCache);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const registerPageEl = useCallback((pageNum: number, el: HTMLDivElement | null) => {
@@ -212,7 +210,6 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     }
   }, []);
 
-  // Measure container width responsively so Fit Width adapts cleanly on mobile and desktop
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
@@ -230,72 +227,45 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     return () => window.removeEventListener('resize', updateWidth);
   }, []);
 
-  // Load PDF cleanly via binary stream (fetch -> blob -> ObjectURL) with generous timeout and zero size limits
   useEffect(() => {
     let cancelled = false;
     let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
     let loadedProxy: pdfjsLib.PDFDocumentProxy | null = null;
-    let activeObjectUrl: string | null = null;
-    const controller = new AbortController();
-    const fetchTimeoutId = setTimeout(() => {
-      try {
-        controller.abort();
-      } catch {}
-    }, 300000); // 5 minutes for extra-heavy PDFs
 
-    setIsLoading(true);
-    setLoadProgressPct(null);
+    const cachedImmediate = getCachedDocumentBinary(docId, updatedAt);
+    setIsLoading(!cachedImmediate && !rawBase64);
     setLoadError(null);
     setPdfDoc(null);
-    setBlobUrl(null);
     setNumPages(0);
     setCurrentPage(1);
 
     const loadPdf = async () => {
       try {
-        if (rawBase64) {
-          const bytes = base64ToUint8Array(rawBase64);
-          const safeBuf = new Uint8Array(bytes.byteLength);
-          safeBuf.set(bytes);
-          const blob = new Blob([safeBuf], { type: 'application/pdf' });
-          activeObjectUrl = URL.createObjectURL(blob);
-        } else if (viewUrl) {
-          const resp = await fetch(viewUrl, {
-            cache: 'no-store',
-            signal: controller.signal
-          });
-          if (!resp.ok) {
-            throw new Error(`HTTP ${resp.status}`);
-          }
-          const blob = await resp.blob();
-          if (cancelled) return;
-          const pdfBlob =
-            blob.type && blob.type.toLowerCase().includes('pdf')
-              ? blob
-              : new Blob([blob], { type: 'application/pdf' });
-          activeObjectUrl = URL.createObjectURL(pdfBlob);
-        } else {
-          throw new Error('No se encontró contenido binario para este PDF.');
-        }
+        const loaded = cachedImmediate
+          ? cachedImmediate
+          : await loadDocumentBinary({
+              id: docId || '',
+              name: fileName,
+              mimeType: 'application/pdf',
+              rawBase64,
+              updatedAt,
+              viewUrl
+            });
 
-        if (cancelled) {
-          if (activeObjectUrl) URL.revokeObjectURL(activeObjectUrl);
+        if (cancelled) return;
+        if (!loaded || loaded.buffer.byteLength === 0) {
+          setLoadError('Documento PDF no disponible en el servidor.');
+          setIsLoading(false);
           return;
         }
 
-        setBlobUrl(activeObjectUrl);
+        // Pass a fresh slice so pdf.js worker transfer never detaches the cached Map ArrayBuffer
+        const workerCopy = new Uint8Array(loaded.buffer.slice(0));
         loadingTask = pdfjsLib.getDocument({
-          url: activeObjectUrl,
+          data: workerCopy,
           disableAutoFetch: false,
           disableStream: false
         });
-
-        loadingTask.onProgress = (progressData: { loaded?: number; total?: number }) => {
-          if (cancelled) return;
-          if (progressData?.total && progressData.total > 0 && typeof progressData.loaded === 'number') {
-            setLoadProgressPct(Math.min(99, Math.round((progressData.loaded / progressData.total) * 100)));
-          }
-        };
 
         const docProxy = await loadingTask.promise;
         if (cancelled) {
@@ -311,12 +281,10 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         setIsLoading(false);
       } catch (err: any) {
         if (!cancelled) {
-          console.error('Error cargando PDF en visor integrado:', err);
-          setLoadError('No fue posible renderizar el PDF dentro del visor embebido.');
+          console.error(`[Visor PDF] Error procesando "${fileName}":`, err?.message || err);
+          setLoadError(err?.message || 'Error al procesar el documento PDF.');
           setIsLoading(false);
         }
-      } finally {
-        clearTimeout(fetchTimeoutId);
       }
     };
 
@@ -324,10 +292,6 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
 
     return () => {
       cancelled = true;
-      clearTimeout(fetchTimeoutId);
-      try {
-        controller.abort();
-      } catch {}
       if (loadedProxy) {
         try {
           void loadedProxy.cleanup();
@@ -338,11 +302,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
           void loadingTask.destroy();
         } catch {}
       }
-      if (activeObjectUrl) {
-        URL.revokeObjectURL(activeObjectUrl);
-      }
     };
-  }, [rawBase64, viewUrl]);
+  }, [docId, updatedAt, rawBase64, viewUrl, fileName]);
 
   const scrollToPage = useCallback((targetPage: number) => {
     const clamped = Math.max(1, Math.min(numPages || 1, targetPage));
@@ -363,7 +324,6 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[74vh] min-h-[460px]'
       }`}
     >
-      {/* Barra fija de navegación, zoom y respaldo nativo */}
       <div className="px-3 py-2 bg-slate-800 text-white flex flex-wrap items-center justify-between gap-2 border-b border-slate-700 shrink-0">
         <div className="flex items-center gap-1.5">
           <button
@@ -422,72 +382,28 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             <Maximize className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Ajustar</span>
           </button>
-
-          {blobUrl && (
-            <a
-              href={blobUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-700/90 hover:bg-slate-600 text-slate-100 text-xs font-medium border border-slate-600 transition-colors"
-              title="Abrir este documento en el visor nativo del dispositivo"
-            >
-              <ExternalLink className="w-3.5 h-3.5" />
-              <span className="hidden md:inline">Abrir en visor nativo</span>
-              <span className="md:hidden">Visor nativo</span>
-            </a>
-          )}
         </div>
       </div>
 
-      {/* Área scrollable con páginas renderizadas progresivamente en Canvas */}
       <div
         ref={scrollContainerRef}
         className="flex-1 overflow-auto overscroll-contain p-3 sm:p-5 space-y-4 excel-precision-scroll"
       >
-        {isLoading ? (
+        {isLoading && !pdfDoc ? (
           <div className="h-full min-h-[300px] flex flex-col items-center justify-center gap-2.5 text-slate-700 text-xs font-semibold">
             <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
-            <span>
-              Cargando "{fileName}"{loadProgressPct !== null ? ` (${loadProgressPct}%)` : '...'}
-            </span>
+            <span>Abriendo "{fileName}"...</span>
           </div>
-        ) : loadError || !pdfDoc ? (
-          <div className="h-full min-h-[300px] flex flex-col items-center justify-center gap-3 text-center p-6">
-            <div className="w-12 h-12 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center">
-              <AlertCircle className="w-6 h-6" />
-            </div>
-            <div className="space-y-1 max-w-sm">
-              <p className="text-sm font-bold text-slate-900 flex items-center justify-center gap-1.5">
-                <FileText className="w-4 h-4 text-rose-600" />
-                <span>{fileName}</span>
-              </p>
-              <p className="text-xs text-slate-600">{loadError || 'No se pudo cargar este documento PDF.'}</p>
-            </div>
-            <div className="flex flex-wrap items-center justify-center gap-2">
-              {blobUrl && (
-                <a
-                  href={blobUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold"
-                >
-                  <ExternalLink className="w-4 h-4" />
-                  <span>Abrir en visor nativo</span>
-                </a>
-              )}
-              {onManualDownload && (
-                <button
-                  type="button"
-                  onClick={onManualDownload}
-                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>Descargar PDF manualmente</span>
-                </button>
-              )}
-            </div>
+        ) : loadError && !pdfDoc ? (
+          <div className="h-full min-h-[240px] flex flex-col items-center justify-center gap-2 text-center p-6">
+            <AlertCircle className="w-6 h-6 text-rose-500" />
+            <p className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+              <FileText className="w-4 h-4 text-rose-600" />
+              <span>{fileName}</span>
+            </p>
+            <p className="text-xs text-slate-500">{loadError}</p>
           </div>
-        ) : (
+        ) : pdfDoc ? (
           Array.from({ length: numPages }, (_, idx) => idx + 1).map((pageNum) => (
             <PdfPageCanvas
               key={pageNum}
@@ -500,7 +416,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               registerPageEl={registerPageEl}
             />
           ))
-        )}
+        ) : null}
       </div>
     </div>
   );

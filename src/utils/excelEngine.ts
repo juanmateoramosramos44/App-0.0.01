@@ -850,7 +850,15 @@ function extractSheetSnapshotFromWorksheet(
     for (let c = 1; c <= maxColCount; c++) {
       const cell = row.getCell(c);
       const hasVal = cell.value !== null && cell.value !== undefined && cell.value !== '';
-      const hasFill = Boolean(cell.fill && (cell.fill as any).type === 'pattern' && (cell.fill as any).pattern !== 'none' && (cell.fill as any).fgColor);
+      const hasFill = Boolean(
+        cell.fill &&
+          (((cell.fill as any).type === 'pattern' &&
+            (cell.fill as any).pattern !== 'none' &&
+            ((cell.fill as any).fgColor || (cell.fill as any).bgColor)) ||
+            ((cell.fill as any).type === 'gradient' &&
+              Array.isArray((cell.fill as any).stops) &&
+              (cell.fill as any).stops.length > 0))
+      );
       const hasBorder = Boolean(
         cell.border && (cell.border.top?.style || cell.border.bottom?.style || cell.border.left?.style || cell.border.right?.style)
       );
@@ -880,13 +888,23 @@ function extractSheetSnapshotFromWorksheet(
   const finalRowCount = Math.max(lastNonEmptyRow, Math.min(actualRows, 12), 1);
   const finalColCount = Math.max(lastNonEmptyCol, Math.min(maxColCount, 6), 1);
 
+  const defaultColWidthChars =
+    typeof (ws.properties as any)?.defaultColWidth === 'number' && (ws.properties as any).defaultColWidth > 0
+      ? (ws.properties as any).defaultColWidth
+      : 10;
+  const defaultRowHeightPt =
+    typeof (ws.properties as any)?.defaultRowHeight === 'number' && (ws.properties as any).defaultRowHeight > 0
+      ? (ws.properties as any).defaultRowHeight
+      : 18;
+  const defaultRowHeightPx = Math.max(12, Math.round(defaultRowHeightPt * 1.333));
+
   const headers: string[] = [];
   const colWidths: number[] = [];
   for (let c = 1; c <= finalColCount; c++) {
     headers.push(getExcelColLetter(c - 1));
     const colObj = ws.getColumn(c);
-    const charWidth = typeof colObj?.width === 'number' && colObj.width > 0 ? colObj.width : 14;
-    colWidths.push(Math.max(56, Math.min(540, Math.round(charWidth * 7.8 + 10))));
+    const charWidth = typeof colObj?.width === 'number' && colObj.width > 0 ? colObj.width : defaultColWidthChars;
+    colWidths.push(Math.max(16, Math.min(720, Math.round(charWidth * 7.5 + 8))));
   }
 
   const rows: (string | number | boolean | null)[][] = [];
@@ -899,7 +917,7 @@ function extractSheetSnapshotFromWorksheet(
     const excelRow = ws.getRow(r);
     const rIdx = r - 1;
     if (typeof excelRow.height === 'number' && excelRow.height > 0) {
-      rowHeights[rIdx] = Math.max(22, Math.round(excelRow.height * 1.333));
+      rowHeights[rIdx] = Math.max(8, Math.round(excelRow.height * 1.333));
     }
 
     const rowArr: (string | number | boolean | null)[] = [];
@@ -921,18 +939,45 @@ function extractSheetSnapshotFromWorksheet(
       const styleInfo: CellStyleInfo = {};
       let hasStyle = false;
 
-      const fill: any = (cell.fill && (cell.fill as any).type === 'pattern')
-        ? cell.fill
-        : ((excelRow as any).fill?.type === 'pattern' ? (excelRow as any).fill : (colObj as any)?.fill?.type === 'pattern' ? (colObj as any).fill : null);
-      if (fill && fill.type === 'pattern' && fill.pattern !== 'none') {
-        const bg = resolveExcelColor(fill.fgColor, themeColors, 'fill');
-        if (bg) {
-          styleInfo.bgColor = bg;
-          hasStyle = true;
+      const rawFill: any =
+        cell.fill && ((cell.fill as any).type === 'pattern' || (cell.fill as any).type === 'gradient')
+          ? cell.fill
+          : (excelRow as any).fill?.type === 'pattern' || (excelRow as any).fill?.type === 'gradient'
+            ? (excelRow as any).fill
+            : (colObj as any)?.fill?.type === 'pattern' || (colObj as any)?.fill?.type === 'gradient'
+              ? (colObj as any).fill
+              : null;
+      if (rawFill) {
+        if (rawFill.type === 'pattern' && rawFill.pattern !== 'none') {
+          const bg =
+            resolveExcelColor(rawFill.fgColor, themeColors, 'fill') ||
+            (rawFill.pattern === 'solid' ? resolveExcelColor(rawFill.bgColor, themeColors, 'fill') : undefined);
+          if (bg) {
+            styleInfo.bgColor = bg;
+            hasStyle = true;
+          }
+        } else if (rawFill.type === 'gradient' && Array.isArray(rawFill.stops) && rawFill.stops.length > 0) {
+          const bg = resolveExcelColor(rawFill.stops[0]?.color, themeColors, 'fill');
+          if (bg) {
+            styleInfo.bgColor = bg;
+            hasStyle = true;
+          }
         }
       }
 
-      const font: any = cell.font || (excelRow as any).font || (colObj as any)?.font;
+      const richRunFont =
+        cell.value && typeof cell.value === 'object' && Array.isArray((cell.value as any).richText)
+          ? (cell.value as any).richText[0]?.font
+          : undefined;
+      const font: any =
+        cell.font || (excelRow as any).font || (colObj as any)?.font || richRunFont
+          ? {
+              ...((colObj as any)?.font || {}),
+              ...((excelRow as any)?.font || {}),
+              ...(richRunFont || {}),
+              ...(cell.font || {})
+            }
+          : null;
       if (font) {
         const textColor = resolveExcelColor(font.color, themeColors, 'font');
         if (textColor) {
@@ -947,7 +992,14 @@ function extractSheetSnapshotFromWorksheet(
         if (typeof font.name === 'string') { styleInfo.fontFamily = font.name; hasStyle = true; }
       }
 
-      const align: any = cell.alignment || (excelRow as any).alignment || (colObj as any)?.alignment;
+      const align: any =
+        cell.alignment || (excelRow as any).alignment || (colObj as any)?.alignment
+          ? {
+              ...((colObj as any)?.alignment || {}),
+              ...((excelRow as any)?.alignment || {}),
+              ...(cell.alignment || {})
+            }
+          : null;
       if (align) {
         if (align.horizontal && ['left', 'center', 'right', 'justify'].includes(align.horizontal)) {
           styleInfo.align = align.horizontal;
@@ -963,7 +1015,14 @@ function extractSheetSnapshotFromWorksheet(
         }
       }
 
-      const border: any = cell.border;
+      const border: any =
+        cell.border || (excelRow as any).border || (colObj as any)?.border
+          ? {
+              ...((colObj as any)?.border || {}),
+              ...((excelRow as any)?.border || {}),
+              ...(cell.border || {})
+            }
+          : null;
       if (border) {
         const bt = resolveBorderCss(border.top, themeColors);
         const br = resolveBorderCss(border.right, themeColors);
@@ -1062,6 +1121,7 @@ function extractSheetSnapshotFromWorksheet(
     totalColumns: headers.length,
     colWidths,
     rowHeights,
+    defaultRowHeightPx,
     merges: parsedMerges,
     cellStyles,
     cellFormulas,
@@ -1428,7 +1488,7 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
         const origPx = origSnapshot?.colWidths?.[cIdx];
         if (!existedInRaw || (typeof px === 'number' && px > 0 && Math.abs(px - (origPx ?? px)) >= 2)) {
           const col = ws.getColumn(cIdx + 1);
-          col.width = Math.max(8, Number(((px - 10) / 7.8).toFixed(2)));
+          col.width = Math.max(2, Number(((px - 8) / 7.5).toFixed(2)));
         }
       });
     }
@@ -1497,6 +1557,10 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
       }
     }
 
+    const editedStyleCoordsSet = Array.isArray(sheet.editedStyleCoords)
+      ? new Set<string>(sheet.editedStyleCoords)
+      : null;
+
     for (let rIdx = 0; rIdx < totalRowsToWrite; rIdx++) {
       const rowArr = sheetRows[rIdx] || [];
       const excelRowNum = rIdx + rowOffset;
@@ -1505,7 +1569,7 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
       const newRowPx = sheet.rowHeights?.[rIdx];
       const origRowPx = origSnapshot?.rowHeights?.[rIdx];
       if (newRowPx && (!existedInRaw || Math.abs(newRowPx - (origRowPx ?? newRowPx)) >= 2)) {
-        excelRow.height = Math.max(15, Number((newRowPx / 1.333).toFixed(1)));
+        excelRow.height = Math.max(6, Number((newRowPx / 1.333).toFixed(1)));
       } else if (existedInRaw && rIdx >= origRowCount && !excelRow.height) {
         const hasAnyDataInNewRow = rowArr.some(v => v !== null && v !== undefined && v !== '');
         if (hasAnyDataInNewRow) {
@@ -1583,6 +1647,26 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
           }
         }
 
+        // Strict in-place binary patching: when user edited ONLY cell values on existing raw cells, keep original styles/borders/fonts/fills/alignments 100% untouched
+        const allowStyleMutation =
+          !existedInRaw ||
+          rIdx >= origRowCount ||
+          editedStyleCoordsSet === null ||
+          editedStyleCoordsSet.has(coord);
+
+        if (!allowStyleMutation) {
+          if (wroteDateCell) {
+            const finalDateFmt = isExcelDateNumFmt(origNumFmt) ? origNumFmt : 'dd/mm/yyyy';
+            if (cell.numFmt !== finalDateFmt) {
+              cell.numFmt = finalDateFmt;
+            }
+            if ((colMinExpandedWidth[cIdx] || 0) < 13.5) {
+              colMinExpandedWidth[cIdx] = 13.5;
+            }
+          }
+          continue;
+        }
+
         // Strict diff-only style patching: untouched styles keep original theme, tint, fills, borders, numFmt & fonts 100% intact
         if (wroteDateCell) {
           const finalDateFmt = isExcelDateNumFmt(targetNumFmt) ? targetNumFmt : 'dd/mm/yyyy';
@@ -1638,13 +1722,19 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
           cell.font = { ...tplDefault.font };
         }
 
+        const effectiveNewAlign =
+          !newSt?.align && origSt?.align === 'justify' && !editedStyleCoordsSet?.has(coord)
+            ? 'justify'
+            : (newSt?.align || '');
         const alignChanged =
-          (newSt?.align || '') !== (origSt?.align || '') ||
+          effectiveNewAlign !== (origSt?.align || '') ||
           (newSt?.valign || '') !== (origSt?.valign || '') ||
           Boolean(newSt?.wrapText) !== Boolean(origSt?.wrapText);
         if (alignChanged) {
           const nextAlign: Partial<ExcelJS.Alignment> = { ...(tplDefault?.alignment || cell.alignment || {}) };
-          if ((newSt?.align || '') !== (origSt?.align || '')) nextAlign.horizontal = newSt?.align;
+          if (effectiveNewAlign !== (origSt?.align || '')) {
+            nextAlign.horizontal = effectiveNewAlign ? (effectiveNewAlign as ExcelJS.Alignment['horizontal']) : undefined;
+          }
           if ((newSt?.valign || '') !== (origSt?.valign || '')) nextAlign.vertical = newSt?.valign;
           if (Boolean(newSt?.wrapText) !== Boolean(origSt?.wrapText)) nextAlign.wrapText = Boolean(newSt?.wrapText);
           cell.alignment = nextAlign;
@@ -1733,7 +1823,7 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
         const col = ws.getColumn(cIdx + 1);
         const userWidthChars =
           Array.isArray(sheet.colWidths) && typeof sheet.colWidths[cIdx] === 'number' && sheet.colWidths[cIdx] > 0
-            ? Number(((sheet.colWidths[cIdx] - 10) / 7.8).toFixed(2))
+            ? Number(((sheet.colWidths[cIdx] - 8) / 7.5).toFixed(2))
             : 0;
         const existingWidthChars = typeof col.width === 'number' && col.width > 0 ? col.width : 0;
         let autoFitChars = !sheet.isRawGrid && sheet.headers?.[cIdx]
@@ -1810,160 +1900,180 @@ export async function createExcelDocumentFromTemplate(
   folderId?: string
 ): Promise<Omit<UploadedDocument, 'id'>> {
   const safeFileName = fileName.trim().endsWith('.xlsx') ? fileName.trim() : `${fileName.trim()}.xlsx`;
-  const nowStr = new Date().toISOString().split('T')[0];
+  const now = new Date();
+  const utcToday = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const nowIso = now.toISOString();
 
-  let sheets: UploadedDocumentSheet[] = [];
+  const wb = new ExcelJS.Workbook();
+  wb.creator = uploadedBy || 'Mantenimiento';
+  wb.created = now;
+  wb.modified = now;
+
+  const thinSlateBorder: Partial<ExcelJS.Borders> = {
+    top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+    right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+    bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+    left: { style: 'thin', color: { argb: 'FFCBD5E1' } }
+  };
 
   if (templateType === 'hoja_vida_equipo') {
-    const headers = ['A', 'B', 'C', 'D', 'E', 'F'];
-    const rows: (string | number)[][] = [
+    const ws = wb.addWorksheet('Hoja de Vida', { views: [{ showGridLines: true }] });
+    ws.properties.defaultRowHeight = 20;
+    const widths = [18, 22, 34, 24, 19, 26];
+    widths.forEach((w, idx) => { ws.getColumn(idx + 1).width = w; });
+
+    const matrix: (string | Date)[][] = [
       ['HOJA DE VIDA DE EQUIPO — INGENIERÍA Y MANTENIMIENTO', '', '', '', '', ''],
-      ['Código / TAG:', 'EQ-001', 'Fecha Registro:', nowStr, 'Estado:', 'OPERATIVO'],
+      ['Código / TAG:', 'EQ-001', 'Fecha Registro:', utcToday, 'Estado:', 'OPERATIVO'],
       ['Nombre del Equipo:', 'Bomba / Equipo Principal', 'Área / Ubicación:', 'Cuarto de Máquinas', 'Criticidad:', 'ALTA'],
       ['Marca:', '', 'Modelo:', '', 'No. Serie:', ''],
       ['Voltaje / Fases:', '220V / 3F / 60Hz', 'Potencia (HP / kW):', '', 'Amperaje Nominal:', ''],
       ['', '', '', '', '', ''],
       ['HISTORIAL DE INTERVENCIONES Y MANTENIMIENTOS', '', '', '', '', ''],
       ['Fecha', 'Tipo de Trabajo', 'Descripción Técnica Realizada', 'Repuestos / Materiales', 'Responsable', 'Observaciones'],
-      [nowStr, 'Preventivo', 'Inspección inicial y registro de parámetros nominales', 'N/A', uploadedBy, 'Equipo en óptimas condiciones'],
+      [utcToday, 'Preventivo', 'Inspección inicial y registro de parámetros nominales', 'N/A', uploadedBy, 'Equipo en óptimas condiciones'],
       ['', '', '', '', '', ''],
       ['', '', '', '', '', ''],
       ['', '', '', '', '', '']
     ];
-    const thinBorder = '1px solid #CBD5E1';
-    const cellStyles: Record<string, CellStyleInfo> = {};
-    // Banner Row 0
-    for (let c = 0; c < 6; c++) {
-      cellStyles[`0-${c}`] = { bgColor: '#0F172A', textColor: '#FFFFFF', bold: true, fontSize: 13, align: 'center', valign: 'middle', borderTop: thinBorder, borderBottom: thinBorder, borderLeft: thinBorder, borderRight: thinBorder };
-    }
-    // Metadata rows 1..4
-    for (let r = 1; r <= 4; r++) {
-      for (let c = 0; c < 6; c++) {
-        const isLabel = c % 2 === 0;
-        cellStyles[`${r}-${c}`] = {
-          bgColor: isLabel ? '#F1F5F9' : '#FFFFFF',
-          textColor: '#0F172A',
-          bold: isLabel,
-          fontSize: 11,
-          align: 'left',
-          valign: 'middle',
-          borderTop: thinBorder, borderBottom: thinBorder, borderLeft: thinBorder, borderRight: thinBorder
-        };
-      }
-    }
-    // Sub-banner Row 6
-    for (let c = 0; c < 6; c++) {
-      cellStyles[`6-${c}`] = { bgColor: '#065F46', textColor: '#FFFFFF', bold: true, fontSize: 11, align: 'center', valign: 'middle', borderTop: thinBorder, borderBottom: thinBorder, borderLeft: thinBorder, borderRight: thinBorder };
-    }
-    // Table Header Row 7
-    for (let c = 0; c < 6; c++) {
-      cellStyles[`7-${c}`] = { bgColor: '#D1FAE5', textColor: '#064E3B', bold: true, fontSize: 11, align: 'center', valign: 'middle', borderTop: thinBorder, borderBottom: '2px solid #059669', borderLeft: thinBorder, borderRight: thinBorder };
-    }
-    // Table rows 8..11
-    for (let r = 8; r <= 11; r++) {
-      for (let c = 0; c < 6; c++) {
-        cellStyles[`${r}-${c}`] = { bgColor: '#FFFFFF', textColor: '#1E293B', fontSize: 11, valign: 'middle', borderTop: thinBorder, borderBottom: thinBorder, borderLeft: thinBorder, borderRight: thinBorder };
-      }
-    }
-    sheets = [{
-      name: 'Hoja de Vida',
-      headers,
-      rows,
-      totalRows: rows.length,
-      totalColumns: headers.length,
-      colWidths: [140, 170, 260, 190, 150, 200],
-      rowHeights: { 0: 36, 6: 30, 7: 28 },
-      merges: [
-        { startRow: 0, startCol: 0, endRow: 0, endCol: 5 },
-        { startRow: 6, startCol: 0, endRow: 6, endCol: 5 }
-      ],
-      cellStyles,
-      isRawGrid: true,
-      showGridLines: true
-    }];
+
+    matrix.forEach((rowVals, rIdx) => {
+      const row = ws.getRow(rIdx + 1);
+      if (rIdx === 0) row.height = 27;
+      else if (rIdx === 6) row.height = 22.5;
+      else if (rIdx === 7) row.height = 21;
+      else row.height = 20;
+
+      rowVals.forEach((val, cIdx) => {
+        const cell = row.getCell(cIdx + 1);
+        cell.value = val;
+        if (val instanceof Date) {
+          cell.numFmt = 'dd/mm/yyyy';
+        }
+        if (rIdx === 0) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+          cell.font = { bold: true, size: 13, color: { argb: 'FFFFFFFF' } };
+          cell.alignment = { horizontal: 'center', vertical: 'middle' };
+          cell.border = thinSlateBorder;
+        } else if (rIdx >= 1 && rIdx <= 4) {
+          const isLabel = cIdx % 2 === 0;
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: isLabel ? 'FFF1F5F9' : 'FFFFFFFF' } };
+          cell.font = { bold: isLabel, size: 11, color: { argb: 'FF0F172A' } };
+          cell.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true };
+          cell.border = thinSlateBorder;
+        } else if (rIdx === 6) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF065F46' } };
+          cell.font = { bold: true, size: 11, color: { argb: 'FFFFFFFF' } };
+          cell.alignment = { horizontal: 'center', vertical: 'middle' };
+          cell.border = thinSlateBorder;
+        } else if (rIdx === 7) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD1FAE5' } };
+          cell.font = { bold: true, size: 11, color: { argb: 'FF064E3B' } };
+          cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+          cell.border = {
+            ...thinSlateBorder,
+            bottom: { style: 'medium', color: { argb: 'FF059669' } }
+          };
+        } else if (rIdx >= 8) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFFFF' } };
+          cell.font = { size: 11, color: { argb: 'FF1E293B' } };
+          cell.alignment = { vertical: 'middle', wrapText: true };
+          cell.border = thinSlateBorder;
+        }
+      });
+    });
+
+    ws.mergeCells(1, 1, 1, 6);
+    ws.mergeCells(7, 1, 7, 6);
   } else if (templateType === 'control_mantenimiento') {
-    const headers = ['A', 'B', 'C', 'D', 'E', 'F'];
-    const rows: (string | number)[][] = [
+    const ws = wb.addWorksheet('Control Equipos', { views: [{ showGridLines: true }] });
+    ws.properties.defaultRowHeight = 20;
+    const widths = [16, 28, 24, 16, 18, 16];
+    widths.forEach((w, idx) => { ws.getColumn(idx + 1).width = w; });
+
+    const matrix: (string | Date)[][] = [
       ['CONTROL DE MANTENIMIENTO E INSPECCIONES DE EQUIPOS', '', '', '', '', ''],
       ['TAG Equipo', 'Nombre del Equipo', 'Ubicación / Área', 'Frecuencia', 'Última Revisión', 'Estado'],
-      ['BOM-01', 'Bomba Hidroneumática #1', 'Cuarto de Bombas', 'Mensual', nowStr, 'Óptimo'],
-      ['CAL-01', 'Caldera Principal', 'Sala de Calderas', 'Quincenal', nowStr, 'Óptimo'],
+      ['BOM-01', 'Bomba Hidroneumática #1', 'Cuarto de Bombas', 'Mensual', utcToday, 'Óptimo'],
+      ['CAL-01', 'Caldera Principal', 'Sala de Calderas', 'Quincenal', utcToday, 'Óptimo'],
       ['', '', '', '', '', ''],
       ['', '', '', '', '', ''],
       ['', '', '', '', '', ''],
       ['', '', '', '', '', '']
     ];
-    const thinBorder = '1px solid #CBD5E1';
-    const cellStyles: Record<string, CellStyleInfo> = {};
-    for (let c = 0; c < 6; c++) {
-      cellStyles[`0-${c}`] = { bgColor: '#1E3A8A', textColor: '#FFFFFF', bold: true, fontSize: 12, align: 'center', valign: 'middle', borderTop: thinBorder, borderBottom: thinBorder, borderLeft: thinBorder, borderRight: thinBorder };
-      cellStyles[`1-${c}`] = { bgColor: '#DBEAFE', textColor: '#1E3A8A', bold: true, fontSize: 11, align: 'center', valign: 'middle', borderTop: thinBorder, borderBottom: '2px solid #2563EB', borderLeft: thinBorder, borderRight: thinBorder };
+
+    matrix.forEach((rowVals, rIdx) => {
+      const row = ws.getRow(rIdx + 1);
+      if (rIdx === 0) row.height = 25.5;
+      else if (rIdx === 1) row.height = 21;
+      else row.height = 20;
+
+      rowVals.forEach((val, cIdx) => {
+        const cell = row.getCell(cIdx + 1);
+        cell.value = val;
+        if (val instanceof Date) {
+          cell.numFmt = 'dd/mm/yyyy';
+        }
+        if (rIdx === 0) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A8A' } };
+          cell.font = { bold: true, size: 12, color: { argb: 'FFFFFFFF' } };
+          cell.alignment = { horizontal: 'center', vertical: 'middle' };
+          cell.border = thinSlateBorder;
+        } else if (rIdx === 1) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDBEAFE' } };
+          cell.font = { bold: true, size: 11, color: { argb: 'FF1E3A8A' } };
+          cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+          cell.border = {
+            ...thinSlateBorder,
+            bottom: { style: 'medium', color: { argb: 'FF2563EB' } }
+          };
+        } else {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFFFF' } };
+          cell.font = { size: 11, color: { argb: 'FF0F172A' } };
+          cell.alignment = { vertical: 'middle', wrapText: true };
+          cell.border = thinSlateBorder;
+        }
+      });
+    });
+
+    ws.mergeCells(1, 1, 1, 6);
+  } else {
+    const ws = wb.addWorksheet('Hoja1', { views: [{ showGridLines: true }] });
+    ws.properties.defaultRowHeight = 18;
+    ws.properties.defaultColWidth = 17;
+    for (let c = 1; c <= 8; c++) {
+      ws.getColumn(c).width = 17;
     }
-    for (let r = 2; r < rows.length; r++) {
-      for (let c = 0; c < 6; c++) {
-        cellStyles[`${r}-${c}`] = { bgColor: '#FFFFFF', textColor: '#0F172A', fontSize: 11, valign: 'middle', borderTop: thinBorder, borderBottom: thinBorder, borderLeft: thinBorder, borderRight: thinBorder };
+    for (let r = 1; r <= 15; r++) {
+      const row = ws.getRow(r);
+      for (let c = 1; c <= 8; c++) {
+        row.getCell(c).value = '';
       }
     }
-    sheets = [{
-      name: 'Control Equipos',
-      headers,
-      rows,
-      totalRows: rows.length,
-      totalColumns: headers.length,
-      colWidths: [130, 220, 190, 130, 140, 130],
-      rowHeights: { 0: 34, 1: 28 },
-      merges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 5 }],
-      cellStyles,
-      isRawGrid: true,
-      showGridLines: true
-    }];
-  } else {
-    const cols = 8;
-    const rowsCount = 15;
-    const headers = Array.from({ length: cols }, (_, i) => getExcelColLetter(i));
-    const rows = Array.from({ length: rowsCount }, () => Array.from({ length: cols }, () => ''));
-    sheets = [{
-      name: 'Hoja1',
-      headers,
-      rows,
-      totalRows: rowsCount,
-      totalColumns: cols,
-      colWidths: Array.from({ length: cols }, () => 135),
-      rowHeights: {},
-      merges: [],
-      cellStyles: {},
-      isRawGrid: true,
-      showGridLines: true
-    }];
   }
 
-  const draftDoc: UploadedDocument = {
-    id: `temp-${Date.now()}`,
-    name: safeFileName,
-    uploadDate: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-    uploadedBy,
-    sizeBytes: 0,
-    type: 'excel',
-    sheets,
-    totalRows: sheets[0].rows.length,
-    totalColumns: sheets[0].headers.length,
-    folderId: folderId || undefined
-  };
-
-  const rawBase64 = await rebuildWorkbookBase64FromDoc(draftDoc);
-  const approxBytes = Math.round((rawBase64.length * 3) / 4);
+  const outBuf = (await wb.xlsx.writeBuffer()) as ArrayBuffer;
+  const rawBase64 = arrayBufferToBase64DataUrl(outBuf);
+  const themeColors = await extractThemeColorsFromXlsxBuffer(outBuf);
+  const readWb = new ExcelJS.Workbook();
+  await readWb.xlsx.load(outBuf);
+  const wbDate1904 = Boolean((readWb.properties as any)?.date1904);
+  const sheets = readWb.worksheets.map((ws, idx) =>
+    extractSheetSnapshotFromWorksheet(ws, readWb, wbDate1904, themeColors, idx, true)
+  );
 
   return {
     name: safeFileName,
-    uploadDate: draftDoc.uploadDate,
-    updatedAt: draftDoc.updatedAt,
+    uploadDate: nowIso,
+    updatedAt: nowIso,
     uploadedBy,
-    sizeBytes: approxBytes,
+    sizeBytes: outBuf.byteLength,
     type: 'excel',
+    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    originalExtension: 'xlsx',
     sheets,
-    totalRows: draftDoc.totalRows,
-    totalColumns: draftDoc.totalColumns,
+    totalRows: sheets.reduce((acc, s) => acc + (s.totalRows || s.rows.length), 0),
+    totalColumns: Math.max(...sheets.map(s => s.totalColumns || s.headers.length), 1),
     rawBase64,
     masterRawBase64: rawBase64,
     folderId: folderId || undefined
@@ -2046,7 +2156,10 @@ export async function openDocumentInComputerExcel(doc: UploadedDocument): Promis
       : doc.type === 'pdf'
         ? '.pdf'
         : '';
-  const safeName = hasAnyExt ? doc.name : `${doc.name}${fallbackExt}`;
+  let safeName = hasAnyExt ? doc.name : `${doc.name}${fallbackExt}`;
+  if (isSpreadsheet && doc.sheetsModifiedAfterRaw && !/\.xlsx$/i.test(safeName)) {
+    safeName = `${safeName.replace(/\.[a-z0-9]+$/i, '')}.xlsx`;
+  }
 
   // Ensure exact binary is used (either untouched original rawBase64 or diff-patched original when edited in-app)
   let base64ToUse = doc.sheetsModifiedAfterRaw
@@ -2055,9 +2168,9 @@ export async function openDocumentInComputerExcel(doc: UploadedDocument): Promis
   if (!base64ToUse && doc.id && !doc.sheetsModifiedAfterRaw) {
     try {
       const targetEndpoint = isSpreadsheet
-        ? `/api/uploaded-documents/${encodeURIComponent(doc.id)}/download?_t=${Date.now()}`
-        : `/api/files/${encodeURIComponent(doc.id)}/content?download=1&_t=${Date.now()}`;
-      const res = await fetch(targetEndpoint, { cache: 'no-store' });
+        ? `/api/uploaded-documents/${encodeURIComponent(doc.id)}/download`
+        : `/api/files/${encodeURIComponent(doc.id)}/content?download=1`;
+      const res = await fetch(targetEndpoint, { cache: 'default' });
       if (res.ok) {
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
@@ -2082,7 +2195,9 @@ export async function openDocumentInComputerExcel(doc: UploadedDocument): Promis
   }
 
   const bytes = base64ToUint8Array(base64ToUse);
-  const mime = doc.mimeType || inferMimeFromFile(safeName);
+  const mime = isSpreadsheet
+    ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    : (doc.mimeType || inferMimeFromFile(safeName));
   const blob = new Blob([bytes], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

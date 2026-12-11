@@ -60,13 +60,21 @@ import {
   Film,
   Music
 } from 'lucide-react';
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { UploadedDocument, DocumentFolder, UploadedDocumentSheet } from '../../types';
 import {
   openDocumentInComputerExcel,
   rebuildWorkbookBase64FromDocOffThread,
-  createSafeDocumentBlobUrl,
-  formatNumberWithExcelNumFmt
+  formatNumberWithExcelNumFmt,
+  inferMimeFromFile
 } from '../../utils/excelEngine';
+import {
+  getCachedDocumentBinary,
+  setCachedDocumentBinary,
+  loadDocumentBinary,
+  invalidateCachedDocumentBinary
+} from '../../utils/documentBinaryCache';
 import { PdfCanvasViewer } from './PdfCanvasViewer';
 import {
   uploadedDocToFortuneSheets,
@@ -313,6 +321,7 @@ const SaveStatusBadge: React.FC<{
 
 type PrintPayload =
   | { kind: 'spreadsheet'; title: string; sheets: UploadedDocumentSheet[] }
+  | { kind: 'pdf'; title: string; pages: string[] }
   | { kind: 'word'; title: string; html: string }
   | { kind: 'text'; title: string; text: string }
   | { kind: 'image'; title: string; src: string };
@@ -464,6 +473,16 @@ const PrintableDocumentOverlay: React.FC<{ payload: PrintPayload | null }> = Rea
         <div>
           <div className="mb-3 pb-2 border-b border-slate-300 font-bold text-sm">{payload.title}</div>
           <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed">{payload.text}</pre>
+        </div>
+      )}
+
+      {payload.kind === 'pdf' && (
+        <div className="space-y-4">
+          {payload.pages.map((pageSrc, pIdx) => (
+            <div key={pIdx} className="text-center break-after-page">
+              <img src={pageSrc} alt={`${payload.title} - Página ${pIdx + 1}`} className="max-w-full mx-auto object-contain" />
+            </div>
+          ))}
         </div>
       )}
 
@@ -776,9 +795,9 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
 
   const workbookRef = useRef<WorkbookInstance | null>(null);
   const editorContainerRef = useRef<HTMLDivElement | null>(null);
-  const pdfFrameRef = useRef<HTMLIFrameElement | null>(null);
   const latestDocRef = useRef<UploadedDocument | null>(null);
   const latestFortuneSheetsRef = useRef<FortuneSheet[] | null>(null);
+  const userEditedStyleCoordsRef = useRef<Record<number, Set<string>>>({});
   const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const idleAutosaveHandleRef = useRef<number | null>(null);
   const savedResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1070,6 +1089,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                     sizeBytes: Math.round((fullBase64.length * 3) / 4) || docToSave.sizeBytes,
                     updatedAt: new Date().toISOString()
                   };
+                  invalidateCachedDocumentBinary(withBinary.id);
                   lastSavedStampRef.current = `${withBinary.id}:${withBinary.updatedAt}`;
                   await onUpdateDocument(withBinary, { silent: true, skipGlobalSyncBadge: true });
                 } catch {}
@@ -1108,7 +1128,11 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         const liveSheets = workbookRef.current.getAllSheets();
         if (Array.isArray(liveSheets) && liveSheets.length > 0) {
           latestFortuneSheetsRef.current = liveSheets;
-          const mappedSheets = fortuneSheetsToUploadedSheets(liveSheets, baseDoc.sheets);
+          const mappedSheets = fortuneSheetsToUploadedSheets(
+            liveSheets,
+            baseDoc.sheets,
+            userEditedStyleCoordsRef.current
+          );
           const nextSig = computeSheetsContentSignature(mappedSheets);
           if (nextSig !== lastSyncedSignatureRef.current) {
             const snapshotDoc: UploadedDocument = {
@@ -1309,6 +1333,17 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       }
       isDirtyRef.current = false;
       hasUserEditedDocRef.current = false;
+      userEditedStyleCoordsRef.current = {};
+      if (storeDoc.rawBase64 && storeDoc.id && !getCachedDocumentBinary(storeDoc.id, storeDoc.updatedAt)) {
+        try {
+          setCachedDocumentBinary(
+            storeDoc.id,
+            base64ToArrayBufferSafe(storeDoc.rawBase64),
+            storeDoc.mimeType || inferMimeFromFile(storeDoc.name),
+            storeDoc.updatedAt
+          );
+        } catch {}
+      }
       latestDocRef.current = storeDoc;
       setDraftDoc(storeDoc);
       notifySaveStatus('idle');
@@ -1410,26 +1445,8 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     const ext = (currentDoc.originalExtension || currentDoc.name.split('.').pop() || '').toLowerCase();
 
     const loadArrayBuffer = async (): Promise<ArrayBuffer | null> => {
-      if (currentDoc.rawBase64) {
-        return base64ToArrayBufferSafe(currentDoc.rawBase64);
-      }
-      if (currentDoc.id) {
-        const controller = new AbortController();
-        const tid = setTimeout(() => {
-          try { controller.abort(); } catch {}
-        }, 180000);
-        try {
-          const res = await fetch(`/api/files/${encodeURIComponent(currentDoc.id)}/content?_t=${Date.now()}`, {
-            cache: 'no-store',
-            signal: controller.signal
-          });
-          if (res.ok) return await res.arrayBuffer();
-        } catch {
-        } finally {
-          clearTimeout(tid);
-        }
-      }
-      return null;
+      const loaded = await loadDocumentBinary(currentDoc);
+      return loaded ? loaded.buffer.slice(0) : null;
     };
 
     if (currentVisualType === 'word') {
@@ -1640,33 +1657,88 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     };
   }, [currentDoc, currentVisualType, isViewerModalOpen]);
 
-  // Safe Blob URL for inline PDF / Image / Video / Audio preview (with proper cleanup)
-  const previewBlobInfo = useMemo(() => {
+  // ObjectURL backed by shared ArrayBuffer Map cache for instantaneous media opens (always revoked on cleanup)
+  const [mediaPreviewState, setMediaPreviewState] = useState<{
+    docId: string;
+    updatedAt?: string;
+    url: string;
+  } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let createdUrl: string | null = null;
+
     if (
       !currentDoc ||
-      (currentVisualType !== 'pdf' &&
-        currentVisualType !== 'image' &&
+      (currentVisualType !== 'image' &&
         currentVisualType !== 'video' &&
         currentVisualType !== 'audio')
     ) {
-      return null;
+      setMediaPreviewState(null);
+      return;
     }
-    return createSafeDocumentBlobUrl(currentDoc);
-  }, [currentDoc, currentVisualType]);
 
-  const previewBlobUrl = previewBlobInfo?.url || null;
-  const inlineDocumentViewUrl = useMemo(() => {
-    if (!currentDoc?.id) return null;
-    return `/api/files/${encodeURIComponent(currentDoc.id)}/content`;
-  }, [currentDoc?.id]);
+    const syncCached = getCachedDocumentBinary(currentDoc.id, currentDoc.updatedAt);
+    if (syncCached) {
+      const mime = syncCached.mimeType || currentDoc.mimeType || inferMimeFromFile(currentDoc.name);
+      createdUrl = URL.createObjectURL(new Blob([syncCached.buffer], { type: mime }));
+      setMediaPreviewState({ docId: currentDoc.id, updatedAt: currentDoc.updatedAt, url: createdUrl });
+      return () => {
+        if (createdUrl) URL.revokeObjectURL(createdUrl);
+      };
+    }
 
-  useEffect(() => {
+    void (async () => {
+      const loaded = await loadDocumentBinary(currentDoc);
+      if (cancelled || !loaded) return;
+      const mime = loaded.mimeType || currentDoc.mimeType || inferMimeFromFile(currentDoc.name);
+      createdUrl = URL.createObjectURL(new Blob([loaded.buffer], { type: mime }));
+      if (!cancelled) {
+        setMediaPreviewState({ docId: currentDoc.id, updatedAt: currentDoc.updatedAt, url: createdUrl });
+      } else {
+        URL.revokeObjectURL(createdUrl);
+        createdUrl = null;
+      }
+    })();
+
     return () => {
-      if (previewBlobUrl) {
-        URL.revokeObjectURL(previewBlobUrl);
+      cancelled = true;
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
       }
     };
-  }, [previewBlobUrl]);
+  }, [currentDoc?.id, currentDoc?.updatedAt, currentDoc?.rawBase64, currentDoc?.name, currentDoc?.mimeType, currentVisualType]);
+
+  const previewBlobUrl =
+    currentDoc &&
+    mediaPreviewState &&
+    mediaPreviewState.docId === currentDoc.id &&
+    mediaPreviewState.updatedAt === currentDoc.updatedAt
+      ? mediaPreviewState.url
+      : null;
+
+  const inlineDocumentViewUrl = useMemo(() => {
+    if (!currentDoc?.id) return null;
+    const versionSuffix = currentDoc.updatedAt ? `?v=${encodeURIComponent(currentDoc.updatedAt)}` : '';
+    return `/api/files/${encodeURIComponent(currentDoc.id)}/content${versionSuffix}`;
+  }, [currentDoc?.id, currentDoc?.updatedAt]);
+
+  const recordEditedStyleCoord = useCallback((sheetIdx: number, r: number, c: number) => {
+    if (isNaN(sheetIdx) || sheetIdx < 0 || isNaN(r) || r < 0 || isNaN(c) || c < 0) return;
+    if (!userEditedStyleCoordsRef.current[sheetIdx]) {
+      userEditedStyleCoordsRef.current[sheetIdx] = new Set<string>();
+    }
+    userEditedStyleCoordsRef.current[sheetIdx].add(`${r}-${c}`);
+  }, []);
+
+  const getActiveSheetIndex = useCallback((): number => {
+    const sheets = latestFortuneSheetsRef.current;
+    if (Array.isArray(sheets) && sheets.length > 0) {
+      const activeIdx = sheets.findIndex((s) => Number(s?.status) === 1);
+      if (activeIdx >= 0) return activeIdx;
+    }
+    return 0;
+  }, []);
 
   // Auto-centrado automático al escribir o pegar texto nuevo cuando el interruptor está activo
   const applyAutoCenterToCoords = useCallback((coords: Array<{ r: number; c: number }>) => {
@@ -1674,6 +1746,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     queueMicrotask(() => {
       const wb = workbookRef.current;
       if (!wb || !autoCenterRef.current) return;
+      const activeIdx = getActiveSheetIndex();
       const seen = new Set<string>();
       for (const { r, c } of coords) {
         if (isNaN(r) || isNaN(c) || r < 0 || c < 0) continue;
@@ -1692,12 +1765,13 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
           const currentHt = wb.getCellValue(r, c, { type: 'ht' });
           if (currentHt !== 0 && String(currentHt) !== '0') {
             hasUserEditedDocRef.current = true;
+            recordEditedStyleCoord(activeIdx, r, c);
             wb.setCellFormat(r, c, 'ht', '0');
           }
         } catch {}
       }
     });
-  }, []);
+  }, [getActiveSheetIndex, recordEditedStyleCoord]);
 
   const handleAfterUpdateCell = useCallback((row: number, column: number, _oldValue: any, newValue: any) => {
     hasUserEditedDocRef.current = true;
@@ -1714,10 +1788,11 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     const htVal = typeof newValue === 'object' ? newValue?.ht : undefined;
     if (htVal !== 0 && String(htVal) !== '0') {
       try {
+        recordEditedStyleCoord(getActiveSheetIndex(), row, column);
         workbookRef.current.setCellFormat(row, column, 'ht', '0');
       } catch {}
     }
-  }, []);
+  }, [getActiveSheetIndex, recordEditedStyleCoord]);
 
   const workbookHooks = useMemo(
     () => ({ afterUpdateCell: handleAfterUpdateCell }),
@@ -1730,25 +1805,55 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     if (ops.some(isRealSheetMutationOp)) {
       hasUserEditedDocRef.current = true;
     }
-    if (!autoCenterRef.current) return;
 
+    const activeIdx = getActiveSheetIndex();
+    const STYLE_OP_KEYS = new Set(['bg', 'fc', 'bl', 'it', 'un', 'cl', 'fs', 'ff', 'ht', 'vt', 'tb', 'ct']);
     const coordsToCenter: Array<{ r: number; c: number }> = [];
+
     for (const op of ops) {
-      if (!op || !Array.isArray(op.path) || op.path[0] !== 'data' || op.path.length < 3) continue;
-      // Solo disparar en escritura de celda o valor/texto (nunca sobre cambios manuales de ht/vt)
-      const subKey = op.path.length > 3 ? String(op.path[3]) : '';
-      if (op.path.length === 3 || subKey === 'v' || subKey === 'm' || subKey === 'ct') {
+      if (!op || !Array.isArray(op.path) || op.path.length === 0) continue;
+      const rootKey = String(op.path[0]);
+
+      if (rootKey === 'data' && op.path.length >= 3) {
         const r = Number(op.path[1]);
         const c = Number(op.path[2]);
+        const subKey = op.path.length > 3 ? String(op.path[3]) : '';
         if (!isNaN(r) && !isNaN(c)) {
-          coordsToCenter.push({ r, c });
+          if (subKey && STYLE_OP_KEYS.has(subKey)) {
+            recordEditedStyleCoord(activeIdx, r, c);
+          }
+          if (autoCenterRef.current && (op.path.length === 3 || subKey === 'v' || subKey === 'm' || subKey === 'ct')) {
+            coordsToCenter.push({ r, c });
+          }
+        }
+      } else if (rootKey === 'config' && op.path[1] === 'borderInfo') {
+        const valObj = (op as any).value;
+        const borderItems = Array.isArray(valObj) ? valObj : valObj ? [valObj] : [];
+        for (const bItem of borderItems) {
+          if (!bItem || typeof bItem !== 'object') continue;
+          if (bItem.rangeType === 'cell' && bItem.value) {
+            recordEditedStyleCoord(activeIdx, Number(bItem.value.row_index), Number(bItem.value.col_index));
+          } else if (bItem.rangeType === 'range' && Array.isArray(bItem.range)) {
+            for (const rng of bItem.range) {
+              const r0 = rng.row?.[0] ?? 0;
+              const r1 = rng.row?.[1] ?? r0;
+              const c0 = rng.column?.[0] ?? 0;
+              const c1 = rng.column?.[1] ?? c0;
+              for (let rr = r0; rr <= r1; rr++) {
+                for (let cc = c0; cc <= c1; cc++) {
+                  recordEditedStyleCoord(activeIdx, rr, cc);
+                }
+              }
+            }
+          }
         }
       }
     }
+
     if (coordsToCenter.length > 0) {
       applyAutoCenterToCoords(coordsToCenter);
     }
-  }, [applyAutoCenterToCoords]);
+  }, [applyAutoCenterToCoords, getActiveSheetIndex, recordEditedStyleCoord]);
 
   // Detectar escritura activa dentro de cualquier celda o barra de fórmulas sin provocar re-renders en el padre
   const handleEditorInputCapture = useCallback(() => {
@@ -1867,40 +1972,42 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     }
   };
 
-  // Trigger native clean print for any previewable document without opening popups
+  // Trigger native clean print for any previewable document without iframes or popups
   const handlePrintDocument = useCallback(async () => {
     if (!currentDoc) return;
     const vType = getDocVisualType(currentDoc);
 
     if (vType === 'pdf') {
-      if (pdfFrameRef.current?.contentWindow) {
-        try {
-          pdfFrameRef.current.contentWindow.focus();
-          pdfFrameRef.current.contentWindow.print();
-          return;
-        } catch {}
-      }
-      if (previewBlobUrl) {
-        const tmpFrame = document.createElement('iframe');
-        tmpFrame.style.position = 'fixed';
-        tmpFrame.style.right = '0';
-        tmpFrame.style.bottom = '0';
-        tmpFrame.style.width = '0';
-        tmpFrame.style.height = '0';
-        tmpFrame.style.border = '0';
-        tmpFrame.src = previewBlobUrl;
-        tmpFrame.onload = () => {
-          try {
-            tmpFrame.contentWindow?.focus();
-            tmpFrame.contentWindow?.print();
-          } catch {
-            window.print();
+      try {
+        const loaded = await loadDocumentBinary(currentDoc);
+        if (!loaded) return;
+        pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+        const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(loaded.buffer.slice(0)) });
+        const pdfDoc = await loadingTask.promise;
+        const pages: string[] = [];
+        for (let p = 1; p <= pdfDoc.numPages; p++) {
+          const page = await pdfDoc.getPage(p);
+          const vp = page.getViewport({ scale: 1.6 });
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.floor(vp.width));
+          canvas.height = Math.max(1, Math.floor(vp.height));
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            await page.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
+            pages.push(canvas.toDataURL('image/png'));
           }
-          setTimeout(() => tmpFrame.remove(), 30000);
-        };
-        document.body.appendChild(tmpFrame);
-        return;
+        }
+        try {
+          await pdfDoc.cleanup();
+          await loadingTask.destroy();
+        } catch {}
+        if (pages.length > 0) {
+          setPrintPayload({ kind: 'pdf', title: currentDoc.name, pages });
+        }
+      } catch (err) {
+        console.error('[Visor] Error preparando PDF para imprimir:', err);
       }
+      return;
     }
 
     if (vType === 'spreadsheet') {
@@ -1935,8 +2042,14 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       return;
     }
 
-    notify('Usa "Descargar" en la barra superior para exportar este formato.');
-  }, [currentDoc, previewBlobUrl, inlineDocumentViewUrl, docxHtml, structuredPreviewSections, textPreviewContent, captureLiveWorkbookSnapshot, notify]);
+    if (structuredPreviewSections.length > 0) {
+      setPrintPayload({
+        kind: 'text',
+        title: currentDoc.name,
+        text: structuredPreviewSections.map(s => `${s.title}\n${s.body}`).join('\n\n')
+      });
+    }
+  }, [currentDoc, previewBlobUrl, inlineDocumentViewUrl, docxHtml, structuredPreviewSections, textPreviewContent, captureLiveWorkbookSnapshot]);
 
   useEffect(() => {
     if (!printPayload) return;
@@ -3530,11 +3643,11 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                 <button
                   type="button"
                   onClick={() => handleOpenInComputerExcel(currentDoc)}
-                  title="Descargar copia al dispositivo"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  title="Descargar"
+                  aria-label="Descargar"
+                  className="p-1.5 rounded-lg text-slate-600 hover:text-emerald-700 hover:bg-emerald-50 border border-slate-200 bg-white transition-colors cursor-pointer shrink-0"
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Descargar</span>
+                  <Download className="w-4 h-4" />
                 </button>
 
                 <button
@@ -3585,20 +3698,14 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                 )}
               </div>
             ) : currentVisualType === 'pdf' ? (
-              isHydratingDoc && !currentDoc.rawBase64 && !inlineDocumentViewUrl ? (
-                <div className="h-[72vh] min-h-[460px] flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
-                  <Loader2 className="w-6 h-6 animate-spin text-emerald-600" />
-                  <span>Cargando documento PDF desde PostgreSQL...</span>
-                </div>
-              ) : (
-                <PdfCanvasViewer
-                  rawBase64={currentDoc.rawBase64}
-                  viewUrl={inlineDocumentViewUrl || undefined}
-                  fileName={currentDoc.name}
-                  isFullscreen={isFullscreen}
-                  onManualDownload={() => handleOpenInComputerExcel(currentDoc)}
-                />
-              )
+              <PdfCanvasViewer
+                docId={currentDoc.id}
+                updatedAt={currentDoc.updatedAt}
+                rawBase64={currentDoc.rawBase64}
+                viewUrl={inlineDocumentViewUrl || undefined}
+                fileName={currentDoc.name}
+                isFullscreen={isFullscreen}
+              />
             ) : currentVisualType === 'image' ? (
               <div
                 onTouchStart={(e) => {

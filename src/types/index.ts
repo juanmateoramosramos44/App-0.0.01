@@ -290,6 +290,8 @@ export interface UploadedDocumentSheet {
   headerBgColor?: string;
   headerTextColor?: string;
   tabColor?: string;
+  defaultRowHeightPx?: number;
+  editedStyleCoords?: string[];
   isDeferred?: boolean;
 }
 
