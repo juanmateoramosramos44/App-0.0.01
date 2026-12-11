@@ -5,6 +5,7 @@ import { isCheckpointComplete, isCheckpointAlarmActive } from '../../utils/round
 import { getRoundItemIcon } from '../../utils/roundIcons';
 import { getStatusBadgeClass } from '../common/CustomButtonBuilder';
 import { KPIDashboardPanel } from './KPIDashboardPanel';
+import { isAdminUserRecord, isTaskVisibleToUser } from '../../utils/taskVisibility';
 import { 
   Activity, 
   Clock, 
@@ -45,6 +46,7 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
     isSectionAllowed,
     roundTemplate,
     isAdmin,
+    currentUser,
     isInitialSyncDone
   } = useMaintenance();
 
@@ -62,8 +64,13 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
     return (rounds || []).find(r => r && r.id === inspectingRoundId) || (inProgressRounds || []).find(r => r && r.id === inspectingRoundId) || null;
   }, [inspectingRoundId, rounds, inProgressRounds]);
 
-  // Statistics calculation
-  const allTasks = tasks || [];
+  // Statistics calculation (respetando aislamiento estricto de tareas por usuario)
+  const effectiveIsAdmin = isAdmin || isAdminUserRecord(currentUser);
+  const allTasks = useMemo(() => {
+    const raw = tasks || [];
+    if (effectiveIsAdmin || !currentUser) return raw;
+    return raw.filter((t) => isTaskVisibleToUser(t, currentUser));
+  }, [tasks, effectiveIsAdmin, currentUser]);
   const activeTasks = allTasks.filter(t => t.status !== 'completada' && t.status !== 'cancelada');
   const urgentTasks = activeTasks.filter(t => t.priority === 'urgente' || t.priority === 'alta');
   const completedTasks = allTasks.filter(t => t.status === 'completada');

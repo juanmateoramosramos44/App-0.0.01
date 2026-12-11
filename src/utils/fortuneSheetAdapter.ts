@@ -31,9 +31,50 @@ function cssBorderToFortuneSide(css?: string): { style: number; color: string } 
   return { style, color };
 }
 
+function normalizeCssColorToHex(val: unknown): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('#')) {
+    const clean = trimmed.slice(1);
+    if (/^[0-9A-Fa-f]{3}$/.test(clean)) {
+      return `#${clean[0]}${clean[0]}${clean[1]}${clean[1]}${clean[2]}${clean[2]}`.toUpperCase();
+    }
+    if (/^[0-9A-Fa-f]{6}$/.test(clean)) {
+      return `#${clean.toUpperCase()}`;
+    }
+    if (/^[0-9A-Fa-f]{8}$/.test(clean)) {
+      return `#${clean.slice(0, 6).toUpperCase()}`;
+    }
+    return undefined;
+  }
+  const rgbMatch = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(trimmed);
+  if (rgbMatch) {
+    const alpha = rgbMatch[4] !== undefined ? Number(rgbMatch[4]) : 1;
+    if (!isNaN(alpha) && alpha <= 0) return undefined;
+    const toHex = (nStr: string) =>
+      Math.max(0, Math.min(255, Number(nStr)))
+        .toString(16)
+        .padStart(2, '0')
+        .toUpperCase();
+    return `#${toHex(rgbMatch[1])}${toHex(rgbMatch[2])}${toHex(rgbMatch[3])}`;
+  }
+  return undefined;
+}
+
+function isExplicitDateLikeText(val: unknown): boolean {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  if (!trimmed) return false;
+  return (
+    /^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?$/.test(trimmed) ||
+    /^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?$/.test(trimmed)
+  );
+}
+
 function fortuneSideToCssBorder(side: any): string | undefined {
   if (!side || typeof side !== 'object') return undefined;
-  const color = typeof side.color === 'string' && side.color ? side.color : '#94A3B8';
+  const color = normalizeCssColorToHex(side.color) || (typeof side.color === 'string' && side.color ? side.color : '#94A3B8');
   const styleNum = Number(side.style || 1);
   if (styleNum === 7) return `3px double ${color}`;
   if (styleNum === 13) return `3px solid ${color}`;
@@ -593,9 +634,13 @@ export function fortuneSheetsToUploadedSheets(
           const firstInlineRun = Array.isArray(cell.ct?.s) && cell.ct.s.length > 0 ? cell.ct.s[0] : null;
           const st: CellStyleInfo = {};
           let hasStyle = false;
-          if (cell.bg) { st.bgColor = String(cell.bg); hasStyle = true; }
+          const normalizedBg = normalizeCssColorToHex(cell.bg);
+          if (normalizedBg) { st.bgColor = normalizedBg; hasStyle = true; }
+          else if (cell.bg && String(cell.bg).trim()) { st.bgColor = String(cell.bg).trim(); hasStyle = true; }
           const fcVal = cell.fc || firstInlineRun?.fc;
-          if (fcVal) { st.textColor = String(fcVal); hasStyle = true; }
+          const normalizedFc = normalizeCssColorToHex(fcVal);
+          if (normalizedFc) { st.textColor = normalizedFc; hasStyle = true; }
+          else if (fcVal && String(fcVal).trim()) { st.textColor = String(fcVal).trim(); hasStyle = true; }
           if (isTruthyStyleFlag(cell.bl) || isTruthyStyleFlag(firstInlineRun?.bl)) { st.bold = true; hasStyle = true; }
           if (isTruthyStyleFlag(cell.it) || isTruthyStyleFlag(firstInlineRun?.it)) { st.italic = true; hasStyle = true; }
           if (isTruthyStyleFlag(cell.un) || isTruthyStyleFlag(firstInlineRun?.un)) { st.underline = true; hasStyle = true; }
@@ -620,6 +665,13 @@ export function fortuneSheetsToUploadedSheets(
             hasStyle = true;
           } else if (prevStyle?.numFmt) {
             st.numFmt = prevStyle.numFmt;
+            hasStyle = true;
+          } else if (
+            (rawCellVal as unknown) instanceof Date ||
+            isNumericSerialDate ||
+            isExplicitDateLikeText(normalizedVal)
+          ) {
+            st.numFmt = 'dd/mm/yyyy';
             hasStyle = true;
           }
 

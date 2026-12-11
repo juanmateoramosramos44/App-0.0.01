@@ -2,6 +2,7 @@ import express from "express";
 import compression from "compression";
 import path from "path";
 import fs from "fs";
+import { Readable } from "stream";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import webpush from "web-push";
@@ -54,11 +55,28 @@ const ai = new GoogleGenAI({
 });
 
 const app = express();
-const PORT = Number(process.env.PORT) || 3000;
+const PORT =
+  process.env.DEFAULT_APP_PORT && process.env.PORT === process.env.NGINX_PORT
+    ? Number(process.env.DEFAULT_APP_PORT)
+    : Number(process.env.PORT) || 3000;
 const DATA_FILE = path.join(process.cwd(), "data.json");
 const SERVER_BUILD_TIME = Date.now();
 
-app.use(compression());
+app.use(compression({
+  filter: (req, res) => {
+    const urlPath = req.path || '';
+    if (
+      urlPath.startsWith('/api/files/') ||
+      urlPath.includes('/view') ||
+      urlPath.includes('/download') ||
+      urlPath.includes('/content') ||
+      urlPath === '/api/events'
+    ) {
+      return false;
+    }
+    return compression.filter(req, res);
+  }
+}));
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
@@ -368,6 +386,19 @@ async function initPostgresSchema() {
         `);
       } catch (alterErr) {
         console.warn("[PostgreSQL] Notice ensuring evolved columns:", (alterErr as any)?.message || alterErr);
+      }
+      try {
+        await client.query(`
+          CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_tasks_assigned_ids_gin ON tasks USING GIN (assigned_to_ids);
+          CREATE INDEX IF NOT EXISTS idx_tasks_assigned_names_gin ON tasks USING GIN (assigned_to_names);
+          CREATE INDEX IF NOT EXISTS idx_tasks_created_by_id ON tasks ((data->>'createdById'));
+          CREATE INDEX IF NOT EXISTS idx_uploaded_docs_updated ON uploaded_documents(updated_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_notifications_queue_created ON notifications_queue(created_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_bitacora_updated ON bitacora_tecnica(updated_at DESC);
+        `);
+      } catch (idxErr) {
+        console.warn("[PostgreSQL] Notice creating additive performance indexes:", (idxErr as any)?.message || idxErr);
       }
       pgAvailable = true;
       console.log("[PostgreSQL] All tables verified / created successfully.");
@@ -1053,6 +1084,158 @@ function normalizeTaskAssigneesServer(task: any) {
   next.assignedToId = assignedToIds[0] || '';
   next.assignedToName = assignedToNames.length > 0 ? assignedToNames.join(', ') : 'Todo el equipo (General)';
   return next;
+}
+
+function normalizeExactFullNameServer(value?: string | null): string {
+  return String(value || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\/.*$/, '')
+    .replace(/\(.*?\)/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isGeneralTeamLabelServer(value?: string | null): boolean {
+  const low = normalizeExactFullNameServer(value);
+  return (
+    !low ||
+    low === 'todo el equipo' ||
+    low === 'todo el equipo general' ||
+    low === 'todos' ||
+    low === 'general' ||
+    low === 'sin asignar' ||
+    low === 'mantenimiento' ||
+    low === 'tecnicos' ||
+    low === 'tecnico'
+  );
+}
+
+function isAdminUserServer(user: any): boolean {
+  if (!user || typeof user !== 'object') return false;
+  const email = String(user.email || '').toLowerCase().trim();
+  const roleNorm = normalizeExactFullNameServer(user.role);
+  const nameNorm = normalizeExactFullNameServer(user.displayName || user.name);
+  return Boolean(
+    roleNorm === 'admin' ||
+    roleNorm === 'administrador' ||
+    email === 'juanmateoramosramos44@gmail.com' ||
+    email === 'mauricio.marin@wake.com.co' ||
+    email === 'carlos.fernández@wake.com.co' ||
+    user.id === 'usr-admin-master' ||
+    user.id === 'usr-1789230683226' ||
+    user.id === 'usr-1789488926722' ||
+    user.permissions?.canManageUsers ||
+    user.permissions?.canEditSettings ||
+    nameNorm === 'administrador principal' ||
+    nameNorm === 'juan mateo ramos'
+  );
+}
+
+async function resolveAuthoritativeUserServer(userId?: string | null): Promise<any | null> {
+  const cleanId = String(userId || '').trim();
+  if (!cleanId) return null;
+  if (pgPool) {
+    try {
+      const q = await pgPool.query('SELECT id, data FROM users WHERE id = $1 LIMIT 1', [cleanId]);
+      if (q.rows && q.rows[0]?.data) {
+        return { ...q.rows[0].data, id: q.rows[0].data.id || q.rows[0].id };
+      }
+    } catch {}
+  }
+  const store = getCachedData();
+  const found = (store.users || []).find((u: any) => u && u.id === cleanId);
+  return found || null;
+}
+
+function isTaskVisibleToUserServer(task: any, user: any): boolean {
+  if (!task) return false;
+  if (!user) return true;
+  if (isAdminUserServer(user)) return true;
+
+  const userId = String(user.id || '').trim();
+  const userEmail = String(user.email || '').toLowerCase().trim();
+  const myFullName = normalizeExactFullNameServer(user.displayName || user.name);
+
+  const rawIdsArr = Array.isArray(task.assignedToIds) ? task.assignedToIds : [];
+  const scalarId = String(task.assignedToId || '').trim();
+  const allIds = Array.from(new Set([...rawIdsArr.map((x: any) => String(x || '').trim()), ...(scalarId ? [scalarId] : [])].filter(Boolean)));
+
+  if (userId && allIds.includes(userId)) return true;
+  if (userEmail && (allIds.some((x) => x.toLowerCase() === userEmail) || String(task.assignedToEmail || '').toLowerCase().trim() === userEmail)) {
+    return true;
+  }
+
+  const createdById = String(task.createdById || '').trim();
+  if (userId && createdById && createdById === userId) return true;
+  if (!createdById && myFullName) {
+    const creatorNorm = normalizeExactFullNameServer(task.createdByName);
+    if (creatorNorm && creatorNorm === myFullName) return true;
+  }
+
+  const rawNamesArr = Array.isArray(task.assignedToNames)
+    ? task.assignedToNames.map((n: any) => String(n || '').trim()).filter((n: string) => Boolean(n) && !isGeneralTeamLabelServer(n))
+    : [];
+  const scalarName = String(task.assignedToName || '').trim();
+  const scalarParts = scalarName && !isGeneralTeamLabelServer(scalarName)
+    ? (scalarName.includes(',') ? scalarName.split(',').map((s) => s.trim()).filter((s) => Boolean(s) && !isGeneralTeamLabelServer(s)) : [scalarName])
+    : [];
+  const candidateNames = rawNamesArr.length > 0 ? rawNamesArr : scalarParts;
+
+  if (myFullName) {
+    for (const cand of candidateNames) {
+      if (normalizeExactFullNameServer(cand) === myFullName) {
+        return true;
+      }
+    }
+  }
+
+  if (allIds.length === 0 && candidateNames.length === 0 && isGeneralTeamLabelServer(scalarName)) {
+    return true;
+  }
+
+  return false;
+}
+
+const PG_UPLOADED_DOCS_LITE_SQL = `
+  SELECT
+    id,
+    (data - 'rawBase64' - 'masterRawBase64' - 'sheets') AS meta,
+    (COALESCE(data->>'rawBase64', '') <> '' OR COALESCE((data->>'hasRawBinary')::boolean, false)) AS has_raw,
+    CASE
+      WHEN jsonb_typeof(data->'sheets') = 'array' THEN (
+        SELECT COALESCE(
+          jsonb_agg(
+            jsonb_build_object(
+              'name', COALESCE(s->>'name', 'Hoja1'),
+              'headers', '[]'::jsonb,
+              'rows', '[]'::jsonb,
+              'totalRows', COALESCE(NULLIF(s->>'totalRows', '')::int, CASE WHEN jsonb_typeof(s->'rows') = 'array' THEN jsonb_array_length(s->'rows') ELSE 0 END),
+              'totalColumns', COALESCE(NULLIF(s->>'totalColumns', '')::int, CASE WHEN jsonb_typeof(s->'headers') = 'array' THEN jsonb_array_length(s->'headers') ELSE 0 END),
+              'isDeferred', true
+            )
+          ),
+          '[]'::jsonb
+        )
+        FROM jsonb_array_elements(data->'sheets') AS s
+      )
+      ELSE '[]'::jsonb
+    END AS lite_sheets
+  FROM uploaded_documents
+  ORDER BY COALESCE(NULLIF(data->>'uploadDate', ''), updated_at::text) ASC, updated_at ASC
+`;
+
+function mapPgLiteDocRow(r: any) {
+  if (!r || !r.meta || typeof r.meta !== 'object') return null;
+  return {
+    ...r.meta,
+    id: r.meta.id || r.id,
+    sheets: Array.isArray(r.lite_sheets) ? r.lite_sheets : [],
+    hasRawBinary: Boolean(r.has_raw),
+    isDeferredPayload: true
+  };
 }
 
 async function pgUpsert(table: string, id: string, data: any, clearDeletion: boolean = false): Promise<boolean> {
@@ -2221,8 +2404,72 @@ app.get("/api/data", async (req, res) => {
   res.setHeader("Expires", "0");
   const data = getCachedData();
 
+  const isLite = req.query.lite === '1' || req.query.lite === 'true';
+  const reqUserId = String(req.query.userId || req.headers['x-user-id'] || '').trim();
+  let scopedNonAdminUser: any | null = null;
+  if (reqUserId) {
+    const resolvedU = await resolveAuthoritativeUserServer(reqUserId);
+    if (resolvedU && !isAdminUserServer(resolvedU)) {
+      scopedNonAdminUser = resolvedU;
+    }
+  }
+
   if (pgPool) {
     try {
+      const taskQueryPromise = scopedNonAdminUser
+        ? (() => {
+            const uId = String(scopedNonAdminUser.id || '');
+            const exactRawName = normalizeExactFullNameServer(scopedNonAdminUser.displayName || scopedNonAdminUser.name);
+            return pgPool.query(
+              `SELECT id, data FROM tasks
+               WHERE assigned_to_ids @> $1::jsonb
+                  OR (data->>'assignedToId') = $2
+                  OR (data->>'createdById') = $2
+                  OR (
+                    COALESCE(data->>'createdById', '') = ''
+                    AND $3 <> ''
+                    AND LOWER(REGEXP_REPLACE(TRIM(TRANSLATE(COALESCE(data->>'createdByName', ''), 'áéíóúÁÉÍÓÚüÜñÑ', 'aeiouAEIOUuUnN')), '\\s+', ' ', 'g')) = $3
+                  )
+                  OR (
+                    $3 <> '' AND (
+                      EXISTS (
+                        SELECT 1 FROM jsonb_array_elements_text(COALESCE(assigned_to_names, '[]'::jsonb)) AS nm
+                        WHERE LOWER(REGEXP_REPLACE(TRIM(TRANSLATE(nm, 'áéíóúÁÉÍÓÚüÜñÑ', 'aeiouAEIOUuUnN')), '\\s+', ' ', 'g')) = $3
+                      )
+                      OR LOWER(REGEXP_REPLACE(TRIM(TRANSLATE(COALESCE(data->>'assignedToName', ''), 'áéíóúÁÉÍÓÚüÜñÑ', 'aeiouAEIOUuUnN')), '\\s+', ' ', 'g')) = $3
+                      OR (
+                        COALESCE(data->>'assignedToName', '') LIKE '%,%'
+                        AND EXISTS (
+                          SELECT 1 FROM regexp_split_to_table(COALESCE(data->>'assignedToName', ''), ',') AS part
+                          WHERE LOWER(REGEXP_REPLACE(TRIM(TRANSLATE(part, 'áéíóúÁÉÍÓÚüÜñÑ', 'aeiouAEIOUuUnN')), '\\s+', ' ', 'g')) = $3
+                        )
+                      )
+                    )
+                  )
+                  OR (
+                    jsonb_array_length(COALESCE(assigned_to_ids, '[]'::jsonb)) = 0
+                    AND (
+                      jsonb_array_length(COALESCE(assigned_to_names, '[]'::jsonb)) = 0
+                      OR EXISTS (
+                        SELECT 1 FROM jsonb_array_elements_text(COALESCE(assigned_to_names, '[]'::jsonb)) AS nm
+                        WHERE LOWER(TRIM(nm)) IN ('todo el equipo', 'todo el equipo (general)', 'todos', 'general', 'sin asignar', 'mantenimiento', 'tecnico', 'tecnicos')
+                      )
+                    )
+                    AND (
+                      COALESCE(TRIM(data->>'assignedToName'), '') = ''
+                      OR LOWER(TRIM(data->>'assignedToName')) IN ('todo el equipo', 'todo el equipo (general)', 'todos', 'general', 'sin asignar', 'mantenimiento', 'tecnico', 'tecnicos')
+                    )
+                  )
+               ORDER BY updated_at DESC`,
+              [JSON.stringify([uId]), uId, exactRawName]
+            ).catch(() => null);
+          })()
+        : pgPool.query('SELECT id, data FROM tasks ORDER BY updated_at DESC').catch(() => null);
+
+      const docsQueryPromise = isLite
+        ? pgPool.query(PG_UPLOADED_DOCS_LITE_SQL).catch(() => null)
+        : pgPool.query(`SELECT id, data FROM uploaded_documents ORDER BY COALESCE(NULLIF(data->>'uploadDate',''), updated_at::text) ASC, updated_at ASC`).catch(() => null);
+
       const [
         qDeleted,
         qRounds,
@@ -2245,13 +2492,13 @@ app.get("/api/data", async (req, res) => {
         pgPool.query('SELECT id, data FROM rounds ORDER BY updated_at DESC').catch(() => null),
         pgPool.query('SELECT id, data FROM incidents ORDER BY updated_at DESC').catch(() => null),
         pgPool.query('SELECT id, data FROM requests ORDER BY updated_at DESC').catch(() => null),
-        pgPool.query('SELECT id, data FROM tasks ORDER BY updated_at DESC').catch(() => null),
+        taskQueryPromise,
         pgPool.query('SELECT id, data FROM meters ORDER BY updated_at DESC').catch(() => null),
         pgPool.query('SELECT id, data FROM meter_readings_log ORDER BY updated_at DESC').catch(() => null),
         pgPool.query('SELECT id, data FROM users ORDER BY updated_at DESC').catch(() => null),
         pgPool.query('SELECT id, data FROM schedules ORDER BY updated_at DESC').catch(() => null),
         pgPool.query('SELECT id, data FROM shift_swaps ORDER BY updated_at DESC').catch(() => null),
-        pgPool.query(`SELECT id, data FROM uploaded_documents ORDER BY COALESCE(NULLIF(data->>'uploadDate',''), updated_at::text) ASC, updated_at ASC`).catch(() => null),
+        docsQueryPromise,
         pgPool.query(`SELECT id, data FROM document_folders ORDER BY COALESCE(NULLIF(data->>'createdAt',''), updated_at::text) ASC, updated_at ASC`).catch(() => null),
         pgPool.query('SELECT id, data FROM bitacora_tecnica ORDER BY updated_at DESC').catch(() => null),
         pgPool.query('SELECT data FROM settings WHERE id = $1 LIMIT 1', ['app_settings']).catch(() => null),
@@ -2281,14 +2528,21 @@ app.get("/api/data", async (req, res) => {
       const pgIncidents = mapPgRows(qIncidents);
       const pgRequests = mapPgRows(qRequests);
       const pgTasksRaw = mapPgRows(qTasks);
-      const pgTasks = pgTasksRaw ? pgTasksRaw.map(normalizeTaskAssigneesServer) : null;
+      const pgTasksNormalized = pgTasksRaw ? pgTasksRaw.map(normalizeTaskAssigneesServer) : null;
+      const pgTasks = pgTasksNormalized && scopedNonAdminUser
+        ? pgTasksNormalized.filter((t: any) => isTaskVisibleToUserServer(t, scopedNonAdminUser))
+        : pgTasksNormalized;
       const pgMeters = mapPgRows(qMeters, true);
       const pgReadingsRaw = mapPgRows(qReadings);
       const pgReadings = pgReadingsRaw ? pgReadingsRaw.filter((r: any) => !r.meterId || !allDeleted.has(r.meterId)) : null;
       const pgUsers = mapPgRows(qUsers);
       const pgSchedules = mapPgRows(qSchedules);
       const pgShiftSwaps = mapPgRows(qShiftSwaps);
-      const pgUploadedDocuments = mapPgRows(qUploadedDocuments);
+      const pgUploadedDocuments = isLite
+        ? (qUploadedDocuments && Array.isArray(qUploadedDocuments.rows)
+            ? qUploadedDocuments.rows.map(mapPgLiteDocRow).filter((d: any) => d && d.id && !allDeleted.has(d.id))
+            : null)
+        : mapPgRows(qUploadedDocuments);
       const pgDocumentFolders = mapPgRows(qDocumentFolders);
       const pgBitacora = (qBitacora && Array.isArray(qBitacora.rows))
         ? qBitacora.rows.map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null).filter(Boolean)
@@ -2297,13 +2551,14 @@ app.get("/api/data", async (req, res) => {
       if (pgRounds) data.rounds = pgRounds;
       if (pgIncidents) data.incidents = pgIncidents;
       if (pgRequests) data.requests = pgRequests;
-      if (pgTasks) data.tasks = pgTasks;
+      // Only update shared server cache when querying unscoped admin tasks; never overwrite full cache with a single non-admin user's tasks
+      if (pgTasks && !scopedNonAdminUser) data.tasks = pgTasks;
       if (pgMeters) data.meters = pgMeters;
       if (pgReadings) data.meterReadingsLog = pgReadings;
       if (pgUsers) data.users = pgUsers;
       if (pgSchedules) data.schedules = pgSchedules;
       if (pgShiftSwaps) data.shiftSwaps = pgShiftSwaps;
-      if (pgUploadedDocuments) data.uploadedDocuments = pgUploadedDocuments;
+      if (pgUploadedDocuments && !isLite) data.uploadedDocuments = pgUploadedDocuments;
       if (pgDocumentFolders) data.documentFolders = pgDocumentFolders;
       if (pgBitacora) data.bitacora = pgBitacora;
       if (qSettings?.rows?.[0]?.data) data.settings = qSettings.rows[0].data;
@@ -2327,6 +2582,48 @@ app.get("/api/data", async (req, res) => {
       }
 
       data.deletedIds = Array.from(allDeleted);
+
+      if (isLite) {
+        const rawRounds = Array.isArray(data?.rounds) ? data.rounds : [];
+        const sortedForLite = [...rawRounds].sort((a: any, b: any) => {
+          const tA = safeParseTs(a?.lastUpdated || a?.completedAt || `${a?.date || ''}T${a?.time || '00:00'}:00`);
+          const tB = safeParseTs(b?.lastUpdated || b?.completedAt || `${b?.date || ''}T${b?.time || '00:00'}:00`);
+          return tB - tA;
+        });
+        const fullIds = new Set<string>();
+        let recentKept = 0;
+        for (const r of sortedForLite) {
+          if (!r || !r.id) continue;
+          if (r.status === 'en_progreso') {
+            fullIds.add(r.id);
+          } else if (recentKept < 6) {
+            fullIds.add(r.id);
+            recentKept++;
+          }
+        }
+        const liteRounds = rawRounds.map((r: any) => buildLiteRoundServer(r, Boolean(r?.id && fullIds.has(r.id))));
+        const liteDocs = pgUploadedDocuments || (Array.isArray(data?.uploadedDocuments) ? data.uploadedDocuments.map(buildLiteUploadedDocServer) : []);
+        const responseTasks = pgTasks || (scopedNonAdminUser ? (data.tasks || []).filter((t: any) => isTaskVisibleToUserServer(t, scopedNonAdminUser)) : data.tasks);
+
+        return res.json({
+          ...(data || {}),
+          tasks: responseTasks,
+          rounds: liteRounds,
+          uploadedDocuments: liteDocs,
+          liteMode: true,
+          serverVersion: SERVER_BUILD_TIME,
+          serverTime: Date.now()
+        });
+      }
+
+      if (scopedNonAdminUser && pgTasks) {
+        return res.json({
+          ...(data || {}),
+          tasks: pgTasks,
+          serverVersion: SERVER_BUILD_TIME,
+          serverTime: Date.now()
+        });
+      }
     } catch (e) {
       console.warn("[PostgreSQL] Notice syncing /api/data with DB:", (e as any)?.message || e);
     }
@@ -2339,7 +2636,10 @@ app.get("/api/data", async (req, res) => {
     );
   }
 
-  const isLite = req.query.lite === '1' || req.query.lite === 'true';
+  const scopedMemoryTasks = scopedNonAdminUser
+    ? (data.tasks || []).filter((t: any) => isTaskVisibleToUserServer(t, scopedNonAdminUser))
+    : data.tasks;
+
   if (isLite) {
     const rawRounds = Array.isArray(data?.rounds) ? data.rounds : [];
     const sortedForLite = [...rawRounds].sort((a: any, b: any) => {
@@ -2366,6 +2666,7 @@ app.get("/api/data", async (req, res) => {
 
     return res.json({
       ...(data || {}),
+      tasks: scopedMemoryTasks,
       rounds: liteRounds,
       uploadedDocuments: liteDocs,
       liteMode: true,
@@ -2374,7 +2675,7 @@ app.get("/api/data", async (req, res) => {
     });
   }
 
-  res.json({ ...(data || {}), serverVersion: SERVER_BUILD_TIME, serverTime: Date.now() });
+  res.json({ ...(data || {}), tasks: scopedMemoryTasks, serverVersion: SERVER_BUILD_TIME, serverTime: Date.now() });
 });
 
 app.get("/api/audit", (req, res) => {
@@ -2454,9 +2755,10 @@ function sanitizeRelativePushUrlServer(rawUrl?: string, fallback: string = '/'):
 }
 
 async function dispatchPushNotificationServer(params: {
-  category: 'rondas' | 'incidencias' | 'solicitudes' | 'tareas' | string;
+  category: 'rondas' | 'incidencias' | 'solicitudes' | 'tareas' | 'tareas_cierre' | string;
   targetDepartment?: string;
   targetUserId?: string;
+  adminOnly?: boolean;
   title?: string;
   body?: string;
   icon?: string;
@@ -2473,6 +2775,7 @@ async function dispatchPushNotificationServer(params: {
   const {
     category,
     targetUserId,
+    adminOnly,
     title,
     body,
     icon,
@@ -2495,6 +2798,7 @@ async function dispatchPushNotificationServer(params: {
     url: safeUrl,
     notificationId: notifId,
     timestamp: notifTimestamp,
+    ...(adminOnly ? { targetRole: 'admin' } : {}),
     ...(excludeUserId ? { excludeUserId } : {}),
     ...(excludeEmail ? { excludeEmail } : {})
   };
@@ -2584,7 +2888,7 @@ async function dispatchPushNotificationServer(params: {
     data: enrichedData
   });
 
-  const normalizePushStr = (s?: string) => (s || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+  const normalizePushStr = (s?: string) => normalizeExactFullNameServer(s);
   const deadEndpoints: string[] = [];
   let sentCount = 0;
 
@@ -2594,9 +2898,12 @@ async function dispatchPushNotificationServer(params: {
   ]);
   const taskAssignedNames: string[] = Array.from(new Set([
     ...(Array.isArray(data?.assignedToNames) ? data.assignedToNames.map((x: any) => normalizePushStr(x)).filter(Boolean) : []),
-    ...(data?.assignedToName ? [normalizePushStr(data.assignedToName)] : []),
+    ...(data?.assignedToName && !String(data.assignedToName).includes(',') ? [normalizePushStr(data.assignedToName)] : []),
+    ...(data?.assignedToName && String(data.assignedToName).includes(',')
+      ? String(data.assignedToName).split(',').map((s: string) => normalizePushStr(s)).filter(Boolean)
+      : []),
     ...(data?.assignedTo ? [normalizePushStr(data.assignedTo)] : [])
-  ])).filter((n) => n && !n.includes('todo el equipo') && n !== 'todos' && n !== 'general' && n !== 'sin asignar');
+  ])).filter((n) => n && !isGeneralTeamLabelServer(n));
 
   const pushPromises = subscriptions.map(async (sub: any) => {
     if (!sub || !sub.endpoint || !sub.keys) return;
@@ -2615,13 +2922,29 @@ async function dispatchPushNotificationServer(params: {
       return;
     }
 
-    if (!excludeEndpoint) {
+    const uRole = normalizePushStr(liveUser.role || sub.user?.role);
+    const uEmail = (liveUser.email || sub.user?.email || '').toLowerCase().trim();
+    const uId = liveUser.id || sub.user?.id || '';
+    const isAdminUser = uRole === 'admin' || uRole === 'administrador' ||
+                        uEmail === 'juanmateoramosramos44@gmail.com' ||
+                        uEmail === 'mauricio.marin@wake.com.co' ||
+                        uEmail === 'carlos.fernández@wake.com.co' ||
+                        uId === 'usr-admin-master' ||
+                        uId === 'usr-1789230683226' ||
+                        uId === 'usr-1789488926722' ||
+                        Boolean(liveUser.permissions?.canManageUsers || liveUser.permissions?.canEditSettings);
+
+    if (adminOnly && !isAdminUser) {
+      return;
+    }
+
+    if (!excludeEndpoint && !adminOnly) {
       const subUName = normalizePushStr(liveUser.displayName || sub.user?.displayName);
       const isExplicitTarget = Boolean(
         (targetUserId && (sub.user?.id === targetUserId || liveUser.id === targetUserId)) ||
         (sub.user?.id && taskAssignedIds.has(sub.user.id)) ||
         (liveUser.id && taskAssignedIds.has(liveUser.id)) ||
-        (subUName && taskAssignedNames.some((n) => n === subUName || n.includes(subUName) || subUName.includes(n)))
+        (subUName && taskAssignedNames.some((n) => n === subUName))
       );
 
       if (!isExplicitTarget) {
@@ -2647,18 +2970,6 @@ async function dispatchPushNotificationServer(params: {
       ? liveUser.permissions.notifyTasks
       : (liveUser.notifyTasks !== undefined ? liveUser.notifyTasks : (sub.user?.notifyTasks !== undefined ? sub.user.notifyTasks : true));
 
-    const uRole = normalizePushStr(liveUser.role || sub.user?.role);
-    const uEmail = (liveUser.email || sub.user?.email || '').toLowerCase().trim();
-    const uId = liveUser.id || sub.user?.id || '';
-    const isAdminUser = uRole === 'admin' || uRole === 'administrador' ||
-                        uEmail === 'juanmateoramosramos44@gmail.com' ||
-                        uEmail === 'mauricio.marin@wake.com.co' ||
-                        uEmail === 'carlos.fernández@wake.com.co' ||
-                        uId === 'usr-admin-master' ||
-                        uId === 'usr-1789230683226' ||
-                        uId === 'usr-1789488926722' ||
-                        Boolean(liveUser.permissions?.canManageUsers || liveUser.permissions?.canEditSettings);
-
     if (category === 'rondas') {
       if (notifyRounds === false) return;
       if (!isAdminUser) return;
@@ -2666,6 +2977,11 @@ async function dispatchPushNotificationServer(params: {
 
     if (category === 'incidencias') {
       if (notifyIncidents === false) return;
+    }
+
+    if (category === 'tareas_cierre') {
+      if (!isAdminUser) return;
+      if (notifyTasks === false) return;
     }
 
     if (category === 'tareas') {
@@ -2678,13 +2994,13 @@ async function dispatchPushNotificationServer(params: {
         const isTargetUser = Boolean(
           (targetUserId && uId === targetUserId) ||
           (uId && taskAssignedIds.has(uId)) ||
-          (subName && taskAssignedNames.some((n) => n === subName || n.includes(subName) || subName.includes(n))) ||
-          (uEmail && taskAssignedNames.some((n) => n === uEmail || n.includes(uEmail) || uEmail.includes(n)))
+          (subName && taskAssignedNames.some((n) => n === subName)) ||
+          (uEmail && taskAssignedNames.some((n) => n === uEmail))
         );
 
         const isCreator = Boolean(
           (data?.createdById && uId === data.createdById) ||
-          (data?.createdByName && subName && (normalizePushStr(data.createdByName) === subName || subName.includes(normalizePushStr(data.createdByName))))
+          (!data?.createdById && data?.createdByName && subName && normalizePushStr(data.createdByName) === subName)
         );
 
         if (!isTargetUser && !isAdminUser && !isCreator) {
@@ -2888,6 +3204,61 @@ app.get("/api/notifications/pending", async (req, res) => {
   const queue = store.notificationsQueue || [];
   const pending = queue.filter((n: any) => (n.timestamp || 0) > sinceMs).slice(-20);
   res.json({ notifications: pending });
+});
+
+app.get("/api/notifications", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const reqUserId = String(req.query.userId || req.headers['x-user-id'] || '').trim();
+  const category = String(req.query.category || '').trim();
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 40));
+  const resolvedUser = reqUserId ? await resolveAuthoritativeUserServer(reqUserId) : null;
+  const userIsAdmin = resolvedUser ? isAdminUserServer(resolvedUser) : false;
+
+  if (pgPool) {
+    try {
+      const q = category
+        ? await pgPool.query(
+            `SELECT id, category, title, body, url, data, target_user_id, created_at
+             FROM notifications_queue WHERE category = $1
+             ORDER BY created_at DESC LIMIT $2`,
+            [category, limit]
+          )
+        : await pgPool.query(
+            `SELECT id, category, title, body, url, data, target_user_id, created_at
+             FROM notifications_queue
+             ORDER BY created_at DESC LIMIT $1`,
+            [limit]
+          );
+      const list = (q.rows || [])
+        .map((r: any) => ({
+          id: r.id,
+          category: r.category,
+          title: r.title,
+          body: r.body,
+          url: r.url,
+          data: r.data,
+          targetUserId: r.target_user_id,
+          timestamp: r.created_at ? new Date(r.created_at).getTime() : Date.now(),
+          createdAt: r.created_at
+        }))
+        .filter((n: any) => {
+          if (reqUserId && (n.category === 'tareas_cierre' || n.data?.targetRole === 'admin') && !userIsAdmin) {
+            return false;
+          }
+          if (reqUserId && n.targetUserId && !userIsAdmin && n.targetUserId !== reqUserId) {
+            return false;
+          }
+          return true;
+        });
+      return res.json({ notifications: list });
+    } catch (e) {
+      console.warn('[PostgreSQL] Error listing /api/notifications:', e);
+    }
+  }
+
+  const store = getCachedData();
+  const items = (store.notificationsQueue || []).slice(-limit).reverse();
+  res.json({ notifications: items });
 });
 
 app.post("/api/push/send", async (req, res) => {
@@ -4380,10 +4751,15 @@ app.get("/api/uploaded-documents", async (req, res) => {
   const store = getCachedData();
   if (pgPool) {
     try {
+      if (isLite) {
+        const qLite = await pgPool.query(PG_UPLOADED_DOCS_LITE_SQL);
+        const liteDocs = (qLite.rows || []).map(mapPgLiteDocRow).filter(Boolean);
+        return res.json(liteDocs);
+      }
       const q = await pgPool.query(`SELECT id, data FROM uploaded_documents ORDER BY COALESCE(NULLIF(data->>'uploadDate',''), updated_at::text) ASC, updated_at ASC`);
       const pgDocs = (q.rows || []).map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null).filter(Boolean);
       store.uploadedDocuments = pgDocs;
-      return res.json(isLite ? pgDocs.map(buildLiteUploadedDocServer) : pgDocs);
+      return res.json(pgDocs);
     } catch (e) {
       console.warn("[PostgreSQL] Notice loading uploaded documents from DB:", (e as any)?.message || e);
     }
@@ -4470,16 +4846,40 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
   let doc: any = null;
   if (pgPool) {
     try {
-      doc = await pgGet('uploaded_documents', id);
+      const q = await pgPool.query(
+        `SELECT
+           id,
+           COALESCE(NULLIF(data->>'rawBase64', ''), NULLIF(data->>'masterRawBase64', '')) AS raw_base64,
+           data->>'name' AS doc_name,
+           data->>'mimeType' AS mime_type,
+           data->>'type' AS doc_type,
+           data->>'originalExtension' AS orig_ext
+         FROM uploaded_documents
+         WHERE id = $1
+         LIMIT 1`,
+        [id]
+      );
+      if (q.rows && q.rows[0]) {
+        const row = q.rows[0];
+        doc = {
+          id: row.id,
+          rawBase64: row.raw_base64,
+          name: row.doc_name,
+          mimeType: row.mime_type,
+          type: row.doc_type,
+          originalExtension: row.orig_ext
+        };
+      }
     } catch {}
   }
   if (!doc && Array.isArray(store.uploadedDocuments)) {
     doc = store.uploadedDocuments.find((d: any) => d && d.id === id);
   }
   if (!doc) return { ok: false, status: 404, error: "Document not found" };
-  if (!doc.rawBase64) return { ok: false, status: 404, error: "Original binary not stored for this document" };
+  const rawBase64Source = doc.rawBase64 || doc.masterRawBase64;
+  if (!rawBase64Source) return { ok: false, status: 404, error: "Original binary not stored for this document" };
 
-  const cleanBase64 = String(doc.rawBase64).includes(',') ? String(doc.rawBase64).split(',')[1] : String(doc.rawBase64);
+  const cleanBase64 = String(rawBase64Source).includes(',') ? String(rawBase64Source).split(',')[1] : String(rawBase64Source);
   const buffer = Buffer.from(cleanBase64, 'base64');
   const rawName = String(doc.name || `documento_${id}`).replace(/[^\w.\-\s()áéíóúÁÉÍÓÚñÑ]/g, '_');
   const hasExt = /\.[a-z0-9]{1,8}$/i.test(rawName);
@@ -4504,44 +4904,38 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
   return { ok: true, status: 200, doc, buffer, fileName, rawMime, ext };
 }
 
-app.get("/api/uploaded-documents/:id/download", async (req, res) => {
-  const resolved = await resolveStoredDocumentBinary(req.params.id);
-  if (!resolved.ok || !resolved.buffer) {
-    return res.status(resolved.status).json({ error: resolved.error || "Document error" });
-  }
-  const { buffer, fileName, rawMime } = resolved;
-  // Prevent browser active content execution on downloads of untrusted HTML/SVG
-  const safeMime = /html|svg|javascript|ecmascript/i.test(rawMime)
-    ? 'application/octet-stream'
-    : rawMime;
+function streamBinaryResponse(
+  req: express.Request,
+  res: express.Response,
+  resolved: { buffer?: Buffer; fileName?: string; rawMime?: string; ext?: string },
+  disposition: 'inline' | 'attachment'
+) {
+  const buffer = resolved.buffer!;
+  const fileName = resolved.fileName || 'documento';
+  const rawMime = resolved.rawMime || 'application/octet-stream';
+  const ext = resolved.ext || '';
 
-  res.setHeader("Cache-Control", "no-store");
-  res.setHeader("X-Content-Type-Options", "nosniff");
-  res.setHeader("Content-Type", safeMime);
-  res.setHeader("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`);
-  res.send(buffer);
-});
-
-app.get("/api/uploaded-documents/:id/view", async (req, res) => {
-  const resolved = await resolveStoredDocumentBinary(req.params.id);
-  if (!resolved.ok || !resolved.buffer) {
-    return res.status(resolved.status).json({ error: resolved.error || "Document error" });
-  }
-  const { buffer, fileName, rawMime, ext } = resolved;
-  const isUntrustedHtmlOrScript = /html|javascript|ecmascript/i.test(rawMime);
-  const isSvg = ext === 'svg' || /svg/i.test(rawMime);
-  const safeInlineMime = isUntrustedHtmlOrScript
-    ? 'text/plain; charset=utf-8'
-    : rawMime;
-
+  res.setTimeout(0);
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Accept-Ranges", "bytes");
-  if (isUntrustedHtmlOrScript || isSvg) {
-    res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline';");
+
+  if (disposition === 'attachment') {
+    const safeDownloadMime = /html|svg|javascript|ecmascript/i.test(rawMime)
+      ? 'application/octet-stream'
+      : rawMime;
+    res.setHeader("Content-Type", safeDownloadMime);
+    res.setHeader("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`);
+  } else {
+    const isUntrustedHtmlOrScript = /html|javascript|ecmascript/i.test(rawMime);
+    const isSvg = ext === 'svg' || /svg/i.test(rawMime);
+    const safeInlineMime = isUntrustedHtmlOrScript ? 'text/plain; charset=utf-8' : rawMime;
+    if (isUntrustedHtmlOrScript || isSvg) {
+      res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline';");
+    }
+    res.setHeader("Content-Type", safeInlineMime);
+    res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(fileName)}`);
   }
-  res.setHeader("Content-Type", safeInlineMime);
-  res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(fileName)}`);
 
   const total = buffer.length;
   const rangeHeader = req.headers.range;
@@ -4554,9 +4948,7 @@ app.get("/api/uploaded-documents/:id/view", async (req, res) => {
     const start = match[1] ? Number(match[1]) : Math.max(0, total - Number(match[2] || 0));
     const end = match[1] && match[2]
       ? Math.min(total - 1, Number(match[2]))
-      : match[1]
-        ? total - 1
-        : total - 1;
+      : total - 1;
     if (isNaN(start) || isNaN(end) || start < 0 || start >= total || end < start) {
       res.setHeader("Content-Range", `bytes */${total}`);
       return res.status(416).end();
@@ -4565,11 +4957,40 @@ app.get("/api/uploaded-documents/:id/view", async (req, res) => {
     res.status(206);
     res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
     res.setHeader("Content-Length", String(chunk.length));
-    return res.end(chunk);
+    const rangeStream = Readable.from(chunk, { highWaterMark: 262144 });
+    req.on('close', () => { try { rangeStream.destroy(); } catch {} });
+    return rangeStream.pipe(res);
   }
 
   res.setHeader("Content-Length", String(total));
-  res.send(buffer);
+  const fullStream = Readable.from(buffer, { highWaterMark: 262144 });
+  req.on('close', () => { try { fullStream.destroy(); } catch {} });
+  fullStream.pipe(res);
+}
+
+app.get("/api/files/:id/content", async (req, res) => {
+  const resolved = await resolveStoredDocumentBinary(req.params.id);
+  if (!resolved.ok || !resolved.buffer) {
+    return res.status(resolved.status).json({ error: resolved.error || "Document error" });
+  }
+  const wantsDownload = req.query.download === '1' || req.query.download === 'true';
+  return streamBinaryResponse(req, res, resolved, wantsDownload ? 'attachment' : 'inline');
+});
+
+app.get("/api/uploaded-documents/:id/download", async (req, res) => {
+  const resolved = await resolveStoredDocumentBinary(req.params.id);
+  if (!resolved.ok || !resolved.buffer) {
+    return res.status(resolved.status).json({ error: resolved.error || "Document error" });
+  }
+  return streamBinaryResponse(req, res, resolved, 'attachment');
+});
+
+app.get("/api/uploaded-documents/:id/view", async (req, res) => {
+  const resolved = await resolveStoredDocumentBinary(req.params.id);
+  if (!resolved.ok || !resolved.buffer) {
+    return res.status(resolved.status).json({ error: resolved.error || "Document error" });
+  }
+  return streamBinaryResponse(req, res, resolved, 'inline');
 });
 const handleUpsertUploadedDocument = async (req: express.Request, res: express.Response) => {
   const paramId = req.params?.id;
@@ -5396,22 +5817,80 @@ app.put("/api/requests/:id", handleUpdateRequestRoute);
 app.patch("/api/requests/:id", handleUpdateRequestRoute);
 
 // 4. Tasks
-app.get("/api/tasks", async (_req, res) => {
+app.get("/api/tasks", async (req, res) => {
   const store = getCachedData();
+  const reqUserId = String(req.query.userId || req.headers['x-user-id'] || '').trim();
+  const resolvedU = reqUserId ? await resolveAuthoritativeUserServer(reqUserId) : null;
+  const scopedNonAdminUser = resolvedU && !isAdminUserServer(resolvedU) ? resolvedU : null;
+
   if (pgPool) {
     try {
-      const q = await pgPool.query('SELECT id, data FROM tasks ORDER BY updated_at DESC');
-      const pgTasks = (q.rows || [])
+      const q = scopedNonAdminUser
+        ? (() => {
+            const uId = String(scopedNonAdminUser.id || '');
+            const exactRawName = normalizeExactFullNameServer(scopedNonAdminUser.displayName || scopedNonAdminUser.name);
+            return pgPool.query(
+              `SELECT id, data FROM tasks
+               WHERE assigned_to_ids @> $1::jsonb
+                  OR (data->>'assignedToId') = $2
+                  OR (data->>'createdById') = $2
+                  OR (
+                    COALESCE(data->>'createdById', '') = ''
+                    AND $3 <> ''
+                    AND LOWER(REGEXP_REPLACE(TRIM(TRANSLATE(COALESCE(data->>'createdByName', ''), 'áéíóúÁÉÍÓÚüÜñÑ', 'aeiouAEIOUuUnN')), '\\s+', ' ', 'g')) = $3
+                  )
+                  OR (
+                    $3 <> '' AND (
+                      EXISTS (
+                        SELECT 1 FROM jsonb_array_elements_text(COALESCE(assigned_to_names, '[]'::jsonb)) AS nm
+                        WHERE LOWER(REGEXP_REPLACE(TRIM(TRANSLATE(nm, 'áéíóúÁÉÍÓÚüÜñÑ', 'aeiouAEIOUuUnN')), '\\s+', ' ', 'g')) = $3
+                      )
+                      OR LOWER(REGEXP_REPLACE(TRIM(TRANSLATE(COALESCE(data->>'assignedToName', ''), 'áéíóúÁÉÍÓÚüÜñÑ', 'aeiouAEIOUuUnN')), '\\s+', ' ', 'g')) = $3
+                      OR (
+                        COALESCE(data->>'assignedToName', '') LIKE '%,%'
+                        AND EXISTS (
+                          SELECT 1 FROM regexp_split_to_table(COALESCE(data->>'assignedToName', ''), ',') AS part
+                          WHERE LOWER(REGEXP_REPLACE(TRIM(TRANSLATE(part, 'áéíóúÁÉÍÓÚüÜñÑ', 'aeiouAEIOUuUnN')), '\\s+', ' ', 'g')) = $3
+                        )
+                      )
+                    )
+                  )
+                  OR (
+                    jsonb_array_length(COALESCE(assigned_to_ids, '[]'::jsonb)) = 0
+                    AND (
+                      jsonb_array_length(COALESCE(assigned_to_names, '[]'::jsonb)) = 0
+                      OR EXISTS (
+                        SELECT 1 FROM jsonb_array_elements_text(COALESCE(assigned_to_names, '[]'::jsonb)) AS nm
+                        WHERE LOWER(TRIM(nm)) IN ('todo el equipo', 'todo el equipo (general)', 'todos', 'general', 'sin asignar', 'mantenimiento', 'tecnico', 'tecnicos')
+                      )
+                    )
+                    AND (
+                      COALESCE(TRIM(data->>'assignedToName'), '') = ''
+                      OR LOWER(TRIM(data->>'assignedToName')) IN ('todo el equipo', 'todo el equipo (general)', 'todos', 'general', 'sin asignar', 'mantenimiento', 'tecnico', 'tecnicos')
+                    )
+                  )
+               ORDER BY updated_at DESC`,
+              [JSON.stringify([uId]), uId, exactRawName]
+            );
+          })()
+        : pgPool.query('SELECT id, data FROM tasks ORDER BY updated_at DESC');
+
+      const qRes = await q;
+      const pgTasks = (qRes.rows || [])
         .map((r: any) => (r && r.data && typeof r.data === 'object') ? normalizeTaskAssigneesServer({ ...r.data, id: r.data.id || r.id }) : null)
         .filter(Boolean);
-      store.tasks = pgTasks;
-      return res.json(pgTasks);
+      if (!scopedNonAdminUser) {
+        store.tasks = pgTasks;
+        return res.json(pgTasks);
+      }
+      return res.json(pgTasks.filter((t: any) => isTaskVisibleToUserServer(t, scopedNonAdminUser)));
     } catch (e) {
       console.warn("[PostgreSQL] Notice loading tasks from DB:", (e as any)?.message || e);
     }
   }
   const deletedSet = new Set(store.deletedIds || []);
-  res.json((store.tasks || []).filter((t: any) => t && t.id && !deletedSet.has(t.id)).map(normalizeTaskAssigneesServer));
+  const allMem = (store.tasks || []).filter((t: any) => t && t.id && !deletedSet.has(t.id)).map(normalizeTaskAssigneesServer);
+  res.json(scopedNonAdminUser ? allMem.filter((t: any) => isTaskVisibleToUserServer(t, scopedNonAdminUser)) : allMem);
 });
 
 const handleUpdateTaskRoute = async (req: express.Request, res: express.Response) => {
@@ -5429,6 +5908,7 @@ const handleUpdateTaskRoute = async (req: express.Request, res: express.Response
   const store = getCachedData();
   if (!Array.isArray(store.tasks)) store.tasks = [];
   let item: any = null;
+  let wasCompleted = false;
 
   if (pgPool) {
     const client = await pgPool.connect();
@@ -5442,6 +5922,7 @@ const handleUpdateTaskRoute = async (req: express.Request, res: express.Response
       const existingRes = await client.query('SELECT data FROM tasks WHERE id = $1 FOR UPDATE', [id]);
       const idx = store.tasks.findIndex((t: any) => t && t.id === id);
       const existing = existingRes.rows[0]?.data || (idx >= 0 ? store.tasks[idx] : null);
+      wasCompleted = existing?.status === 'completada';
       item = normalizeTaskAssigneesServer({
         ...(existing || {}),
         ...cleanUpdates,
@@ -5473,6 +5954,7 @@ const handleUpdateTaskRoute = async (req: express.Request, res: express.Response
     if (await isIdDeletedInServer(id)) return res.status(410).json({ error: "Deleted", id });
     const idx = store.tasks.findIndex((t: any) => t && t.id === id);
     const existing = idx >= 0 ? store.tasks[idx] : null;
+    wasCompleted = existing?.status === 'completada';
     item = normalizeTaskAssigneesServer({
       ...(existing || {}),
       ...cleanUpdates,
@@ -5486,27 +5968,85 @@ const handleUpdateTaskRoute = async (req: express.Request, res: express.Response
   else store.tasks.unshift(item);
   scheduleSaveToDisk();
 
-  const clientId = req.headers['x-client-id'] || null;
-  broadcastSse({ type: 'task_updated', task: item, clientId, time: Date.now() });
-  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
-
-  if (pushMeta && pushMeta.skipPush !== true) {
-    const defaultTaskUrl = `/?tab=tareas&taskId=${encodeURIComponent(id)}`;
-    dispatchPushNotificationServer({
-      category: 'tareas',
-      title: pushMeta.title || `📋 Actualización de Tarea: ${item.title}`,
-      body: pushMeta.body || `${item.assignedToName || 'Todo el equipo'} • Estado: ${item.status}`,
-      url: sanitizeRelativePushUrlServer(pushMeta.url || defaultTaskUrl, defaultTaskUrl),
-      tag: pushMeta.tag || `task-update-${id}-${Date.now()}`,
-      targetUserId: pushMeta.targetUserId || item.assignedToId,
-      excludeUserId: pushMeta.excludeUserId,
-      excludeEmail: pushMeta.excludeEmail,
-      excludeEndpoint: pushMeta.excludeEndpoint,
-      data: item
-    }).catch((err) => console.warn('[Push post-COMMIT task update error]:', err));
-  }
-
+  // Responder inmediatamente al cliente para máxima velocidad; notificar SSE + Admin Alerts + Push en segundo plano
   res.json({ status: "success", task: item });
+
+  const clientId = req.headers['x-client-id'] || null;
+  setImmediate(() => {
+    try {
+      broadcastSse({ type: 'task_updated', task: item, clientId, time: Date.now() });
+      broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
+
+      const isNowCompleted = item.status === 'completada';
+      const defaultTaskUrl = `/?tab=tareas&taskId=${encodeURIComponent(id)}`;
+
+      if (!wasCompleted && isNowCompleted) {
+        const closerName = String(item.completedBy || cleanUpdates.completedBy || item.assignedToName || 'Técnico de Turno').trim();
+        const closedAtRaw = item.completedAt || item.updatedAt || new Date().toISOString();
+        let formattedTime = '';
+        try {
+          const dt = new Date(String(closedAtRaw).includes('T') ? closedAtRaw : String(closedAtRaw).replace(' ', 'T'));
+          formattedTime = !isNaN(dt.getTime())
+            ? dt.toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: 'America/Bogota' })
+            : new Date().toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: 'America/Bogota' });
+        } catch {
+          formattedTime = new Date().toLocaleTimeString();
+        }
+
+        const adminAlertPayload = {
+          id: `closure-${id}-${Date.now()}`,
+          taskId: id,
+          taskTitle: item.title || 'Tarea',
+          area: item.area || 'Hotel',
+          completedBy: closerName,
+          completedAt: closedAtRaw,
+          formattedTime,
+          url: defaultTaskUrl,
+          title: `✅ Tarea Cerrada: ${item.title || 'Tarea'}`,
+          body: `Completada por ${closerName} • ${formattedTime}${item.area ? ` • ${item.area}` : ''}`
+        };
+
+        broadcastSse({
+          type: 'task_closed_admin_alert',
+          notification: adminAlertPayload,
+          clientId,
+          time: Date.now()
+        });
+
+        dispatchPushNotificationServer({
+          category: 'tareas_cierre',
+          adminOnly: true,
+          title: adminAlertPayload.title,
+          body: adminAlertPayload.body,
+          url: sanitizeRelativePushUrlServer(defaultTaskUrl, defaultTaskUrl),
+          tag: `task-closed-admin-${id}`,
+          excludeEndpoint: pushMeta?.excludeEndpoint,
+          data: {
+            ...item,
+            isTaskClosureAdminAlert: true,
+            completedBy: closerName,
+            formattedTime,
+            targetRole: 'admin'
+          }
+        }).catch((err) => console.warn('[Push post-COMMIT admin closure alert error]:', err));
+      } else if (pushMeta && pushMeta.skipPush !== true) {
+        dispatchPushNotificationServer({
+          category: 'tareas',
+          title: pushMeta.title || `📋 Actualización de Tarea: ${item.title}`,
+          body: pushMeta.body || `${item.assignedToName || 'Todo el equipo'} • Estado: ${item.status}`,
+          url: sanitizeRelativePushUrlServer(pushMeta.url || defaultTaskUrl, defaultTaskUrl),
+          tag: pushMeta.tag || `task-update-${id}-${Date.now()}`,
+          targetUserId: pushMeta.targetUserId || item.assignedToId,
+          excludeUserId: pushMeta.excludeUserId,
+          excludeEmail: pushMeta.excludeEmail,
+          excludeEndpoint: pushMeta.excludeEndpoint,
+          data: item
+        }).catch((err) => console.warn('[Push post-COMMIT task update error]:', err));
+      }
+    } catch (bgErr) {
+      console.warn('[Async post-task-update notification warning]:', bgErr);
+    }
+  });
 };
 app.put("/api/tasks/:id", handleUpdateTaskRoute);
 app.patch("/api/tasks/:id", handleUpdateTaskRoute);

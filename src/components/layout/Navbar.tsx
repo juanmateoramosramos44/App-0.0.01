@@ -39,6 +39,7 @@ import {
   Loader2
 } from 'lucide-react';
 import { getHotelCurrentDateIso } from '../../utils/dateUtils';
+import { isAdminUserRecord, isTaskVisibleToUser } from '../../utils/taskVisibility';
 
 export const Navbar: React.FC = () => {
   const { 
@@ -102,22 +103,9 @@ export const Navbar: React.FC = () => {
       });
 
   const pendingRequestsCount = userAllowedRequests.filter(r => r.status === 'pendiente').length;
-  const userAllowedTasks = isUserAdmin
+  const userAllowedTasks = (isUserAdmin || isAdminUserRecord(activeDisplayUser))
     ? (tasks || [])
-    : (tasks || []).filter(t => {
-        if (!t) return false;
-        if (!activeDisplayUser) return true;
-        const currentName = (activeDisplayUser.displayName || activeDisplayUser.name || '').toLowerCase().trim();
-        const assignedName = (t.assignedToName || '').toLowerCase().trim();
-        const assignedIdsArr = Array.isArray(t.assignedToIds) ? t.assignedToIds : [];
-        const assignedNamesArr = Array.isArray(t.assignedToNames) ? t.assignedToNames.map(n => String(n || '').toLowerCase().trim()) : [];
-        const isAssigned = (t.assignedToId && t.assignedToId === activeDisplayUser.id) ||
-                           assignedIdsArr.includes(activeDisplayUser.id) ||
-                           (currentName && assignedNamesArr.some(n => n === currentName || n.includes(currentName) || currentName.includes(n))) ||
-                           (currentName && assignedName && (assignedName === currentName || assignedName.includes(currentName) || currentName.includes(assignedName))) ||
-                           (t.createdById && t.createdById === activeDisplayUser.id);
-        return isAssigned;
-      });
+    : (tasks || []).filter(t => isTaskVisibleToUser(t, activeDisplayUser));
   const pendingTasksCount = userAllowedTasks.filter(t => t.status !== 'completada').length;
 
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);

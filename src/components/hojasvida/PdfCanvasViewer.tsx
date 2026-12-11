@@ -10,11 +10,12 @@ import {
   Loader2,
   AlertCircle,
   FileText,
-  Download
+  Download,
+  ExternalLink
 } from 'lucide-react';
 import { base64ToUint8Array } from '../../utils/excelEngine';
 
-// Configure bundled local Vite worker so PDFs render completely offline/inline without external CDNs
+// Configure bundled local Vite worker so PDFs process cleanly off the main thread
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 interface PdfCanvasViewerProps {
@@ -28,6 +29,7 @@ interface PdfCanvasViewerProps {
 interface PdfPageCanvasProps {
   pdfDoc: pdfjsLib.PDFDocumentProxy;
   pageNumber: number;
+  totalPages: number;
   zoomScale: number;
   fitWidthPx: number;
   onBecameVisible?: (pageNum: number) => void;
@@ -35,11 +37,12 @@ interface PdfPageCanvasProps {
 }
 
 const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
-  ({ pdfDoc, pageNumber, zoomScale, fitWidthPx, onBecameVisible, registerPageEl }) => {
+  ({ pdfDoc, pageNumber, totalPages, zoomScale, fitWidthPx, onBecameVisible, registerPageEl }) => {
     const wrapperRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const renderTaskRef = useRef<pdfjsLib.RenderTask | null>(null);
-    const [shouldRender, setShouldRender] = useState<boolean>(pageNumber <= 2);
+    // Progressive/lazy: render visible page 1 immediately, others lazily via IntersectionObserver
+    const [shouldRender, setShouldRender] = useState<boolean>(pageNumber === 1);
     const [pageDims, setPageDims] = useState<{ width: number; height: number } | null>(null);
 
     const setRefs = useCallback(
@@ -62,24 +65,34 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
           for (const entry of entries) {
             if (entry.isIntersecting) {
               setShouldRender(true);
-              if (entry.intersectionRatio >= 0.35 && onBecameVisible) {
+              if (entry.intersectionRatio >= 0.3 && onBecameVisible) {
                 onBecameVisible(pageNumber);
               }
+            } else if (totalPages > 12 && pageNumber > 1) {
+              // Release off-screen page canvases on heavy multi-page PDFs to save mobile RAM
+              setShouldRender(false);
             }
           }
         },
         {
-          rootMargin: '400px 0px',
-          threshold: [0.01, 0.35, 0.65]
+          rootMargin: totalPages > 12 ? '350px 0px' : '500px 0px',
+          threshold: [0.01, 0.3, 0.65]
         }
       );
 
       observer.observe(el);
       return () => observer.disconnect();
-    }, [pageNumber, onBecameVisible]);
+    }, [pageNumber, totalPages, onBecameVisible]);
 
     useEffect(() => {
-      if (!shouldRender) return;
+      if (!shouldRender) {
+        const canvas = canvasRef.current;
+        if (canvas && canvas.width > 0) {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+        return;
+      }
       let cancelled = false;
 
       const renderPage = async () => {
@@ -182,11 +195,13 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const pageElementsRef = useRef<Map<number, HTMLDivElement>>(new Map());
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [numPages, setNumPages] = useState<number>(0);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [zoomScale, setZoomScale] = useState<number>(1);
   const [containerWidth, setContainerWidth] = useState<number>(820);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [loadProgressPct, setLoadProgressPct] = useState<number | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const registerPageEl = useCallback((pageNum: number, el: HTMLDivElement | null) => {
@@ -215,15 +230,24 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     return () => window.removeEventListener('resize', updateWidth);
   }, []);
 
-  // Load PDF bytes cleanly from rawBase64 or inline /view endpoint (never triggers browser download)
+  // Load PDF cleanly via binary stream (fetch -> blob -> ObjectURL) with generous timeout and zero size limits
   useEffect(() => {
     let cancelled = false;
     let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
     let loadedProxy: pdfjsLib.PDFDocumentProxy | null = null;
+    let activeObjectUrl: string | null = null;
+    const controller = new AbortController();
+    const fetchTimeoutId = setTimeout(() => {
+      try {
+        controller.abort();
+      } catch {}
+    }, 300000); // 5 minutes for extra-heavy PDFs
 
     setIsLoading(true);
+    setLoadProgressPct(null);
     setLoadError(null);
     setPdfDoc(null);
+    setBlobUrl(null);
     setNumPages(0);
     setCurrentPage(1);
 
@@ -231,20 +255,47 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       try {
         if (rawBase64) {
           const bytes = base64ToUint8Array(rawBase64);
-          const copy = new Uint8Array(bytes.byteLength);
-          copy.set(bytes);
-          loadingTask = pdfjsLib.getDocument({ data: copy });
+          const safeBuf = new Uint8Array(bytes.byteLength);
+          safeBuf.set(bytes);
+          const blob = new Blob([safeBuf], { type: 'application/pdf' });
+          activeObjectUrl = URL.createObjectURL(blob);
         } else if (viewUrl) {
-          const resp = await fetch(viewUrl, { cache: 'no-store' });
+          const resp = await fetch(viewUrl, {
+            cache: 'no-store',
+            signal: controller.signal
+          });
           if (!resp.ok) {
             throw new Error(`HTTP ${resp.status}`);
           }
-          const arrBuf = await resp.arrayBuffer();
+          const blob = await resp.blob();
           if (cancelled) return;
-          loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(arrBuf) });
+          const pdfBlob =
+            blob.type && blob.type.toLowerCase().includes('pdf')
+              ? blob
+              : new Blob([blob], { type: 'application/pdf' });
+          activeObjectUrl = URL.createObjectURL(pdfBlob);
         } else {
           throw new Error('No se encontró contenido binario para este PDF.');
         }
+
+        if (cancelled) {
+          if (activeObjectUrl) URL.revokeObjectURL(activeObjectUrl);
+          return;
+        }
+
+        setBlobUrl(activeObjectUrl);
+        loadingTask = pdfjsLib.getDocument({
+          url: activeObjectUrl,
+          disableAutoFetch: false,
+          disableStream: false
+        });
+
+        loadingTask.onProgress = (progressData: { loaded?: number; total?: number }) => {
+          if (cancelled) return;
+          if (progressData?.total && progressData.total > 0 && typeof progressData.loaded === 'number') {
+            setLoadProgressPct(Math.min(99, Math.round((progressData.loaded / progressData.total) * 100)));
+          }
+        };
 
         const docProxy = await loadingTask.promise;
         if (cancelled) {
@@ -261,9 +312,11 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       } catch (err: any) {
         if (!cancelled) {
           console.error('Error cargando PDF en visor integrado:', err);
-          setLoadError('No fue posible renderizar el PDF dentro del visor.');
+          setLoadError('No fue posible renderizar el PDF dentro del visor embebido.');
           setIsLoading(false);
         }
+      } finally {
+        clearTimeout(fetchTimeoutId);
       }
     };
 
@@ -271,6 +324,10 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
 
     return () => {
       cancelled = true;
+      clearTimeout(fetchTimeoutId);
+      try {
+        controller.abort();
+      } catch {}
       if (loadedProxy) {
         try {
           void loadedProxy.cleanup();
@@ -280,6 +337,9 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         try {
           void loadingTask.destroy();
         } catch {}
+      }
+      if (activeObjectUrl) {
+        URL.revokeObjectURL(activeObjectUrl);
       }
     };
   }, [rawBase64, viewUrl]);
@@ -303,7 +363,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[74vh] min-h-[460px]'
       }`}
     >
-      {/* Barra fija de navegación y zoom para PDF */}
+      {/* Barra fija de navegación, zoom y respaldo nativo */}
       <div className="px-3 py-2 bg-slate-800 text-white flex flex-wrap items-center justify-between gap-2 border-b border-slate-700 shrink-0">
         <div className="flex items-center gap-1.5">
           <button
@@ -333,7 +393,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 flex-wrap">
           <button
             type="button"
             onClick={handleZoomOut}
@@ -362,10 +422,24 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             <Maximize className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Ajustar</span>
           </button>
+
+          {blobUrl && (
+            <a
+              href={blobUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-700/90 hover:bg-slate-600 text-slate-100 text-xs font-medium border border-slate-600 transition-colors"
+              title="Abrir este documento en el visor nativo del dispositivo"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Abrir en visor nativo</span>
+              <span className="md:hidden">Visor nativo</span>
+            </a>
+          )}
         </div>
       </div>
 
-      {/* Área scrollable con páginas renderizadas en Canvas */}
+      {/* Área scrollable con páginas renderizadas progresivamente en Canvas */}
       <div
         ref={scrollContainerRef}
         className="flex-1 overflow-auto overscroll-contain p-3 sm:p-5 space-y-4 excel-precision-scroll"
@@ -373,7 +447,9 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         {isLoading ? (
           <div className="h-full min-h-[300px] flex flex-col items-center justify-center gap-2.5 text-slate-700 text-xs font-semibold">
             <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
-            <span>Renderizando páginas de "{fileName}" dentro de la app...</span>
+            <span>
+              Cargando "{fileName}"{loadProgressPct !== null ? ` (${loadProgressPct}%)` : '...'}
+            </span>
           </div>
         ) : loadError || !pdfDoc ? (
           <div className="h-full min-h-[300px] flex flex-col items-center justify-center gap-3 text-center p-6">
@@ -387,16 +463,29 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               </p>
               <p className="text-xs text-slate-600">{loadError || 'No se pudo cargar este documento PDF.'}</p>
             </div>
-            {onManualDownload && (
-              <button
-                type="button"
-                onClick={onManualDownload}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
-              >
-                <Download className="w-4 h-4" />
-                <span>Descargar PDF manualmente</span>
-              </button>
-            )}
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {blobUrl && (
+                <a
+                  href={blobUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold"
+                >
+                  <ExternalLink className="w-4 h-4" />
+                  <span>Abrir en visor nativo</span>
+                </a>
+              )}
+              {onManualDownload && (
+                <button
+                  type="button"
+                  onClick={onManualDownload}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Descargar PDF manualmente</span>
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           Array.from({ length: numPages }, (_, idx) => idx + 1).map((pageNum) => (
@@ -404,6 +493,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               key={pageNum}
               pdfDoc={pdfDoc}
               pageNumber={pageNum}
+              totalPages={numPages}
               zoomScale={zoomScale}
               fitWidthPx={containerWidth}
               onBecameVisible={setCurrentPage}

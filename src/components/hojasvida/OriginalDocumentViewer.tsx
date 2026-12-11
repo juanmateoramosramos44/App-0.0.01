@@ -1147,6 +1147,15 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       try { (window as any).cancelIdleCallback(idleAutosaveHandleRef.current); } catch {}
       idleAutosaveHandleRef.current = null;
     }
+    if (syncBinaryNow && editorContainerRef.current) {
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl && editorContainerRef.current.contains(activeEl) && typeof activeEl.blur === 'function') {
+        try {
+          activeEl.blur();
+          await new Promise<void>((resolve) => setTimeout(resolve, 60));
+        } catch {}
+      }
+    }
     const liveSnap = captureLiveWorkbookSnapshot(true);
     const snap = liveSnap || latestDocRef.current;
     if (snap && (isDirtyRef.current || (syncBinaryNow && snap.sheetsModifiedAfterRaw)) && onUpdateDocument) {
@@ -1269,12 +1278,13 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     }
 
     const docNeedsHydration = (d: UploadedDocument): boolean => {
-      if (d.isDeferredPayload) return true;
       const vType = getDocVisualType(d);
       if (vType === 'spreadsheet') {
+        if (d.isDeferredPayload) return true;
         return Array.isArray(d.sheets) && d.sheets.some(s => Boolean(s?.isDeferred));
       }
-      return Boolean(d.hasRawBinary && !d.rawBase64);
+      // Binary documents (PDF, video, audio, images, Word, text, etc.) stream directly via /api/files/:id/content without Base64 JSON waits
+      return !d.id && Boolean(d.hasRawBinary && !d.rawBase64);
     };
 
     const prevId = latestDocRef.current?.id;
@@ -1404,10 +1414,20 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         return base64ToArrayBufferSafe(currentDoc.rawBase64);
       }
       if (currentDoc.id) {
+        const controller = new AbortController();
+        const tid = setTimeout(() => {
+          try { controller.abort(); } catch {}
+        }, 180000);
         try {
-          const res = await fetch(`/api/uploaded-documents/${encodeURIComponent(currentDoc.id)}/view?_t=${Date.now()}`, { cache: 'no-store' });
+          const res = await fetch(`/api/files/${encodeURIComponent(currentDoc.id)}/content?_t=${Date.now()}`, {
+            cache: 'no-store',
+            signal: controller.signal
+          });
           if (res.ok) return await res.arrayBuffer();
-        } catch {}
+        } catch {
+        } finally {
+          clearTimeout(tid);
+        }
       }
       return null;
     };
@@ -1637,7 +1657,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   const previewBlobUrl = previewBlobInfo?.url || null;
   const inlineDocumentViewUrl = useMemo(() => {
     if (!currentDoc?.id) return null;
-    return `/api/uploaded-documents/${encodeURIComponent(currentDoc.id)}/view`;
+    return `/api/files/${encodeURIComponent(currentDoc.id)}/content`;
   }, [currentDoc?.id]);
 
   useEffect(() => {
@@ -1828,18 +1848,15 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     try {
       let targetDoc = doc;
       if (latestDocRef.current && latestDocRef.current.id === doc.id) {
-        if (isDirtyRef.current || latestDocRef.current.sheetsModifiedAfterRaw) {
-          const flushed = await flushPendingAutosave(true);
-          if (flushed) targetDoc = flushed;
-          else if (getDocVisualType(latestDocRef.current) === 'spreadsheet') {
-            const rebuiltBase64 = await rebuildWorkbookBase64FromDocOffThread(latestDocRef.current);
-            targetDoc = { ...latestDocRef.current, rawBase64: rebuiltBase64, sheetsModifiedAfterRaw: false };
-          }
-        } else if (latestDocRef.current.rawBase64) {
-          targetDoc = latestDocRef.current;
+        const flushed = await flushPendingAutosave(true);
+        if (flushed) targetDoc = flushed;
+        else if (getDocVisualType(latestDocRef.current) === 'spreadsheet') {
+          const rebuiltBase64 = await rebuildWorkbookBase64FromDocOffThread(latestDocRef.current);
+          targetDoc = { ...latestDocRef.current, rawBase64: rebuiltBase64, sheetsModifiedAfterRaw: false };
         }
       }
-      if (!targetDoc.rawBase64 && (targetDoc.isDeferredPayload || targetDoc.hasRawBinary)) {
+      const isTargetSpreadsheet = getDocVisualType(targetDoc) === 'spreadsheet';
+      if (isTargetSpreadsheet && !targetDoc.rawBase64 && !targetDoc.masterRawBase64 && (targetDoc.isDeferredPayload || targetDoc.hasRawBinary)) {
         const hydrated = await ensureUploadedDocumentLoaded(targetDoc.id);
         if (hydrated) targetDoc = hydrated;
       }

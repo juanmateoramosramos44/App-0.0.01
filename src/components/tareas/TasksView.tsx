@@ -57,6 +57,14 @@ import {
 } from '../../utils/dateUtils';
 import { FuturisticDateTimePickerModal } from '../common/FuturisticDateTimePickerModal';
 import { downloadTaskPdfReport } from '../../utils/taskPdfReport';
+import {
+  normalizeExactFullName,
+  isAdminUserRecord,
+  extractTaskAssigneeNames,
+  isTaskAssignedSpecificallyToUser,
+  isTaskCreatedByExactUser,
+  isTaskVisibleToUser
+} from '../../utils/taskVisibility';
 
 const CATEGORY_CONFIG: Record<TaskCategory, { label: string; icon: any; color: string; bg: string }> = {
   mantenimiento: { label: 'Mantenimiento', icon: Wrench, color: 'text-blue-700', bg: 'bg-blue-50 border-blue-200' },
@@ -337,138 +345,30 @@ export const TasksView: React.FC = () => {
     clearDeepLinkTaskId
   } = useMaintenance();
 
-  const normalizeTechName = useCallback((str?: string): string => {
-    if (!str) return '';
-    return String(str)
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/\/.*$/, '')
-      .replace(/\(.*?\)/g, '')
-      .replace(/[^a-z0-9\s]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-  }, []);
+  const normalizeTechName = normalizeExactFullName;
 
-  const isAdmin = Boolean(
-    ctxIsAdmin ||
-    currentUser?.role === 'admin' ||
-    currentUser?.email?.toLowerCase().trim() === 'juanmateoramosramos44@gmail.com' ||
-    currentUser?.id === 'usr-admin-master' ||
-    currentUser?.id === 'usr-1789230683226' ||
-    currentUser?.permissions?.canManageUsers ||
-    currentUser?.permissions?.canEditSettings ||
-    (currentUser?.displayName && normalizeTechName(currentUser.displayName) === 'administrador principal') ||
-    (currentUser?.displayName && normalizeTechName(currentUser.displayName) === 'juan mateo ramos') ||
-    (currentUser?.role && normalizeTechName(currentUser.role) === 'administrador') ||
-    (currentUser?.role && normalizeTechName(currentUser.role) === 'admin')
+  const isAdmin = Boolean(ctxIsAdmin || isAdminUserRecord(currentUser));
+
+  const getTaskAssigneeNames = extractTaskAssigneeNames;
+
+  const isTaskAssignedToUser = useCallback(
+    (task: MaintenanceTask): boolean => isTaskAssignedSpecificallyToUser(task, currentUser),
+    [currentUser]
   );
 
-  const getTaskAssigneeNames = useCallback((task: MaintenanceTask): string[] => {
-    if (!task) return [];
-    const rawTask: any = task;
-    const rawList = Array.isArray(task.assignedToNames)
-      ? task.assignedToNames
-      : Array.isArray(rawTask.assigned_to_names)
-      ? rawTask.assigned_to_names
-      : [];
-    const cleanedList = rawList.map((n: any) => String(n || '').trim()).filter(Boolean);
-    if (cleanedList.length > 0) return cleanedList;
+  const isTaskCreatedByUser = useCallback(
+    (task: MaintenanceTask): boolean => isTaskCreatedByExactUser(task, currentUser),
+    [currentUser]
+  );
 
-    const scalar = String(task.assignedToName || rawTask.assigned_to_name || rawTask.assignedTo || rawTask.assigned_to || '').trim();
-    const low = scalar.toLowerCase();
-    if (!scalar || low === 'todo el equipo' || low === 'general' || low === 'todos' || low === 'sin asignar') {
-      return [];
-    }
-    if (scalar.includes(',')) {
-      return scalar.split(',').map((s) => s.trim()).filter(Boolean);
-    }
-    return [scalar];
-  }, []);
-
-  const isTaskAssignedToUser = useCallback((task: MaintenanceTask): boolean => {
-    if (!currentUser || !task) return false;
-
-    const rawTask: any = task;
-    const rawIdsArr = Array.isArray(task.assignedToIds)
-      ? task.assignedToIds
-      : Array.isArray(rawTask.assigned_to_ids)
-      ? rawTask.assigned_to_ids
-      : [];
-    const scalarAssignedId = String(task.assignedToId || rawTask.assigned_to_id || rawTask.assignedTo || rawTask.assigned_to || '').trim();
-    const allIds = Array.from(new Set([
-      ...rawIdsArr.map((id: any) => String(id || '').trim()).filter(Boolean),
-      ...(scalarAssignedId ? [scalarAssignedId] : [])
-    ]));
-
-    const assigneeNames = getTaskAssigneeNames(task);
-    const assignedNameRaw = String(task.assignedToName || rawTask.assigned_to_name || rawTask.assignedTo || rawTask.assigned_to || '').trim();
-    const assignedEmail = String(rawTask.assignedToEmail || '').toLowerCase().trim();
-
-    // 1. Direct ID match
-    if (currentUser.id && allIds.includes(currentUser.id)) return true;
-
-    // 2. Direct Email match
-    const userEmail = (currentUser.email || '').toLowerCase().trim();
-    if (userEmail && (allIds.some((id) => id.toLowerCase() === userEmail) || (assignedEmail && assignedEmail === userEmail))) {
-      return true;
-    }
-
-    // 3. Name match (normalized without accents, spaces, and role suffixes) across all assignees
-    const myNameNorm = normalizeTechName(currentUser.displayName || currentUser.name);
-    const candidateNames = assigneeNames.length > 0 ? assigneeNames : (assignedNameRaw ? [assignedNameRaw] : []);
-    if (myNameNorm) {
-      const myTokens = myNameNorm.split(' ').filter((t) => t.length >= 4);
-      for (const cand of candidateNames) {
-        const assignedNorm = normalizeTechName(cand);
-        if (!assignedNorm || assignedNorm === 'sin asignar') continue;
-        if (myNameNorm === assignedNorm || myNameNorm.includes(assignedNorm) || assignedNorm.includes(myNameNorm)) {
-          return true;
-        }
-        const assignedTokens = assignedNorm.split(' ').filter((t) => t.length >= 4);
-        if (assignedTokens.length > 0 && myTokens.some((t) => assignedTokens.includes(t))) {
-          return true;
-        }
-      }
-    }
-
-    // 4. "Todo el equipo" / "General" / "Todos" (when general/unrestricted)
-    const rawAssignedLower = assignedNameRaw.toLowerCase();
-    if (
-      allIds.length === 0 &&
-      assigneeNames.length === 0 &&
-      (rawAssignedLower === '' ||
-        rawAssignedLower.includes('todo el equipo') ||
-        rawAssignedLower.includes('general') ||
-        rawAssignedLower.includes('todos'))
-    ) {
-      return true;
-    }
-
-    return false;
-  }, [currentUser, normalizeTechName, getTaskAssigneeNames]);
-
-  const isTaskCreatedByUser = useCallback((task: MaintenanceTask): boolean => {
-    if (!currentUser || !task) return false;
-    const rawTask: any = task;
-    const createdById = String(task.createdById || rawTask.created_by_id || '').trim();
-    if (createdById && currentUser.id && createdById === currentUser.id) return true;
-    const myNameNorm = normalizeTechName(currentUser.displayName || currentUser.name);
-    const creatorNorm = normalizeTechName(task.createdByName || rawTask.created_by_name);
-    if (myNameNorm && creatorNorm && (myNameNorm === creatorNorm || myNameNorm.includes(creatorNorm) || creatorNorm.includes(myNameNorm))) {
-      return true;
-    }
-    return false;
-  }, [currentUser, normalizeTechName]);
-
-  // Filtrado Estricto de Tareas por Usuario y Rol:
-  // - Administrador: visibilidad total y sin restricciones de todas las tareas del sistema.
-  // - Técnico / Usuario: exclusivamente las tareas creadas por él o asignadas a él.
+  // Filtrado Estricto de Tareas por Usuario y Rol (cero coincidencias parciales por primer nombre):
+  // - Administrador: visibilidad total de todas las tareas.
+  // - Técnico / Usuario: únicamente tareas asignadas por su ID/nombre completo exacto, creadas por él, o generales de equipo.
   const userAllowedTasks = useMemo(() => {
     const all = tasks || [];
     if (isAdmin) return all;
-    return all.filter(task => isTaskAssignedToUser(task) || isTaskCreatedByUser(task));
-  }, [tasks, isAdmin, isTaskAssignedToUser, isTaskCreatedByUser]);
+    return all.filter((task) => isTaskVisibleToUser(task, currentUser));
+  }, [tasks, isAdmin, currentUser]);
 
   // Personal Técnico del Hotel configurado exclusivamente en Ajustes (Fuente única de verdad)
   const configuredCompanions = useMemo(() => {
@@ -852,13 +752,16 @@ export const TasksView: React.FC = () => {
     );
     const assignedIdsSet = new Set<string>();
     for (const techName of assignedToNames) {
+      const targetNorm = normalizeTechName(techName);
       const matchedUser = (users || []).find(
         (u) =>
           u &&
-          (normalizeTechName(u.displayName) === normalizeTechName(techName) ||
+          (normalizeTechName(u.displayName || u.name) === targetNorm ||
             (u.email || '').toLowerCase().trim() === techName.toLowerCase().trim())
       );
-      assignedIdsSet.add(matchedUser ? matchedUser.id : techName);
+      if (matchedUser?.id) {
+        assignedIdsSet.add(matchedUser.id);
+      }
     }
     const assignedToIds = Array.from(assignedIdsSet);
 
@@ -889,17 +792,17 @@ export const TasksView: React.FC = () => {
       completedBy: editingTask ? editingTask.completedBy : undefined
     };
 
+    // Optimistic UI (0 ms): cerrar modal de inmediato mientras PostgreSQL persiste en segundo plano
+    setIsModalOpen(false);
     if (editingTask) {
-      await updateTask(editingTask.id, {
+      notify(`Tarea "${formTitle}" actualizada correctamente`);
+      void updateTask(editingTask.id, {
         ...taskPayload,
         updatedAt: new Date().toISOString()
       });
-      notify(`Tarea "${formTitle}" actualizada correctamente`);
     } else {
-      await addTask(taskPayload);
+      void addTask(taskPayload);
     }
-
-    setIsModalOpen(false);
   };
 
   const handleOpenCompleteModal = (task: MaintenanceTask) => {
@@ -938,6 +841,8 @@ export const TasksView: React.FC = () => {
 
     const nowIso = new Date().toISOString();
     const completedBy = currentUser?.displayName || currentUser?.email || 'Técnico de Turno';
+    const closingTaskId = completingTask.id;
+    const closingTaskTitle = completingTask.title;
     
     // Auto-mark all checklist items as completed if not done
     const updatedChecklist = (completingTask.checklist || []).map(item => ({
@@ -947,7 +852,12 @@ export const TasksView: React.FC = () => {
       completedBy: item.completedBy || completedBy
     }));
 
-    await updateTask(completingTask.id, {
+    // Optimistic UI (0 ms): cerrar inmediatamente en UI sin bloquear al usuario
+    setCompletionError('');
+    setCompletingTask(null);
+    notify(`✅ ¡Tarea "${closingTaskTitle}" completada con éxito!`);
+
+    void updateTask(closingTaskId, {
       status: 'completada',
       completionNotes: trimmedNotes,
       completionPhotos: completionPhotos,
@@ -956,26 +866,22 @@ export const TasksView: React.FC = () => {
       checklist: updatedChecklist,
       updatedAt: nowIso
     });
-
-    notify(`✅ ¡Tarea "${completingTask.title}" completada con éxito!`);
-    setCompletionError('');
-    setCompletingTask(null);
   };
 
   const handleStartTask = async (task: MaintenanceTask) => {
-    await updateTask(task.id, {
+    notify(`▶️ Tarea iniciada: "${task.title}"`);
+    void updateTask(task.id, {
       status: 'en_progreso',
       updatedAt: new Date().toISOString()
     });
-    notify(`▶️ Tarea iniciada: "${task.title}"`);
   };
 
   const handleReopenTask = async (task: MaintenanceTask) => {
-    await updateTask(task.id, {
+    notify(`🔄 Tarea reabierta: "${task.title}"`);
+    void updateTask(task.id, {
       status: 'en_progreso',
       updatedAt: new Date().toISOString()
     });
-    notify(`🔄 Tarea reabierta: "${task.title}"`);
   };
 
   const handleAddProgressPhotos = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1047,15 +953,21 @@ export const TasksView: React.FC = () => {
         if (!isTaskCreatedByUser(task)) return false;
       } else if (assignmentFilter !== 'all') {
         const filterNorm = normalizeTechName(assignmentFilter);
+        const filterUser = (users || []).find(
+          (u) => u && normalizeTechName(u.displayName || u.name) === filterNorm
+        );
         const taskIds = Array.isArray(task.assignedToIds) ? task.assignedToIds : [];
-        const matchId = task.assignedToId === assignmentFilter || taskIds.includes(assignmentFilter);
+        const matchId =
+          task.assignedToId === assignmentFilter ||
+          taskIds.includes(assignmentFilter) ||
+          Boolean(filterUser?.id && (task.assignedToId === filterUser.id || taskIds.includes(filterUser.id)));
         const assigneeNames = getTaskAssigneeNames(task);
         const matchArrayNames = assigneeNames.some((n) => {
           const nNorm = normalizeTechName(n);
-          return nNorm && (nNorm === filterNorm || nNorm.includes(filterNorm) || filterNorm.includes(nNorm));
+          return Boolean(nNorm && filterNorm && nNorm === filterNorm);
         });
         const taskAssignedNorm = normalizeTechName(task.assignedToName);
-        const matchScalarName = taskAssignedNorm && (taskAssignedNorm === filterNorm || taskAssignedNorm.includes(filterNorm) || filterNorm.includes(taskAssignedNorm));
+        const matchScalarName = Boolean(taskAssignedNorm && filterNorm && taskAssignedNorm === filterNorm);
         if (!matchId && !matchArrayNames && !matchScalarName) return false;
       }
 
@@ -1480,13 +1392,13 @@ export const TasksView: React.FC = () => {
           </button>
         </div>
       ) : viewMode === 'lista' ? (
-        <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs">
-          <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-[11px] font-bold text-slate-500 uppercase tracking-wider">
-            <span>Listado de Tareas ({sortedTasks.length}) — Haz clic en cualquier fila para ver toda la información</span>
+        <div className="space-y-3">
+          <div className="bg-slate-50 rounded-xl px-4 py-2.5 border border-slate-200 flex items-center justify-between text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+            <span>Listado de Tareas ({sortedTasks.length}) — Haz clic en cualquier tarea para ver toda la información</span>
             <span className="hidden sm:inline">Estado y Acciones</span>
           </div>
 
-          <div className="divide-y divide-slate-100">
+          <div className="space-y-3">
             {sortedTasks.map((task) => {
               const priorityStyle = PRIORITY_CONFIG[task.priority] || PRIORITY_CONFIG.media;
               const statusStyle = STATUS_CONFIG[task.status] || STATUS_CONFIG.pendiente;
@@ -1502,12 +1414,14 @@ export const TasksView: React.FC = () => {
                   key={task.id}
                   id={`task-row-${task.id}`}
                   onClick={() => setActiveTaskId(task.id)}
-                  className={`px-4 py-3.5 hover:bg-slate-50/90 transition-colors cursor-pointer flex flex-col lg:flex-row lg:items-center justify-between gap-3 ${
+                  className={`px-4 py-4 rounded-xl border transition-all cursor-pointer flex flex-col lg:flex-row lg:items-center justify-between gap-3 shadow-2xs hover:shadow-sm ${
                     task.status === 'completada'
-                      ? 'bg-emerald-50/15'
+                      ? 'bg-emerald-50/25 border-emerald-200/90 hover:border-emerald-300 border-l-4 border-l-emerald-500'
                       : task.priority === 'urgente'
-                      ? 'border-l-4 border-l-rose-500'
-                      : 'border-l-4 border-l-transparent'
+                      ? 'bg-white border-rose-200 hover:border-rose-300 border-l-4 border-l-rose-500'
+                      : task.status === 'en_progreso'
+                      ? 'bg-white border-slate-200 hover:border-blue-300 border-l-4 border-l-blue-500'
+                      : 'bg-white border-slate-200 hover:border-slate-300 border-l-4 border-l-amber-400'
                   }`}
                 >
                   {/* Left: Number, Priority, Title & Metadata */}

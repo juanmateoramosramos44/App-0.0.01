@@ -38,6 +38,14 @@ import {
   INITIAL_USERS_SNAPSHOT
 } from '../data/initialData';
 import { HISTORICAL_ROUNDS } from '../data/historicalRounds';
+import {
+  isAdminUserRecord,
+  isGeneralTeamAssignmentLabel,
+  isTaskAssignedSpecificallyToUser,
+  isTaskCreatedByExactUser,
+  isTaskVisibleToUser,
+  extractTaskAssigneeNames
+} from '../utils/taskVisibility';
 const resolveApiEndpoint = (collectionName: string, id?: string): string => {
   const norm = collectionName.toLowerCase().replace(/_/g, '-');
   if (norm === 'rounds') return id ? `/api/rounds/${encodeURIComponent(id)}` : '/api/rounds';
@@ -3184,6 +3192,27 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       } else {
         setSelectedTab('rondas');
       }
+
+      // Aislamiento inmediato de tareas al iniciar sesión o cambiar de cuenta
+      if (!isAdminUserRecord(user)) {
+        const scopedLocal = (tasksRef.current || []).filter((t) => isTaskVisibleToUser(t, user));
+        tasksRef.current = scopedLocal;
+        setTasks(scopedLocal);
+      }
+      fetch(`/api/tasks?userId=${encodeURIComponent(user.id)}&_t=${Date.now()}`, { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((serverTasks) => {
+          if (Array.isArray(serverTasks) && currentUserRef.current?.id === user.id) {
+            const deletedIds = getDeletedTaskIds();
+            const filtered = isAdminUserRecord(user)
+              ? serverTasks.filter((t: any) => t && t.id && !deletedIds.has(t.id))
+              : serverTasks.filter((t: any) => t && t.id && !deletedIds.has(t.id) && isTaskVisibleToUser(t, user));
+            tasksRef.current = filtered;
+            setTasks(filtered);
+            localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(filtered));
+          }
+        })
+        .catch(() => {});
     } else {
       localStorage.setItem('hotel_maint_explicit_logout', 'true');
       localStorage.removeItem('hotel_maint_current_user');
@@ -4520,6 +4549,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     } catch {}
   };
 
+  const notifiedClosureAlertIdsRef = useRef<Set<string>>(new Set());
+
   const checkAndNotifyNewTasks = useCallback((incomingList: MaintenanceTask[], previousList: MaintenanceTask[]) => {
     const activeMe = currentUserRef.current;
     if (!activeMe || !Array.isArray(incomingList)) return;
@@ -4540,12 +4571,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
     const notifiedSet = getNotifiedTaskIds(userKey);
     const taskDataMap = getTaskNotifiedData(userKey);
-    const isAdminUser = activeMe.role === 'admin';
-    const userName = normalizeStr(activeMe.displayName || '');
-    const userEmail = normalizeStr(activeMe.email || '');
-    const userRole = normalizeStr(activeMe.role || '');
-    const userDept = normalizeStr(activeMe.department || '');
-    const isTechUser = userRole.includes('tecnico') || userRole.includes('técnico') || userDept.includes('mantenimiento');
+    const isAdminUser = isAdminUserRecord(activeMe);
 
     incomingList.forEach(newTask => {
       if (!newTask || !newTask.id) return;
@@ -4581,45 +4607,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       const isPendingOrActive = newTask.status !== 'cancelada' && newTask.status !== 'completada';
       const hasBeenNotified = notifiedSet.has(newTask.id);
 
-      // Check if current user is the creator
-      const isCreatorOfThisTask = Boolean(
-        (newTask.createdById && activeMe.id && newTask.createdById === activeMe.id) ||
-        (newTask.createdByName && userName && (normalizeStr(newTask.createdByName) === userName || normalizeStr(newTask.createdByName).includes(userName) || userName.includes(normalizeStr(newTask.createdByName))))
-      );
-
-      // Check assignment across single and multi-assignee fields
+      const isCreatorOfThisTask = isTaskCreatedByExactUser(newTask, activeMe);
+      const isAssignedSpecificallyToMe = isTaskAssignedSpecificallyToUser(newTask, activeMe);
       const assignedIdsList = Array.isArray(newTask.assignedToIds) ? newTask.assignedToIds : [];
-      const assignedNamesList = Array.isArray(newTask.assignedToNames) ? newTask.assignedToNames : [];
-      const assignTarget = normalizeStr(newTask.assignedToName || '');
-      const matchesNameEntry = (raw: string) => {
-        const norm = normalizeStr(raw);
-        if (!norm || norm === 'sin asignar' || norm === 'todo el equipo') return false;
-        return Boolean(
-          (userName && (norm === userName || norm.includes(userName) || userName.includes(norm))) ||
-          (userEmail && (norm === userEmail || norm.includes(userEmail) || userEmail.includes(norm)))
-        );
-      };
-      const isAssignedSpecificallyToMe = Boolean(
-        (newTask.assignedToId && activeMe.id && newTask.assignedToId === activeMe.id) ||
-        (activeMe.id && assignedIdsList.includes(activeMe.id)) ||
-        (userEmail && assignedIdsList.some(idItem => String(idItem || '').toLowerCase().trim() === userEmail)) ||
-        assignedIdsList.some(idItem => matchesNameEntry(idItem)) ||
-        assignedNamesList.some(nameItem => matchesNameEntry(nameItem)) ||
-        (assignTarget && (
-          (userName && (assignTarget === userName || assignTarget.includes(userName) || userName.includes(assignTarget))) ||
-          (userEmail && (assignTarget === userEmail || assignTarget.includes(userEmail) || userEmail.includes(assignTarget)))
-        ))
-      );
-
-      const hasExplicitMultiAssignees = assignedIdsList.length > 0 || assignedNamesList.length > 0;
-      const isGeneralOrTeam = !hasExplicitMultiAssignees && (!assignTarget || 
-        assignTarget.includes('todo el equipo') || 
-        assignTarget.includes('todos') || 
-        assignTarget.includes('general') || 
-        assignTarget.includes('sin asignar') || 
-        assignTarget === 'mantenimiento' || 
-        assignTarget === 'tecnicos' ||
-        assignTarget === 'tecnico');
+      const explicitNamesList = extractTaskAssigneeNames(newTask);
+      const isGeneralOrTeam =
+        assignedIdsList.length === 0 &&
+        explicitNamesList.length === 0 &&
+        isGeneralTeamAssignmentLabel(newTask.assignedToName);
 
       // -----------------------------------------------------------------
       // A) NOTIFICACIÓN CUANDO SE ASIGNA UNA NUEVA TAREA AL USUARIO
@@ -4636,24 +4631,21 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           const priorityLabel = (newTask.priority || 'media').toUpperCase();
           const areaLabel = newTask.area ? ` en ${newTask.area}` : '';
 
-          // 1. Notificación flotante visual (In-app Toast)
           notify(`📋 🎯 ¡Nueva Tarea Asignada!: "${newTask.title}"${areaLabel} (Asignada por ${assignerName})`);
 
-          // 2. Notificación local del sistema (PWA / Navegador / Segundo plano)
           sendSystemNotification(`📋 Nueva Tarea Asignada para Ti`, {
             body: `Se te ha asignado la tarea: "${newTask.title}"\n• Prioridad: ${priorityLabel}\n• Ubicación: ${newTask.area || 'Hotel'}\n• Asignado por: ${assignerName}${newTask.dueDate ? `\n• Límite: ${newTask.dueDate}` : ''}`,
             tag: `task-assign-${newTask.id}`,
             icon: '/pwa-192x192.png'
           });
 
-          // 3. Alerta sonora y vibración
           playAlertSound();
           return;
         }
       }
 
       // -----------------------------------------------------------------
-      // B) NOTIFICACIÓN DE TAREAS PARA TODOS LOS DEMÁS USUARIOS DEL EQUIPO (Únicamente si la tarea es general o para todo el equipo)
+      // B) NOTIFICACIÓN DE TAREAS GENERALES DE EQUIPO (sin usuario específico)
       // -----------------------------------------------------------------
       if (!isCreatorOfThisTask && !isAssignedSpecificallyToMe && isGeneralOrTeam) {
         if (isNew && !hasBeenNotified && isPendingOrActive) {
@@ -4677,27 +4669,28 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }
 
       // -----------------------------------------------------------------
-      // C) NOTIFICACIÓN PARA EL CREADOR DE LA TAREA CUANDO ES COMPLETADA
+      // C) NOTIFICACIÓN PARA EL CREADOR O ADMINISTRADORES AL COMPLETARSE
       // -----------------------------------------------------------------
-      if (isCreatorOfThisTask && !isAssignedSpecificallyToMe) {
-        if (newTask.status === 'completada' && hasStatusChanged) {
-          knownSessionTaskIds.current.add(newTask.id);
-          saveTaskNotifiedData(userKey, newTask.id, newTask.status, newTask.assignedToName);
+      if (newTask.status === 'completada' && hasStatusChanged && (isAdminUser || (isCreatorOfThisTask && !isAssignedSpecificallyToMe))) {
+        knownSessionTaskIds.current.add(newTask.id);
+        saveTaskNotifiedData(userKey, newTask.id, newTask.status, newTask.assignedToName);
 
+        if (!notifiedClosureAlertIdsRef.current.has(newTask.id) && !localActionIds.current.has(newTask.id)) {
+          notifiedClosureAlertIdsRef.current.add(newTask.id);
           const completerName = newTask.completedBy || newTask.assignedToName || 'Un compañero';
-          notify(`✅ 👏 Tarea Finalizada: "${newTask.title}" fue completada por ${completerName}`);
-          sendSystemNotification(`✅ Tarea de Mantenimiento Finalizada`, {
-            body: `La tarea "${newTask.title}" fue completada exitosamente por ${completerName}.`,
-            tag: `task-done-${newTask.id}`,
+          notify(`✅ Tarea Cerrada: "${newTask.title}" completada por ${completerName}`);
+          sendSystemNotification(`✅ Tarea de Mantenimiento Cerrada`, {
+            body: `"${newTask.title}" fue completada por ${completerName}${newTask.area ? ` (${newTask.area})` : ''}.`,
+            tag: `task-closed-admin-${newTask.id}`,
             icon: '/pwa-192x192.png'
           });
           playAlertSound();
-          return;
         }
+        return;
       }
 
       // -----------------------------------------------------------------
-      // D) NOTIFICACIÓN PARA ADMINISTRADORES
+      // D) NOTIFICACIÓN PARA ADMINISTRADORES (NUEVA TAREA)
       // -----------------------------------------------------------------
       if (isAdminUser && !isCreatorOfThisTask && !isAssignedSpecificallyToMe && !isGeneralOrTeam) {
         if (isNew && !hasBeenNotified && isPendingOrActive) {
@@ -5927,8 +5920,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           serverDeletedList,
           data.tasks
         );
+        const activeViewer = currentUserRef.current;
         const cleanTasks = data.tasks.filter(
-          (t: any) => t && t.id && !deletedTaskIds.has(t.id) && !isRecentlyLocallyDeleted(t.id)
+          (t: any) =>
+            t &&
+            t.id &&
+            !deletedTaskIds.has(t.id) &&
+            !isRecentlyLocallyDeleted(t.id) &&
+            (!activeViewer || isAdminUserRecord(activeViewer) || isTaskVisibleToUser(t, activeViewer))
         );
         const mergedTasks = mergeTaskLists(
           tasksRef.current || [],
@@ -5937,14 +5936,18 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           pendingCreations,
           true
         );
-        if (JSON.stringify(mergedTasks) !== JSON.stringify(tasksRef.current)) {
+        const finalScopedTasks =
+          activeViewer && !isAdminUserRecord(activeViewer)
+            ? mergedTasks.filter((t) => isTaskVisibleToUser(t, activeViewer))
+            : mergedTasks;
+        if (JSON.stringify(finalScopedTasks) !== JSON.stringify(tasksRef.current)) {
           if (!isInitial) {
-            checkAndNotifyNewTasks(mergedTasks, tasksRef.current || []);
+            checkAndNotifyNewTasks(finalScopedTasks, tasksRef.current || []);
           }
-          tasksRef.current = mergedTasks;
-          setTasks(mergedTasks);
-          localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(mergedTasks));
-          idbSet(STORAGE_KEYS.TASKS, mergedTasks).catch(() => {});
+          tasksRef.current = finalScopedTasks;
+          setTasks(finalScopedTasks);
+          localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(finalScopedTasks));
+          idbSet(STORAGE_KEYS.TASKS, finalScopedTasks).catch(() => {});
         }
       }
 
@@ -6263,7 +6266,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
     // 2. Initial fast authoritative load from PostgreSQL server API (?lite=1)
     const initialFetchStartedAt = Date.now();
-    fetch(`/api/data?lite=1&_t=${Date.now()}`, { cache: 'no-store' })
+    const initialUserParam = currentUserRef.current?.id ? `&userId=${encodeURIComponent(currentUserRef.current.id)}` : '';
+    fetch(`/api/data?lite=1${initialUserParam}&_t=${Date.now()}`, { cache: 'no-store' })
       .then(res => res.json())
       .then(data => {
         if (data && typeof data === 'object' && Object.keys(data).length > 0) {
@@ -6287,7 +6291,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     const performBackgroundSync = () => {
       if (!isInitialFetchDone.current) return;
       const pollStartedAt = Date.now();
-      fetch(`/api/data?lite=1&_t=${Date.now()}`, { cache: 'no-store' })
+      const pollUserParam = currentUserRef.current?.id ? `&userId=${encodeURIComponent(currentUserRef.current.id)}` : '';
+      fetch(`/api/data?lite=1${pollUserParam}&_t=${Date.now()}`, { cache: 'no-store' })
         .then(res => res.json())
         .then(data => {
           applyAuthoritativeServerData(data, false, pollStartedAt);
@@ -6452,9 +6457,30 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             setRequests(merged);
             localStorage.setItem(STORAGE_KEYS.REQUESTS, JSON.stringify(merged));
             idbSet(STORAGE_KEYS.REQUESTS, merged).catch(() => {});
+          } else if (payload && payload.type === 'task_closed_admin_alert' && payload.notification) {
+            const activeMe = currentUserRef.current;
+            if (!activeMe || !isAdminUserRecord(activeMe)) return;
+            if (payload.clientId && payload.clientId === clientSessionId.current) return;
+            const alertObj = payload.notification;
+            const alertKey = String(alertObj.taskId || alertObj.id || '');
+            if (!alertKey || notifiedClosureAlertIdsRef.current.has(alertKey)) return;
+            notifiedClosureAlertIdsRef.current.add(alertKey);
+            const titleText = alertObj.title || `✅ Tarea Cerrada: ${alertObj.taskTitle || 'Tarea'}`;
+            const bodyText = alertObj.body || `Completada por ${alertObj.completedBy || 'Técnico'}${alertObj.formattedTime ? ` • ${alertObj.formattedTime}` : ''}`;
+            notify(`${titleText} — ${bodyText}`);
+            sendSystemNotification(titleText, {
+              body: bodyText,
+              tag: `task-closed-admin-${alertKey}`,
+              icon: '/pwa-192x192.png'
+            });
+            playAlertSound();
           } else if (payload && payload.type === 'task_updated' && payload.task) {
             const incomingTask = payload.task as MaintenanceTask;
             if (getDeletedTaskIds().has(incomingTask.id) || isRecentlyLocallyDeleted(incomingTask.id)) return;
+            const activeViewer = currentUserRef.current;
+            if (activeViewer && !isAdminUserRecord(activeViewer) && !isTaskVisibleToUser(incomingTask, activeViewer)) {
+              return;
+            }
             const prevTasks = tasksRef.current || [];
             const deletedIds = getDeletedTaskIds();
             const merged = mergeTaskLists(prevTasks, [incomingTask], deletedIds, undefined, false);
@@ -8592,8 +8618,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       excludeEndpoint: getActivePushEndpoint() || undefined
     };
 
-    // Guardado atómico en PostgreSQL primero; el backend dispara SSE y Push post-COMMIT
+    // Guardado atómico en PostgreSQL en segundo plano con rollback si el servidor rechaza (4xx)
+    const previousTasksSnapshot = tasksRef.current || [];
     let taskSavedOnServer = false;
+    let rejectedByServer = false;
     try {
       const res = await fetch('/api/tasks', {
         method: 'POST',
@@ -8604,7 +8632,19 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         body: JSON.stringify({ ...newTask, _pushMeta: taskPushMeta })
       });
       taskSavedOnServer = res.ok;
+      if (!res.ok && res.status >= 400 && res.status < 500) {
+        rejectedByServer = true;
+      }
     } catch {}
+
+    if (rejectedByServer) {
+      const reverted = previousTasksSnapshot.filter((t) => t.id !== newTask.id);
+      tasksRef.current = reverted;
+      setTasks(reverted);
+      localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(reverted));
+      notify('❌ No se pudo guardar la tarea en el servidor. Se revirtió el cambio.');
+      return;
+    }
 
     if (!taskSavedOnServer) {
       hasPendingLocalChanges.current = true;
@@ -8613,15 +8653,19 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   };
 
   const updateTask = async (id: string, data: Partial<MaintenanceTask>) => {
-    const prevTask = (tasksRef.current || []).find(t => t.id === id);
+    const previousTasksSnapshot = tasksRef.current || [];
+    const prevTask = previousTasksSnapshot.find(t => t.id === id);
     const payload: Partial<MaintenanceTask> = { ...data, updatedAt: getLocalDateTimeString() };
-    const updated = (tasksRef.current || []).map(item => item.id === id ? { ...item, ...payload } : item);
+    const updated = previousTasksSnapshot.map(item => item.id === id ? { ...item, ...payload } : item);
     const updatedTask = updated.find(t => t.id === id);
     tasksRef.current = updated;
     setTasks(updated);
     localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(updated));
+    localActionIds.current.add(id);
+    setTimeout(() => { localActionIds.current.delete(id); }, 10000);
 
     if (payload.status === 'completada') {
+      notifiedClosureAlertIdsRef.current.add(id);
       notify('✅ Tarea marcada como completada');
     } else {
       notify('Tarea actualizada');
@@ -8631,13 +8675,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     let taskPushMeta: Record<string, any> = { skipPush: true };
     if (payload.status === 'completada' && prevTask?.status !== 'completada') {
       taskPushMeta = {
-        title: '✅ Tarea de Mantenimiento Finalizada',
-        body: `"${updatedTask?.title || 'Tarea'}" fue completada con éxito por ${currentUser?.displayName || 'un compañero'}.`,
+        title: '✅ Tarea Cerrada',
+        body: `"${updatedTask?.title || 'Tarea'}" fue completada por ${currentUser?.displayName || 'un compañero'}.`,
         url: taskDeepLinkUrl,
-        tag: `task-done-${id}`,
-        targetUserId: updatedTask?.createdById,
-        excludeUserId: currentUser?.id,
-        excludeEmail: currentUser?.email,
+        tag: `task-closed-admin-${id}`,
         excludeEndpoint: getActivePushEndpoint() || undefined
       };
     } else if (payload.status === 'en_progreso' && prevTask?.status !== 'en_progreso') {
@@ -8654,6 +8695,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     }
 
     let taskSavedOnServer = false;
+    let rejectedByServer = false;
     if (updatedTask) {
       roundsChannel.current?.postMessage({ type: 'task_updated', task: updatedTask });
       beginDbSave();
@@ -8667,10 +8709,21 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           body: JSON.stringify({ ...updatedTask, _pushMeta: taskPushMeta })
         });
         taskSavedOnServer = res.ok;
+        if (!res.ok && res.status >= 400 && res.status < 500) {
+          rejectedByServer = true;
+        }
         endDbSave(res.ok);
       } catch {
         endDbSave(false);
       }
+    }
+
+    if (rejectedByServer) {
+      tasksRef.current = previousTasksSnapshot;
+      setTasks(previousTasksSnapshot);
+      localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(previousTasksSnapshot));
+      notify('❌ El servidor rechazó la actualización de la tarea. Se revirtió el cambio.');
+      return;
     }
 
     if (!taskSavedOnServer) {
