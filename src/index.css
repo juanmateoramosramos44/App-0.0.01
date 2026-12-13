@@ -40,6 +40,10 @@ body {
   isolation: isolate;
 }
 
+.excel-precision-scroll img {
+  object-fit: contain !important;
+}
+
 .excel-precision-scroll,
 .excel-precision-scroll .luckysheet-scrollbar-ltr,
 .excel-precision-scroll .fortune-dialog {

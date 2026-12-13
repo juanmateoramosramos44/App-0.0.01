@@ -102,6 +102,90 @@ const STATUS_CONFIG: Record<TaskStatus, { label: string; bg: string; text: strin
   cancelada: { label: 'Cancelada', bg: 'bg-slate-100', text: 'text-slate-600', border: 'border-slate-300', dotColor: 'bg-slate-400' }
 };
 
+export type NormalizedTaskStatus = 'pending' | 'in_progress' | 'completed' | 'cancelled';
+export type NormalizedTaskPriority = 'urgent' | 'high' | 'medium' | 'low';
+export type QuickStatusTab = 'all' | 'pending' | 'in_progress' | 'completed' | 'urgent';
+
+const stripAccentsLower = (raw?: string | null): string =>
+  String(raw ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+
+export const normalizeStatus = (raw?: string | null): NormalizedTaskStatus => {
+  const s = stripAccentsLower(raw);
+  if (
+    s === 'en_progreso' ||
+    s === 'in_progress' ||
+    s === 'en_proceso' ||
+    s === 'progreso' ||
+    s === 'iniciada' ||
+    s === 'started'
+  ) {
+    return 'in_progress';
+  }
+  if (
+    s === 'completada' ||
+    s === 'completado' ||
+    s === 'completed' ||
+    s === 'cerrada' ||
+    s === 'cerrado' ||
+    s === 'done' ||
+    s === 'finalizada'
+  ) {
+    return 'completed';
+  }
+  if (s === 'cancelada' || s === 'cancelado' || s === 'cancelled' || s === 'canceled') {
+    return 'cancelled';
+  }
+  return 'pending';
+};
+
+export const normalizePriority = (raw?: string | null): NormalizedTaskPriority => {
+  const p = stripAccentsLower(raw);
+  if (p === 'urgente' || p === 'urgent' || p === 'critica' || p === 'critical') return 'urgent';
+  if (p === 'alta' || p === 'high') return 'high';
+  if (p === 'baja' || p === 'low') return 'low';
+  return 'medium';
+};
+
+const matchesQuickTab = (task: MaintenanceTask, tab: QuickStatusTab): boolean => {
+  const normStatus = normalizeStatus(task.status);
+  const normPriority = normalizePriority(task.priority);
+  switch (tab) {
+    case 'pending':
+      return normStatus === 'pending';
+    case 'in_progress':
+      return normStatus === 'in_progress';
+    case 'completed':
+      return normStatus === 'completed';
+    case 'urgent':
+      return normPriority === 'urgent' && normStatus !== 'completed' && normStatus !== 'cancelled';
+    case 'all':
+    default:
+      return true;
+  }
+};
+
+const getStatusConfig = (raw?: string | null) => {
+  const norm = normalizeStatus(raw);
+  if (norm === 'in_progress') return STATUS_CONFIG.en_progreso;
+  if (norm === 'completed') return STATUS_CONFIG.completada;
+  if (norm === 'cancelled') return STATUS_CONFIG.cancelada;
+  return STATUS_CONFIG.pendiente;
+};
+
+const getPriorityConfig = (raw?: string | null) => {
+  const norm = normalizePriority(raw);
+  if (norm === 'urgent') return PRIORITY_CONFIG.urgente;
+  if (norm === 'high') return PRIORITY_CONFIG.alta;
+  if (norm === 'low') return PRIORITY_CONFIG.baja;
+  return PRIORITY_CONFIG.media;
+};
+
+
 const QUICK_SUGGESTIONS_TITLES = [
   'Revisión y cambio de empaque en llave de paso',
   'Limpieza y purga de filtros de agua',
@@ -398,7 +482,8 @@ export const TasksView: React.FC = () => {
     return list;
   }, [settings?.technicians]);
 
-  // Search and filter states
+  // Search and filter states (activeStatusTab is single source of truth; never persisted in localStorage)
+  const [activeStatusTab, setActiveStatusTab] = useState<QuickStatusTab>('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [assignmentFilter, setAssignmentFilter] = useState<'all' | 'my_tasks' | 'created_by_me' | string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -421,6 +506,47 @@ export const TasksView: React.FC = () => {
     try {
       localStorage.setItem('hotel_tasks_view_mode', mode);
     } catch {}
+  };
+
+  const handleSelectQuickTab = (tab: QuickStatusTab) => {
+    if (viewMode === 'estadisticas') {
+      handleChangeViewMode('lista');
+    }
+    setActiveStatusTab(tab);
+    if (tab === 'all') {
+      setStatusFilter('all');
+      setPriorityFilter('all');
+      setAssignmentFilter('all');
+      setCategoryFilter('all');
+      setSearchTerm('');
+      return;
+    }
+    if (assignmentFilter === 'my_tasks') {
+      setAssignmentFilter('all');
+    }
+    if (tab === 'pending') {
+      setStatusFilter('pendiente');
+      setPriorityFilter('all');
+    } else if (tab === 'in_progress') {
+      setStatusFilter('en_progreso');
+      setPriorityFilter('all');
+    } else if (tab === 'completed') {
+      setStatusFilter('completada');
+      setPriorityFilter('all');
+    } else if (tab === 'urgent') {
+      setStatusFilter('all');
+      setPriorityFilter('urgente');
+    }
+  };
+
+  const handleSelectMyTasksQuick = () => {
+    if (viewMode === 'estadisticas') {
+      handleChangeViewMode('lista');
+    }
+    setActiveStatusTab('all');
+    setAssignmentFilter('my_tasks');
+    setStatusFilter('all');
+    setPriorityFilter('all');
   };
 
   // Modals state
@@ -524,6 +650,7 @@ export const TasksView: React.FC = () => {
     if (!targetId) return;
     const found = tasks.find((t) => t && t.id === targetId);
     if (found) {
+      setActiveStatusTab('all');
       setAssignmentFilter('all');
       setStatusFilter('all');
       setPriorityFilter('all');
@@ -640,7 +767,8 @@ export const TasksView: React.FC = () => {
     const niceTime = rawTime ? (formatDisplayTime(rawTime) || rawTime) : '';
     const formattedLabel = niceTime ? `${niceDate} • ${niceTime}` : niceDate;
 
-    if (task.status === 'completada' || task.status === 'cancelada') {
+    const normStatus = normalizeStatus(task.status);
+    if (normStatus === 'completed' || normStatus === 'cancelled') {
       return {
         prefix: 'Hasta:',
         text: formattedLabel,
@@ -1003,14 +1131,14 @@ export const TasksView: React.FC = () => {
     }
   };
 
-  // Filtered tasks computation
-  const filteredTasks = useMemo(() => {
-    return userAllowedTasks.filter(task => {
+  // Base scoped tasks (search + assignment + category) shared between Quick Stat Badges and Filtered List
+  const baseScopedTasks = useMemo(() => {
+    const query = String(searchTerm || '').toLowerCase().trim();
+    return (userAllowedTasks || []).filter(task => {
       if (!task) return false;
 
       // Search term (title, description, area, equipment tag/name, assignedToName, createdByName)
-      if (searchTerm.trim()) {
-        const query = String(searchTerm).toLowerCase().trim();
+      if (query) {
         const matchesTitle = String(task.title ?? '').toLowerCase().includes(query);
         const matchesDesc = String(task.description ?? '').toLowerCase().includes(query);
         const matchesArea = String(task.area ?? '').toLowerCase().includes(query);
@@ -1048,24 +1176,37 @@ export const TasksView: React.FC = () => {
         if (!matchId && !matchArrayNames && !matchScalarName) return false;
       }
 
-      // Status filter
-      if (statusFilter !== 'all' && task.status !== statusFilter) {
-        return false;
-      }
-
-      // Priority filter
-      if (priorityFilter !== 'all' && task.priority !== priorityFilter) {
-        return false;
-      }
-
       // Category filter
-      if (categoryFilter !== 'all' && task.category !== categoryFilter) {
+      if (categoryFilter !== 'all' && stripAccentsLower(task.category) !== stripAccentsLower(categoryFilter)) {
         return false;
       }
 
       return true;
     });
-  }, [userAllowedTasks, searchTerm, assignmentFilter, statusFilter, priorityFilter, categoryFilter, isTaskAssignedToUser, isTaskCreatedByUser, normalizeTechName, getTaskAssigneeNames]);
+  }, [userAllowedTasks, searchTerm, assignmentFilter, categoryFilter, users, isTaskAssignedToUser, isTaskCreatedByUser, normalizeTechName, getTaskAssigneeNames]);
+
+  // Filtered tasks computation (guarantees 1:1 invariant match with quick stat badges)
+  const filteredTasks = useMemo(() => {
+    return baseScopedTasks.filter(task => {
+      if (activeStatusTab !== 'all') {
+        if (!matchesQuickTab(task, activeStatusTab)) return false;
+        if (activeStatusTab !== 'urgent' && priorityFilter !== 'all') {
+          if (normalizePriority(task.priority) !== normalizePriority(priorityFilter)) return false;
+        }
+        return true;
+      }
+
+      if (statusFilter !== 'all' && normalizeStatus(task.status) !== normalizeStatus(statusFilter)) {
+        return false;
+      }
+
+      if (priorityFilter !== 'all' && normalizePriority(task.priority) !== normalizePriority(priorityFilter)) {
+        return false;
+      }
+
+      return true;
+    });
+  }, [baseScopedTasks, activeStatusTab, statusFilter, priorityFilter]);
 
   // Map each task to a 1-based chronological creation index: Tarea #1, Tarea #2, ...
   const taskOrderMap = useMemo(() => {
@@ -1096,19 +1237,29 @@ export const TasksView: React.FC = () => {
     });
   }, [filteredTasks, taskOrderMap]);
 
-  // Quick stats
+  // Quick stats computed synchronously from the exact same baseScopedTasks & predicates
   const stats = useMemo(() => {
-    const all = userAllowedTasks || [];
-    const pending = all.filter(t => t.status === 'pendiente').length;
-    const inProgress = all.filter(t => t.status === 'en_progreso').length;
-    const completed = all.filter(t => t.status === 'completada').length;
-    const urgent = all.filter(t => t.priority === 'urgente' && t.status !== 'completada').length;
-    const myTasksCount = all.filter(t => 
-      t.status !== 'completada' && isTaskAssignedToUser(t)
-    ).length;
+    const allAllowed = userAllowedTasks || [];
+    const scoped = baseScopedTasks;
+    const pending = scoped.filter(t => matchesQuickTab(t, 'pending')).length;
+    const inProgress = scoped.filter(t => matchesQuickTab(t, 'in_progress')).length;
+    const completed = scoped.filter(t => matchesQuickTab(t, 'completed')).length;
+    const urgent = scoped.filter(t => matchesQuickTab(t, 'urgent')).length;
+    const myTasksCount = allAllowed.filter(t => {
+      const st = normalizeStatus(t.status);
+      return st !== 'completed' && st !== 'cancelled' && isTaskAssignedToUser(t);
+    }).length;
 
-    return { total: all.length, pending, inProgress, completed, urgent, myTasksCount };
-  }, [userAllowedTasks, isTaskAssignedToUser]);
+    return {
+      total: allAllowed.length,
+      scopedTotal: scoped.length,
+      pending,
+      inProgress,
+      completed,
+      urgent,
+      myTasksCount
+    };
+  }, [userAllowedTasks, baseScopedTasks, isTaskAssignedToUser]);
 
   // Options for BeautifulSelect Filter Dropdown (Exclusively configured Hotel Technicians)
   const companionFilterOptions: BeautifulSelectOption[] = useMemo(() => {
@@ -1208,80 +1359,86 @@ export const TasksView: React.FC = () => {
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 mt-6 pt-5 border-t border-slate-100">
           <button
             type="button"
-            onClick={() => { setStatusFilter('all'); setAssignmentFilter('all'); }}
-            className={`p-3 rounded-xl border text-left transition-all ${
-              statusFilter === 'all' && assignmentFilter === 'all'
+            onClick={() => handleSelectQuickTab('all')}
+            aria-pressed={activeStatusTab === 'all' && assignmentFilter === 'all' && statusFilter === 'all' && priorityFilter === 'all' && categoryFilter === 'all' && !searchTerm.trim()}
+            className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+              activeStatusTab === 'all' && assignmentFilter === 'all' && statusFilter === 'all' && priorityFilter === 'all' && categoryFilter === 'all' && !searchTerm.trim()
                 ? 'bg-slate-900 text-white border-slate-900 shadow-sm'
                 : 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slate-700'
             }`}
           >
             <div className="text-xs font-medium opacity-80">Total Tareas</div>
-            <div className="text-xl font-bold mt-0.5">{stats.total}</div>
+            <div className="text-xl font-bold mt-0.5 tabular-nums">{stats.total}</div>
           </button>
 
           <button
             type="button"
-            onClick={() => { setAssignmentFilter('my_tasks'); setStatusFilter('all'); }}
-            className={`p-3 rounded-xl border text-left transition-all ${
-              assignmentFilter === 'my_tasks'
+            onClick={handleSelectMyTasksQuick}
+            aria-pressed={assignmentFilter === 'my_tasks' && activeStatusTab === 'all'}
+            className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+              assignmentFilter === 'my_tasks' && activeStatusTab === 'all'
                 ? 'bg-emerald-700 text-white border-emerald-700 shadow-sm'
                 : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-900'
             }`}
           >
             <div className="text-xs font-medium opacity-80">Mis Tareas</div>
-            <div className="text-xl font-bold mt-0.5">{stats.myTasksCount}</div>
+            <div className="text-xl font-bold mt-0.5 tabular-nums">{stats.myTasksCount}</div>
           </button>
 
           <button
             type="button"
-            onClick={() => setStatusFilter('pendiente')}
-            className={`p-3 rounded-xl border text-left transition-all ${
-              statusFilter === 'pendiente'
+            onClick={() => handleSelectQuickTab('pending')}
+            aria-pressed={activeStatusTab === 'pending'}
+            className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+              activeStatusTab === 'pending'
                 ? 'bg-amber-600 text-white border-amber-600 shadow-sm'
                 : 'bg-amber-50 hover:bg-amber-100 border-amber-200 text-amber-900'
             }`}
           >
             <div className="text-xs font-medium opacity-80">Pendientes</div>
-            <div className="text-xl font-bold mt-0.5">{stats.pending}</div>
+            <div className="text-xl font-bold mt-0.5 tabular-nums">{stats.pending}</div>
           </button>
 
           <button
             type="button"
-            onClick={() => setStatusFilter('en_progreso')}
-            className={`p-3 rounded-xl border text-left transition-all ${
-              statusFilter === 'en_progreso'
+            onClick={() => handleSelectQuickTab('in_progress')}
+            aria-pressed={activeStatusTab === 'in_progress'}
+            className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+              activeStatusTab === 'in_progress'
                 ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
                 : 'bg-blue-50 hover:bg-blue-100 border-blue-200 text-blue-900'
             }`}
           >
             <div className="text-xs font-medium opacity-80">En Progreso</div>
-            <div className="text-xl font-bold mt-0.5">{stats.inProgress}</div>
+            <div className="text-xl font-bold mt-0.5 tabular-nums">{stats.inProgress}</div>
           </button>
 
           <button
             type="button"
-            onClick={() => setStatusFilter('completada')}
-            className={`p-3 rounded-xl border text-left transition-all ${
-              statusFilter === 'completada'
+            onClick={() => handleSelectQuickTab('completed')}
+            aria-pressed={activeStatusTab === 'completed'}
+            className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+              activeStatusTab === 'completed'
                 ? 'bg-teal-700 text-white border-teal-700 shadow-sm'
                 : 'bg-teal-50 hover:bg-teal-100 border-teal-200 text-teal-900'
             }`}
           >
             <div className="text-xs font-medium opacity-80">Completadas</div>
-            <div className="text-xl font-bold mt-0.5">{stats.completed}</div>
+            <div className="text-xl font-bold mt-0.5 tabular-nums">{stats.completed}</div>
           </button>
 
           <button
             type="button"
-            onClick={() => { setPriorityFilter('urgente'); setStatusFilter('all'); }}
-            className={`p-3 rounded-xl border text-left transition-all ${
-              priorityFilter === 'urgente'
+            onClick={() => handleSelectQuickTab('urgent')}
+            aria-pressed={activeStatusTab === 'urgent'}
+            className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+              activeStatusTab === 'urgent'
                 ? 'bg-rose-600 text-white border-rose-600 shadow-sm'
                 : 'bg-rose-50 hover:bg-rose-100 border-rose-200 text-rose-900'
             }`}
           >
             <div className="text-xs font-medium opacity-80">Urgentes</div>
-            <div className="text-xl font-bold mt-0.5 flex items-center gap-1.5">
+            <div className="text-xl font-bold mt-0.5 flex items-center gap-1.5 tabular-nums">
               <span>{stats.urgent}</span>
               {stats.urgent > 0 && <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping" />}
             </div>
@@ -1430,7 +1587,20 @@ export const TasksView: React.FC = () => {
             <BeautifulSelect
               label="Estado"
               value={statusFilter}
-              onChange={(val) => setStatusFilter(val)}
+              onChange={(val) => {
+                setStatusFilter(val);
+                if (val === 'pendiente') {
+                  setActiveStatusTab('pending');
+                } else if (val === 'en_progreso') {
+                  setActiveStatusTab('in_progress');
+                } else if (val === 'completada') {
+                  setActiveStatusTab('completed');
+                } else if (val === 'all') {
+                  setActiveStatusTab(priorityFilter === 'urgente' ? 'urgent' : 'all');
+                } else {
+                  setActiveStatusTab('all');
+                }
+              }}
               options={statusFilterOptions}
               leadingIcon={<Clock className="w-3.5 h-3.5 text-blue-600" />}
               placeholder="Todos los estados"
@@ -1440,7 +1610,14 @@ export const TasksView: React.FC = () => {
             <BeautifulSelect
               label="Prioridad"
               value={priorityFilter}
-              onChange={(val) => setPriorityFilter(val)}
+              onChange={(val) => {
+                setPriorityFilter(val);
+                if (val === 'urgente' && statusFilter === 'all') {
+                  setActiveStatusTab('urgent');
+                } else if (activeStatusTab === 'urgent' && val !== 'urgente') {
+                  setActiveStatusTab('all');
+                }
+              }}
               options={priorityFilterOptions}
               leadingIcon={<AlertTriangle className="w-3.5 h-3.5 text-rose-600" />}
               placeholder="Todas las prioridades"
@@ -1902,18 +2079,30 @@ export const TasksView: React.FC = () => {
             No se encontraron tareas
           </h3>
           <p className="text-sm text-slate-500 mt-1 max-w-md mx-auto">
-            {searchTerm || statusFilter !== 'all' || priorityFilter !== 'all' || categoryFilter !== 'all' || assignmentFilter !== 'all'
+            {searchTerm || activeStatusTab !== 'all' || statusFilter !== 'all' || priorityFilter !== 'all' || categoryFilter !== 'all' || assignmentFilter !== 'all'
               ? 'Intenta ajustar los filtros de búsqueda para ver más tareas.'
               : 'Aún no hay tareas creadas. Crea una nueva tarea para tus compañeros usando el botón superior.'}
           </p>
-          <button
-            type="button"
-            onClick={openCreateModal}
-            className="mt-5 inline-flex items-center space-x-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-xl transition-all shadow-sm"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Crear la primera tarea</span>
-          </button>
+          <div className="mt-5 flex items-center justify-center gap-2.5 flex-wrap">
+            {(searchTerm || activeStatusTab !== 'all' || statusFilter !== 'all' || priorityFilter !== 'all' || categoryFilter !== 'all' || assignmentFilter !== 'all') && (
+              <button
+                type="button"
+                onClick={() => handleSelectQuickTab('all')}
+                className="inline-flex items-center space-x-2 px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-semibold rounded-xl transition-all cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+                <span>Ver todas las tareas</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={openCreateModal}
+              className="inline-flex items-center space-x-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-xl transition-all shadow-sm cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Crear nueva tarea</span>
+            </button>
+          </div>
         </div>
       ) : viewMode === 'lista' ? (
         <div className="space-y-3">
@@ -1924,8 +2113,10 @@ export const TasksView: React.FC = () => {
 
           <div className="space-y-3">
             {sortedTasks.map((task) => {
-              const priorityStyle = PRIORITY_CONFIG[task.priority] || PRIORITY_CONFIG.media;
-              const statusStyle = STATUS_CONFIG[task.status] || STATUS_CONFIG.pendiente;
+              const normStatus = normalizeStatus(task.status);
+              const normPriority = normalizePriority(task.priority);
+              const priorityStyle = getPriorityConfig(task.priority);
+              const statusStyle = getStatusConfig(task.status);
               const categoryStyle = CATEGORY_CONFIG[task.category] || CATEGORY_CONFIG.mantenimiento;
               const checklistItems = Array.isArray(task.checklist) ? task.checklist : [];
               const completedCount = checklistItems.filter(c => c && c.completed).length;
@@ -1939,11 +2130,11 @@ export const TasksView: React.FC = () => {
                   id={`task-row-${task.id}`}
                   onClick={() => setActiveTaskId(task.id)}
                   className={`px-4 py-4 rounded-xl border transition-all cursor-pointer flex flex-col lg:flex-row lg:items-center justify-between gap-3 shadow-2xs hover:shadow-sm ${
-                    task.status === 'completada'
+                    normStatus === 'completed'
                       ? 'bg-emerald-50/25 border-emerald-200/90 hover:border-emerald-300 border-l-4 border-l-emerald-500'
-                      : task.priority === 'urgente'
+                      : normPriority === 'urgent'
                       ? 'bg-white border-rose-200 hover:border-rose-300 border-l-4 border-l-rose-500'
-                      : task.status === 'en_progreso'
+                      : normStatus === 'in_progress'
                       ? 'bg-white border-slate-200 hover:border-blue-300 border-l-4 border-l-blue-500'
                       : 'bg-white border-slate-200 hover:border-slate-300 border-l-4 border-l-amber-400'
                   }`}
@@ -2007,7 +2198,7 @@ export const TasksView: React.FC = () => {
                         );
                       })()}
 
-                      {task.status === 'completada' && (
+                      {normStatus === 'completed' && (
                         <div className="w-full flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-[11px] tabular-nums">
                           <span className="inline-flex items-center gap-1 text-slate-600 font-medium">
                             <Calendar className="w-3 h-3 text-slate-400 shrink-0" />
@@ -2062,7 +2253,7 @@ export const TasksView: React.FC = () => {
                       <span>{statusStyle.label}</span>
                     </span>
 
-                    {task.status === 'pendiente' && (
+                    {normStatus === 'pending' && (
                       <button
                         type="button"
                         onClick={(e) => {
@@ -2077,7 +2268,7 @@ export const TasksView: React.FC = () => {
                       </button>
                     )}
 
-                    {task.status === 'en_progreso' && (
+                    {normStatus === 'in_progress' && (
                       <button
                         type="button"
                         onClick={(e) => {
@@ -2092,7 +2283,7 @@ export const TasksView: React.FC = () => {
                       </button>
                     )}
 
-                    {(task.status === 'pendiente' || task.status === 'en_progreso') && (
+                    {(normStatus === 'pending' || normStatus === 'in_progress') && (
                       <button
                         type="button"
                         onClick={(e) => {
@@ -2107,7 +2298,7 @@ export const TasksView: React.FC = () => {
                       </button>
                     )}
 
-                    {task.status === 'completada' && (
+                    {normStatus === 'completed' && (
                       <button
                         type="button"
                         onClick={(e) => {
@@ -2168,8 +2359,10 @@ export const TasksView: React.FC = () => {
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
           {sortedTasks.map((task) => {
-            const priorityStyle = PRIORITY_CONFIG[task.priority] || PRIORITY_CONFIG.media;
-            const statusStyle = STATUS_CONFIG[task.status] || STATUS_CONFIG.pendiente;
+            const normStatus = normalizeStatus(task.status);
+            const normPriority = normalizePriority(task.priority);
+            const priorityStyle = getPriorityConfig(task.priority);
+            const statusStyle = getStatusConfig(task.status);
             const categoryStyle = CATEGORY_CONFIG[task.category] || CATEGORY_CONFIG.mantenimiento;
             const CategoryIcon = categoryStyle.icon;
 
@@ -2187,9 +2380,9 @@ export const TasksView: React.FC = () => {
                 key={task.id}
                 id={`task-card-${task.id}`}
                 className={`bg-white rounded-2xl border transition-all duration-200 flex flex-col justify-between hover:shadow-md overflow-hidden min-w-0 ${
-                  task.status === 'completada'
+                  normStatus === 'completed'
                     ? 'border-emerald-200 bg-emerald-50/10'
-                    : task.priority === 'urgente'
+                    : normPriority === 'urgent'
                     ? 'border-rose-300 ring-1 ring-rose-200'
                     : 'border-slate-200 hover:border-slate-300'
                 }`}
@@ -2205,7 +2398,7 @@ export const TasksView: React.FC = () => {
 
                       {/* Priority Badge */}
                       <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 text-xs font-semibold rounded-full border ${priorityStyle.bg} ${priorityStyle.text} ${priorityStyle.border}`}>
-                        <span className={`w-1.5 h-1.5 rounded-full ${task.priority === 'urgente' ? 'bg-rose-500 animate-ping' : 'bg-current'}`} />
+                        <span className={`w-1.5 h-1.5 rounded-full ${normPriority === 'urgent' ? 'bg-rose-500 animate-ping' : 'bg-current'}`} />
                         {priorityStyle.label}
                       </span>
 
@@ -2306,7 +2499,7 @@ export const TasksView: React.FC = () => {
                     {(() => {
                       const dueBadge = getDueDateBadgeInfo(task);
                       const createdText = formatTaskDateTimeReadable(task.createdAt);
-                      const completedText = task.status === 'completada'
+                      const completedText = normStatus === 'completed'
                         ? formatTaskDateTimeReadable(task.completedAt || task.updatedAt)
                         : null;
                       return (
@@ -2323,7 +2516,7 @@ export const TasksView: React.FC = () => {
                             </div>
                           )}
 
-                          {task.status === 'completada' && (
+                          {normStatus === 'completed' && (
                             <div className="pt-1.5 border-t border-slate-200/60 space-y-1 text-[11px] tabular-nums">
                               <div className="flex items-center justify-between gap-2 text-slate-600">
                                 <span className="font-semibold text-slate-500">Creada:</span>
@@ -2437,7 +2630,7 @@ export const TasksView: React.FC = () => {
                   )}
 
                   {/* Completion notes if solved */}
-                  {task.status === 'completada' && task.completionNotes && (
+                  {normStatus === 'completed' && task.completionNotes && (
                     <div className="p-2.5 bg-emerald-50 rounded-xl border border-emerald-200 text-xs text-emerald-900">
                       <div className="font-semibold flex items-center gap-1 text-emerald-800 mb-0.5">
                         <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
@@ -2527,7 +2720,7 @@ export const TasksView: React.FC = () => {
 
                   {/* Main Action buttons based on strict status state machine */}
                   <div className="flex items-center gap-1.5 flex-wrap w-full sm:w-auto sm:justify-end min-w-0">
-                    {task.status === 'pendiente' && (
+                    {normStatus === 'pending' && (
                       <button
                         type="button"
                         onClick={(e) => {
@@ -2542,7 +2735,7 @@ export const TasksView: React.FC = () => {
                       </button>
                     )}
 
-                    {task.status === 'en_progreso' && (
+                    {normStatus === 'in_progress' && (
                       <button
                         type="button"
                         onClick={(e) => {
@@ -2557,7 +2750,7 @@ export const TasksView: React.FC = () => {
                       </button>
                     )}
 
-                    {(task.status === 'pendiente' || task.status === 'en_progreso') && (
+                    {(normStatus === 'pending' || normStatus === 'in_progress') && (
                       <button
                         type="button"
                         onClick={(e) => {
@@ -2572,7 +2765,7 @@ export const TasksView: React.FC = () => {
                       </button>
                     )}
 
-                    {task.status === 'completada' && (
+                    {normStatus === 'completed' && (
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-800 bg-emerald-100/90 border border-emerald-300 px-2 py-1 rounded-xl whitespace-nowrap shrink-0">
                           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />

@@ -148,14 +148,72 @@ export function uploadedDocToFortuneSheets(doc: UploadedDocument): Sheet[] {
       }
     }
 
+    let maxMergeEndRow = 0;
+    let maxMergeEndCol = 0;
+    const mergeMap: Record<string, { r: number; c: number; rs: number; cs: number }> = {};
+    const mergeMasterByCoord = new Map<string, { r: number; c: number; rs: number; cs: number }>();
+    const mergeSlaveByCoord = new Map<string, { r: number; c: number }>();
+
+    if (Array.isArray(sheet.merges)) {
+      for (const m of sheet.merges) {
+        if (
+          !m ||
+          !Number.isFinite(m.startRow) ||
+          !Number.isFinite(m.startCol) ||
+          !Number.isFinite(m.endRow) ||
+          !Number.isFinite(m.endCol) ||
+          m.startRow < 0 ||
+          m.startCol < 0 ||
+          m.endRow < m.startRow ||
+          m.endCol < m.startCol
+        ) {
+          continue;
+        }
+        const sr = Math.trunc(m.startRow) + rowOffset;
+        const sc = Math.trunc(m.startCol);
+        const er = Math.trunc(m.endRow) + rowOffset;
+        const ec = Math.trunc(m.endCol);
+        const rs = Math.max(1, er - sr + 1);
+        const cs = Math.max(1, ec - sc + 1);
+        if (er + 1 > maxMergeEndRow) maxMergeEndRow = er + 1;
+        if (ec + 1 > maxMergeEndCol) maxMergeEndCol = ec + 1;
+        if (rs === 1 && cs === 1) continue;
+        const mcMaster = { r: sr, c: sc, rs, cs };
+        mergeMap[`${sr}_${sc}`] = mcMaster;
+        mergeMasterByCoord.set(`${sr}-${sc}`, mcMaster);
+        for (let r = sr; r < sr + rs; r++) {
+          for (let c = sc; c < sc + cs; c++) {
+            if (r === sr && c === sc) continue;
+            mergeSlaveByCoord.set(`${r}-${c}`, { r: sr, c: sc });
+          }
+        }
+      }
+    }
+
+    let maxStyledRow = 0;
+    let maxStyledCol = 0;
+    if (sheet.cellStyles) {
+      for (const coord of Object.keys(sheet.cellStyles)) {
+        const [rStr, cStr] = coord.split('-');
+        const rNum = Number(rStr);
+        const cNum = Number(cStr);
+        if (Number.isFinite(rNum) && rNum >= 0 && rNum + rowOffset + 1 > maxStyledRow) {
+          maxStyledRow = rNum + rowOffset + 1;
+        }
+        if (Number.isFinite(cNum) && cNum >= 0 && cNum + 1 > maxStyledCol) {
+          maxStyledCol = cNum + 1;
+        }
+      }
+    }
+
     const dataRowCount = rawRows.length + rowOffset;
-    const minVisibleRows = Math.max(dataRowCount + 12, maxImageRow + 4, 35);
-    const minVisibleCols = Math.max(maxRowWidth + 4, maxImageCol + 2, 16);
+    const minVisibleRows = Math.max(dataRowCount + 12, maxMergeEndRow + 8, maxStyledRow + 4, maxImageRow + 4, 35);
+    const minVisibleCols = Math.max(maxRowWidth + 4, maxMergeEndCol + 4, maxStyledCol + 2, maxImageCol + 2, 16);
 
     const columnlen: Record<string, number> = {};
     if (Array.isArray(sheet.colWidths)) {
       sheet.colWidths.forEach((px, cIdx) => {
-        if (typeof px === 'number' && px > 0) {
+        if (typeof px === 'number' && Number.isFinite(px) && px > 0) {
           columnlen[String(cIdx)] = Math.round(px);
         }
       });
@@ -169,33 +227,10 @@ export function uploadedDocToFortuneSheets(doc: UploadedDocument): Sheet[] {
     if (sheet.rowHeights) {
       Object.entries(sheet.rowHeights).forEach(([rKey, px]) => {
         const rNum = Number(rKey);
-        if (!isNaN(rNum) && typeof px === 'number' && px > 0) {
+        if (Number.isFinite(rNum) && rNum >= 0 && typeof px === 'number' && Number.isFinite(px) && px > 0) {
           rowlen[String(rNum + rowOffset)] = Math.round(px);
         }
       });
-    }
-
-    const mergeMap: Record<string, { r: number; c: number; rs: number; cs: number }> = {};
-    const mergeMasterByCoord = new Map<string, { r: number; c: number; rs: number; cs: number }>();
-    const mergeSlaveByCoord = new Map<string, { r: number; c: number }>();
-
-    if (Array.isArray(sheet.merges)) {
-      for (const m of sheet.merges) {
-        const sr = m.startRow + rowOffset;
-        const sc = m.startCol;
-        const rs = Math.max(1, m.endRow - m.startRow + 1);
-        const cs = Math.max(1, m.endCol - m.startCol + 1);
-        if (rs === 1 && cs === 1) continue;
-        const mcMaster = { r: sr, c: sc, rs, cs };
-        mergeMap[`${sr}_${sc}`] = mcMaster;
-        mergeMasterByCoord.set(`${sr}-${sc}`, mcMaster);
-        for (let r = sr; r < sr + rs; r++) {
-          for (let c = sc; c < sc + cs; c++) {
-            if (r === sr && c === sc) continue;
-            mergeSlaveByCoord.set(`${r}-${c}`, { r: sr, c: sc });
-          }
-        }
-      }
     }
 
     const borderInfo: any[] = [];
@@ -260,24 +295,27 @@ export function uploadedDocToFortuneSheets(doc: UploadedDocument): Sheet[] {
           continue;
         }
 
+        const isCoveredSlave = Boolean(mcSlave && !mcMaster);
         const cellObj: Cell = {};
-        if (hasVal) {
-          const normalizedRaw =
-            (rawVal as unknown) instanceof Date ? formatUtcDateValue(rawVal as unknown as Date) : rawVal;
-          cellObj.v = normalizedRaw as string | number | boolean;
-          const fallbackFormattedNum =
-            typeof normalizedRaw === 'number' && st?.numFmt
-              ? formatNumberWithExcelNumFmt(normalizedRaw, st.numFmt)
-              : undefined;
-          cellObj.m =
-            displayVal !== undefined && displayVal !== ''
-              ? displayVal
-              : fallbackFormattedNum !== undefined
-                ? fallbackFormattedNum
-                : String(normalizedRaw);
-        }
-        if (hasFormula && formula) {
-          cellObj.f = formula.startsWith('=') ? formula : `=${formula}`;
+        if (!isCoveredSlave) {
+          if (hasVal) {
+            const normalizedRaw =
+              (rawVal as unknown) instanceof Date ? formatUtcDateValue(rawVal as unknown as Date) : rawVal;
+            cellObj.v = normalizedRaw as string | number | boolean;
+            const fallbackFormattedNum =
+              typeof normalizedRaw === 'number' && st?.numFmt
+                ? formatNumberWithExcelNumFmt(normalizedRaw, st.numFmt)
+                : undefined;
+            cellObj.m =
+              displayVal !== undefined && displayVal !== ''
+                ? displayVal
+                : fallbackFormattedNum !== undefined
+                  ? fallbackFormattedNum
+                  : String(normalizedRaw);
+          }
+          if (hasFormula && formula) {
+            cellObj.f = formula.startsWith('=') ? formula : `=${formula}`;
+          }
         }
         if (mcMaster) {
           cellObj.mc = mcMaster;
@@ -351,6 +389,13 @@ export function uploadedDocToFortuneSheets(doc: UploadedDocument): Sheet[] {
             }
           });
         }
+        const mcMasterOutside = mergeMasterByCoord.get(`${fRow}-${cIdx}`);
+        const mcSlaveOutside = mergeSlaveByCoord.get(`${fRow}-${cIdx}`);
+        if (mcMasterOutside) {
+          cellObj.mc = mcMasterOutside;
+        } else if (mcSlaveOutside) {
+          cellObj.mc = mcSlaveOutside;
+        }
         celldata.push({ r: fRow, c: cIdx, v: cellObj });
       });
     }
@@ -394,6 +439,14 @@ export function uploadedDocToFortuneSheets(doc: UploadedDocument): Sheet[] {
       defaultRowHeight: sheet.defaultRowHeightPx || 24,
       celldata,
       images,
+      luckysheet_select_save: [
+        {
+          row: [0, 0],
+          column: [0, 0],
+          row_focus: 0,
+          column_focus: 0
+        }
+      ],
       config: {
         columnlen,
         rowlen,
@@ -543,12 +596,24 @@ export function fortuneSheetsToUploadedSheets(
     const merges: ExcelMergeRange[] = [];
     if (fs.config?.merge && typeof fs.config.merge === 'object') {
       Object.values(fs.config.merge).forEach((m: any) => {
-        if (!m || typeof m.r !== 'number' || typeof m.c !== 'number') return;
-        const rs = Number(m.rs || 1);
-        const cs = Number(m.cs || 1);
-        const endRow = m.r + rs - 1;
-        const endCol = m.c + cs - 1;
-        merges.push({ startRow: m.r, startCol: m.c, endRow, endCol });
+        if (
+          !m ||
+          typeof m.r !== 'number' ||
+          typeof m.c !== 'number' ||
+          !Number.isFinite(m.r) ||
+          !Number.isFinite(m.c) ||
+          m.r < 0 ||
+          m.c < 0
+        ) {
+          return;
+        }
+        const rs = Number.isFinite(Number(m.rs)) && Number(m.rs) >= 1 ? Math.trunc(Number(m.rs)) : 1;
+        const cs = Number.isFinite(Number(m.cs)) && Number(m.cs) >= 1 ? Math.trunc(Number(m.cs)) : 1;
+        const sr = Math.trunc(m.r);
+        const sc = Math.trunc(m.c);
+        const endRow = sr + rs - 1;
+        const endCol = sc + cs - 1;
+        merges.push({ startRow: sr, startCol: sc, endRow, endCol });
         if (endRow > maxUsedRow) maxUsedRow = endRow;
         if (endCol > maxUsedCol) maxUsedCol = endCol;
       });
@@ -590,12 +655,15 @@ export function fortuneSheetsToUploadedSheets(
         const borderSides = bordersByCoord.get(coord);
 
         if (cell) {
+          const isMergedSlave =
+            Boolean(cell.mc && cell.mc.rs === undefined && cell.mc.cs === undefined);
           const inlineText =
-            Array.isArray(cell.ct?.s) && cell.ct.s.length > 0
+            !isMergedSlave && Array.isArray(cell.ct?.s) && cell.ct.s.length > 0
               ? cell.ct.s.map((run: any) => (run && run.v !== undefined && run.v !== null ? String(run.v) : '')).join('')
               : undefined;
-          const rawCellVal =
-            cell.v !== undefined && cell.v !== null && cell.v !== ''
+          const rawCellVal = isMergedSlave
+            ? ''
+            : cell.v !== undefined && cell.v !== null && cell.v !== ''
               ? cell.v
               : cell.m !== undefined && cell.m !== null && cell.m !== ''
                 ? cell.m
@@ -604,18 +672,21 @@ export function fortuneSheetsToUploadedSheets(
                   : '';
           const cellDateFmt = cell.ct?.fa || prevSheet?.cellStyles?.[coord]?.numFmt;
           const isNumericSerialDate =
+            !isMergedSlave &&
             typeof rawCellVal === 'number' &&
             rawCellVal >= 1 &&
             rawCellVal < 2958466 &&
             (cell.ct?.t === 'd' || isExcelDateNumFmt(cellDateFmt));
           const normalizedVal: string | number | boolean | null =
-            (rawCellVal as unknown) instanceof Date
-              ? formatUtcDateValue(rawCellVal as unknown as Date)
-              : isNumericSerialDate
-                ? (typeof cell.m === 'string' && cell.m.trim() && !/^\d+(\.\d+)?$/.test(cell.m.trim())
-                    ? cell.m.trim()
-                    : formatUtcDateValue(excelSerialToUtcDate(rawCellVal as number)))
-                : (rawCellVal as string | number | boolean | null);
+            isMergedSlave
+              ? ''
+              : (rawCellVal as unknown) instanceof Date
+                ? formatUtcDateValue(rawCellVal as unknown as Date)
+                : isNumericSerialDate
+                  ? (typeof cell.m === 'string' && cell.m.trim() && !/^\d+(\.\d+)?$/.test(cell.m.trim())
+                      ? cell.m.trim()
+                      : formatUtcDateValue(excelSerialToUtcDate(rawCellVal as number)))
+                  : (rawCellVal as string | number | boolean | null);
           rowArr.push(normalizedVal);
 
           const prevStyle = prevSheet?.cellStyles?.[coord];
@@ -623,19 +694,21 @@ export function fortuneSheetsToUploadedSheets(
           const prevVal = prevSheet?.rows?.[r]?.[c];
           const effectiveFmt = cell.ct?.fa && cell.ct.fa !== 'General' ? cell.ct.fa : prevStyle?.numFmt;
           const computedNumericDisplay =
-            typeof normalizedVal === 'number' && effectiveFmt
+            !isMergedSlave && typeof normalizedVal === 'number' && effectiveFmt
               ? formatNumberWithExcelNumFmt(normalizedVal, effectiveFmt)
               : undefined;
-          if (computedNumericDisplay) {
-            cellDisplayValues[coord] = computedNumericDisplay;
-          } else if (typeof cell.m === 'string' && cell.m !== '' && (cell.m !== String(normalizedVal) || (cell.ct?.fa && cell.ct.fa !== 'General'))) {
-            cellDisplayValues[coord] = cell.m;
-          } else if (prevDisplay && prevVal === normalizedVal && cell.m === undefined) {
-            cellDisplayValues[coord] = prevDisplay;
-          }
+          if (!isMergedSlave) {
+            if (computedNumericDisplay) {
+              cellDisplayValues[coord] = computedNumericDisplay;
+            } else if (typeof cell.m === 'string' && cell.m !== '' && (cell.m !== String(normalizedVal) || (cell.ct?.fa && cell.ct.fa !== 'General'))) {
+              cellDisplayValues[coord] = cell.m;
+            } else if (prevDisplay && prevVal === normalizedVal && cell.m === undefined) {
+              cellDisplayValues[coord] = prevDisplay;
+            }
 
-          if (typeof cell.f === 'string' && cell.f.trim()) {
-            cellFormulas[coord] = cell.f.startsWith('=') ? cell.f : `=${cell.f}`;
+            if (typeof cell.f === 'string' && cell.f.trim()) {
+              cellFormulas[coord] = cell.f.startsWith('=') ? cell.f : `=${cell.f}`;
+            }
           }
 
           const firstInlineRun = Array.isArray(cell.ct?.s) && cell.ct.s.length > 0 ? cell.ct.s[0] : null;

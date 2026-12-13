@@ -3,6 +3,7 @@ import compression from "compression";
 import crypto from "crypto";
 import path from "path";
 import fs from "fs";
+import multer from "multer";
 import { Readable } from "stream";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
@@ -78,8 +79,15 @@ app.use(compression({
     return compression.filter(req, res);
   }
 }));
+const uploadMemory = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 50 * 1024 * 1024 }
+});
+
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
+app.use('/api/files', express.raw({ type: 'application/octet-stream', limit: '50mb' }));
+app.use('/api/uploaded-documents', express.raw({ type: 'application/octet-stream', limit: '50mb' }));
 
 // Enterprise Security Headers Middleware (Zero-Trust Hardening)
 app.use((req, res, next) => {
@@ -431,6 +439,7 @@ async function initPostgresSchema() {
           );
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS stored_file_id VARCHAR(255);
           ALTER TABLE round_photos ADD COLUMN IF NOT EXISTS stored_file_id VARCHAR(255);
+          ALTER TABLE stored_files ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS started_at TIMESTAMP;
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS closed_at TIMESTAMP;
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS due_date VARCHAR(50);
@@ -443,6 +452,7 @@ async function initPostgresSchema() {
           CREATE INDEX IF NOT EXISTS idx_uploaded_docs_stored_file_id ON uploaded_documents(stored_file_id);
           CREATE INDEX IF NOT EXISTS idx_round_photos_stored_file_id ON round_photos(stored_file_id);
           CREATE INDEX IF NOT EXISTS idx_stored_files_checksum ON stored_files(checksum);
+          CREATE INDEX IF NOT EXISTS idx_stored_files_updated_at ON stored_files(updated_at DESC);
           CREATE INDEX IF NOT EXISTS idx_task_audit_logs_task_id ON task_audit_logs(task_id, created_at DESC);
           CREATE INDEX IF NOT EXISTS idx_task_audit_logs_action_created ON task_audit_logs(action, created_at DESC);
           CREATE INDEX IF NOT EXISTS idx_notifications_user_read_created ON notifications(user_id, is_read, created_at DESC);
@@ -1253,12 +1263,17 @@ function isTaskVisibleToUserServer(task: any, user: any): boolean {
 
 const PG_UPLOADED_DOCS_LITE_SQL = `
   SELECT
-    id,
-    stored_file_id,
-    (data - 'rawBase64' - 'masterRawBase64' - 'sheets') AS meta,
-    (COALESCE(stored_file_id, '') <> '' OR COALESCE(data->>'rawBase64', '') <> '' OR COALESCE((data->>'hasRawBinary')::boolean, false)) AS has_raw,
+    u.id,
+    u.stored_file_id,
+    (u.data - 'rawBase64' - 'masterRawBase64' - 'sheets') AS meta,
+    (
+      (sf.file_data IS NOT NULL AND octet_length(sf.file_data) > 0)
+      OR COALESCE(u.data->>'rawBase64', '') <> ''
+      OR COALESCE((u.data->>'hasRawBinary')::boolean, false)
+    ) AS has_raw,
+    sf.updated_at AS sf_updated_at,
     CASE
-      WHEN jsonb_typeof(data->'sheets') = 'array' THEN (
+      WHEN jsonb_typeof(u.data->'sheets') = 'array' THEN (
         SELECT COALESCE(
           jsonb_agg(
             jsonb_build_object(
@@ -1272,12 +1287,13 @@ const PG_UPLOADED_DOCS_LITE_SQL = `
           ),
           '[]'::jsonb
         )
-        FROM jsonb_array_elements(data->'sheets') AS s
+        FROM jsonb_array_elements(u.data->'sheets') AS s
       )
       ELSE '[]'::jsonb
     END AS lite_sheets
-  FROM uploaded_documents
-  ORDER BY COALESCE(NULLIF(data->>'uploadDate', ''), updated_at::text) ASC, updated_at ASC
+  FROM uploaded_documents u
+  LEFT JOIN stored_files sf ON sf.id = u.stored_file_id
+  ORDER BY COALESCE(NULLIF(u.data->>'uploadDate', ''), u.updated_at::text) ASC, u.updated_at ASC
 `;
 
 function mapPgLiteDocRow(r: any) {
@@ -1288,7 +1304,7 @@ function mapPgLiteDocRow(r: any) {
     id: r.meta.id || r.id,
     ...(storedFileId ? { storedFileId } : {}),
     sheets: Array.isArray(r.lite_sheets) ? r.lite_sheets : [],
-    hasRawBinary: Boolean(r.has_raw || storedFileId),
+    hasRawBinary: Boolean(r.has_raw),
     isDeferredPayload: true
   };
 }
@@ -3311,37 +3327,67 @@ async function upsertStoredFileBinaryServer(
   originalName: string,
   mimeType: string,
   dbClient?: pg.PoolClient
-): Promise<{ id: string; checksum: string; fileSize: number; mimeType: string }> {
+): Promise<{ id: string; checksum: string; fileSize: number; byte_size: number; updated_at: string; mimeType: string }> {
+  if (!buffer || !Buffer.isBuffer(buffer) || buffer.length <= 0) {
+    throw new Error('Archivo binario vacío o inválido (0 bytes)');
+  }
   const checksum = crypto.createHash('sha256').update(buffer).digest('hex');
   const safeName = String(originalName || `${fileId}`).slice(0, 255);
   const safeMime = String(mimeType || 'application/octet-stream').slice(0, 160);
   const fileSize = buffer.length;
+  let verifiedByteSize = fileSize;
+  let verifiedUpdatedAt = new Date().toISOString();
 
-  memoryStoredFiles.set(fileId, {
-    id: fileId,
-    originalName: safeName,
-    mimeType: safeMime,
-    fileSize,
-    fileData: buffer,
-    checksum,
-    createdAt: new Date().toISOString()
-  });
-
-  const runner = dbClient || pgPool;
-  if (runner) {
-    await runner.query(
-      `INSERT INTO stored_files (id, original_name, mime_type, file_size, file_data, checksum, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)
+  const executeInsert = async (runner: pg.PoolClient) => {
+    const q = await runner.query(
+      `INSERT INTO stored_files (id, original_name, mime_type, file_size, file_data, checksum, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
        ON CONFLICT (id) DO UPDATE SET
          original_name = EXCLUDED.original_name,
          mime_type = EXCLUDED.mime_type,
          file_size = EXCLUDED.file_size,
          file_data = EXCLUDED.file_data,
-         checksum = EXCLUDED.checksum`,
+         checksum = EXCLUDED.checksum,
+         updated_at = CURRENT_TIMESTAMP
+       RETURNING id, octet_length(file_data) AS byte_size, updated_at`,
       [fileId, safeName, safeMime, fileSize, buffer, checksum]
     );
+    const row = q.rows?.[0];
+    const byteSize = Number(row?.byte_size || 0);
+    if (!row || !Number.isFinite(byteSize) || byteSize <= 0) {
+      throw new Error('Verificación BYTEA falló en PostgreSQL (byte_size <= 0)');
+    }
+    verifiedByteSize = byteSize;
+    verifiedUpdatedAt = row.updated_at ? new Date(row.updated_at).toISOString() : verifiedUpdatedAt;
+  };
+
+  if (dbClient) {
+    await executeInsert(dbClient);
+  } else if (pgPool) {
+    const client = await pgPool.connect();
+    try {
+      await client.query('BEGIN');
+      await executeInsert(client);
+      await client.query('COMMIT');
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch {}
+      throw err;
+    } finally {
+      client.release();
+    }
   }
-  return { id: fileId, checksum, fileSize, mimeType: safeMime };
+
+  memoryStoredFiles.set(fileId, {
+    id: fileId,
+    originalName: safeName,
+    mimeType: safeMime,
+    fileSize: verifiedByteSize,
+    fileData: buffer,
+    checksum,
+    createdAt: verifiedUpdatedAt
+  });
+
+  return { id: fileId, checksum, fileSize: verifiedByteSize, byte_size: verifiedByteSize, updated_at: verifiedUpdatedAt, mimeType: safeMime };
 }
 
 async function persistInlinePhotoListToStoredFilesServer(
@@ -5696,109 +5742,381 @@ app.get("/api/files/:id/content", async (req, res) => {
   return streamBinaryResponse(req, res, resolved, wantsDownload ? 'attachment' : 'inline');
 });
 
-app.post("/api/files/upload", async (req, res) => {
+function extractIncomingBinaryServer(req: express.Request): {
+  buffer: Buffer;
+  fileName?: string;
+  mimeType?: string;
+  originalExtension?: string;
+  id?: string;
+  sheets?: any[];
+} | null {
+  const f = (req as any).file as Express.Multer.File | undefined;
+  if (f && Buffer.isBuffer(f.buffer) && f.buffer.length > 0) {
+    const rawName = (req.body?.name || req.body?.fileName || f.originalname || '').toString().trim();
+    const rawMime = (req.body?.mimeType || f.mimetype || 'application/octet-stream').toString().trim();
+    const rawExt = (req.body?.originalExtension || (rawName.includes('.') ? rawName.split('.').pop() : '') || '').toString().trim().toLowerCase();
+    let parsedSheets: any[] | undefined;
+    if (typeof req.body?.sheets === 'string' && req.body.sheets.trim()) {
+      try { parsedSheets = JSON.parse(req.body.sheets); } catch {}
+    } else if (Array.isArray(req.body?.sheets)) {
+      parsedSheets = req.body.sheets;
+    }
+    return {
+      buffer: f.buffer,
+      fileName: rawName || undefined,
+      mimeType: rawMime || undefined,
+      originalExtension: rawExt || undefined,
+      id: typeof req.body?.id === 'string' ? req.body.id : undefined,
+      sheets: parsedSheets
+    };
+  }
+
+  if (Buffer.isBuffer(req.body) && req.body.length > 0) {
+    const rawName = String(req.headers['x-file-name'] || req.query.fileName || '').trim();
+    const rawMime = String(req.headers['x-mime-type'] || req.query.mimeType || 'application/octet-stream').trim();
+    const rawExt = String(req.headers['x-file-ext'] || (rawName.includes('.') ? rawName.split('.').pop() : '') || '').trim().toLowerCase();
+    return {
+      buffer: req.body,
+      fileName: rawName || undefined,
+      mimeType: rawMime || undefined,
+      originalExtension: rawExt || undefined,
+      id: typeof req.query.id === 'string' ? req.query.id : undefined
+    };
+  }
+
+  const body = (req.body && typeof req.body === 'object') ? req.body : {};
+  const rawSource = body.rawBase64 || body.dataUrl || body.base64;
+  if (rawSource && typeof rawSource === 'string') {
+    const parsed = dataUriToBufferServer(rawSource, body.mimeType || 'application/octet-stream');
+    if (parsed && parsed.buffer.length > 0) {
+      const rawName = (body.name || body.fileName || '').toString().trim();
+      const rawExt = (body.originalExtension || (rawName.includes('.') ? rawName.split('.').pop() : '') || '').toString().trim().toLowerCase();
+      return {
+        buffer: parsed.buffer,
+        fileName: rawName || undefined,
+        mimeType: body.mimeType || parsed.mimeType,
+        originalExtension: rawExt || undefined,
+        id: typeof body.id === 'string' ? body.id : undefined,
+        sheets: Array.isArray(body.sheets) ? body.sheets : undefined
+      };
+    }
+  }
+  return null;
+}
+
+app.post("/api/files/upload", uploadMemory.single('file'), async (req, res) => {
   try {
-    const { id, dataUrl, base64, fileName, mimeType } = req.body || {};
-    const rawSource = dataUrl || base64;
-    if (!rawSource || typeof rawSource !== 'string') {
-      return res.status(400).json({ error: "No se proporcionó archivo binario/base64" });
+    const incoming = extractIncomingBinaryServer(req);
+    if (!incoming || !incoming.buffer || incoming.buffer.length <= 0) {
+      return res.status(400).json({ saved: false, error: "No se proporcionó archivo binario válido" });
     }
-    const parsed = dataUriToBufferServer(rawSource, mimeType || 'application/octet-stream');
-    if (!parsed) {
-      return res.status(400).json({ error: "Formato binario inválido" });
-    }
-    const sfId = id && typeof id === 'string'
-      ? id.slice(0, 200)
-      : `sf-${Date.now()}-${crypto.createHash('sha1').update(parsed.buffer).digest('hex').slice(0, 10)}`;
+    const sfId = incoming.id
+      ? incoming.id.slice(0, 200)
+      : `sf-${Date.now()}-${crypto.createHash('sha1').update(incoming.buffer).digest('hex').slice(0, 10)}`;
+    const resolvedMeta = resolveFileMetaServer(incoming.fileName || sfId, incoming.mimeType, incoming.originalExtension);
     const saved = await upsertStoredFileBinaryServer(
       sfId,
-      parsed.buffer,
-      String(fileName || sfId),
-      mimeType || parsed.mimeType
+      incoming.buffer,
+      resolvedMeta.fileName,
+      incoming.mimeType && incoming.mimeType !== 'application/octet-stream' ? incoming.mimeType : resolvedMeta.rawMime
     );
+    if (!saved || saved.byte_size <= 0) {
+      return res.status(500).json({ saved: false, error: "PostgreSQL no confirmó los bytes guardados" });
+    }
     res.json({
+      saved: true,
+      ok: true,
       status: 'ok',
       id: saved.id,
       storedFileId: saved.id,
       url: `/api/files/${saved.id}/view`,
       checksum: saved.checksum,
       sizeBytes: saved.fileSize,
+      byte_size: saved.byte_size,
+      updated_at: saved.updated_at,
       mimeType: saved.mimeType
     });
   } catch (err: any) {
     console.error('[PostgreSQL] Error en POST /api/files/upload:', err?.message || err);
-    res.status(500).json({ error: err?.message || "Error guardando archivo en PostgreSQL" });
+    res.status(500).json({ saved: false, error: err?.message || "Error guardando archivo en PostgreSQL" });
   }
 });
 
-app.put("/api/uploaded-documents/:id/replace-binary", async (req, res) => {
-  const { id } = req.params;
-  if (!id) return res.status(400).json({ error: "Document ID is required" });
-  const { rawBase64, name, mimeType, originalExtension, sheets, sizeBytes } = req.body || {};
-  if (!rawBase64 || typeof rawBase64 !== 'string') {
-    return res.status(400).json({ error: "Se requiere el archivo binario para reemplazarlo" });
+async function executeAtomicReplaceFileOrDoc(
+  req: express.Request,
+  res: express.Response,
+  lookupMode: 'file_or_doc' | 'doc_only'
+) {
+  const paramId = req.params.id;
+  if (!paramId) return res.status(400).json({ saved: false, error: "ID requerido" });
+
+  const incoming = extractIncomingBinaryServer(req);
+  if (!incoming || !incoming.buffer || incoming.buffer.length <= 0) {
+    return res.status(400).json({ saved: false, error: "Se requiere un archivo binario válido (> 0 bytes)" });
   }
 
-  const parsed = dataUriToBufferServer(rawBase64, mimeType || 'application/octet-stream');
-  if (!parsed) {
-    return res.status(400).json({ error: "El archivo proporcionado no es válido" });
-  }
-
-  const sfId = `sf-${id}`;
   const store = getCachedData();
   if (!Array.isArray(store.uploadedDocuments)) store.uploadedDocuments = [];
 
+  const client = pgPool ? await pgPool.connect() : null;
   try {
-    const existing = (pgPool ? await pgGet('uploaded_documents', id) : null)
-      || store.uploadedDocuments.find((d: any) => d && d.id === id)
-      || { id };
+    if (client) await client.query('BEGIN');
+
+    let docId: string | null = lookupMode === 'doc_only' ? paramId : null;
+    let existingDoc: any = null;
+    let targetSfId = paramId;
+
+    if (client) {
+      const qDoc = await client.query(
+        `SELECT id, data, stored_file_id FROM uploaded_documents WHERE id = $1 OR stored_file_id = $1 LIMIT 1`,
+        [paramId]
+      );
+      if (qDoc.rows && qDoc.rows[0]) {
+        docId = qDoc.rows[0].id;
+        existingDoc = qDoc.rows[0].data ? { ...qDoc.rows[0].data, id: qDoc.rows[0].id } : { id: qDoc.rows[0].id };
+        targetSfId = qDoc.rows[0].stored_file_id || existingDoc.storedFileId || `sf-${docId}`;
+      } else if (lookupMode === 'doc_only') {
+        targetSfId = `sf-${paramId}`;
+      }
+    } else {
+      const memMatch = store.uploadedDocuments.find((d: any) => d && (d.id === paramId || d.storedFileId === paramId));
+      if (memMatch) {
+        docId = memMatch.id;
+        existingDoc = memMatch;
+        targetSfId = memMatch.storedFileId || `sf-${memMatch.id}`;
+      } else if (lookupMode === 'doc_only') {
+        targetSfId = `sf-${paramId}`;
+      }
+    }
+
+    const nextName = incoming.fileName || existingDoc?.name || paramId;
+    const resolvedMeta = resolveFileMetaServer(
+      nextName,
+      incoming.mimeType || existingDoc?.mimeType,
+      incoming.originalExtension || existingDoc?.originalExtension,
+      existingDoc?.type
+    );
+    const finalMime = incoming.mimeType && incoming.mimeType !== 'application/octet-stream'
+      ? incoming.mimeType
+      : resolvedMeta.rawMime;
 
     const savedBin = await upsertStoredFileBinaryServer(
-      sfId,
-      parsed.buffer,
-      name || existing.name || id,
-      mimeType || parsed.mimeType || existing.mimeType
+      targetSfId,
+      incoming.buffer,
+      nextName,
+      finalMime,
+      client || undefined
     );
 
-    const updatedDoc: any = {
-      ...existing,
-      id,
-      name: name || existing.name || 'Documento',
+    if (!savedBin || savedBin.byte_size <= 0) {
+      throw new Error('Verificación BYTEA fallida tras reemplazo');
+    }
+
+    let updatedDoc: any = null;
+    if (docId) {
+      const docTypeLower = resolvedMeta.ext === 'pdf'
+        ? 'pdf'
+        : ['xlsx', 'xls', 'xlsb', 'xlsm', 'ods'].includes(resolvedMeta.ext)
+          ? 'excel'
+          : resolvedMeta.ext === 'csv'
+            ? 'csv'
+            : ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg'].includes(resolvedMeta.ext)
+              ? 'image'
+              : (existingDoc?.type || 'other');
+
+      if (docTypeLower === 'excel' || docTypeLower === 'csv') {
+        await upsertStoredFileBinaryServer(
+          `sf-master-${docId}`,
+          incoming.buffer,
+          `master_${nextName}`,
+          finalMime,
+          client || undefined
+        );
+      }
+
+      updatedDoc = {
+        ...(existingDoc || { id: docId }),
+        id: docId,
+        name: nextName,
+        type: docTypeLower,
+        mimeType: savedBin.mimeType,
+        originalExtension: resolvedMeta.ext || existingDoc?.originalExtension,
+        sizeBytes: savedBin.byte_size,
+        storedFileId: targetSfId,
+        hasRawBinary: true,
+        sheetsModifiedAfterRaw: false,
+        ...(Array.isArray(incoming.sheets) ? { sheets: incoming.sheets } : {}),
+        updatedAt: savedBin.updated_at || monotonicUpdatedAt(existingDoc)
+      };
+      delete updatedDoc.rawBase64;
+      delete updatedDoc.masterRawBase64;
+
+      if (client) {
+        await client.query(`DELETE FROM deleted_ids WHERE id = $1`, [docId]).catch(() => {});
+        await client.query(
+          `INSERT INTO uploaded_documents (id, data, stored_file_id, updated_at)
+           VALUES ($1, $2::jsonb, $3, CURRENT_TIMESTAMP)
+           ON CONFLICT (id) DO UPDATE SET
+             data = EXCLUDED.data,
+             stored_file_id = EXCLUDED.stored_file_id,
+             updated_at = CURRENT_TIMESTAMP`,
+          [docId, JSON.stringify(updatedDoc), targetSfId]
+        );
+      }
+      unregisterDeletion(docId);
+
+      const idx = store.uploadedDocuments.findIndex((d: any) => d && d.id === docId);
+      if (idx >= 0) store.uploadedDocuments[idx] = updatedDoc;
+      else store.uploadedDocuments.push(updatedDoc);
+    }
+
+    if (client) await client.query('COMMIT');
+
+    scheduleSaveToDisk();
+    const clientId = req.headers['x-client-id'] || null;
+    if (updatedDoc) {
+      broadcastSse({ type: 'uploaded_document_updated', document: updatedDoc, clientId, time: Date.now() });
+    }
+    return res.json({
+      saved: true,
+      ok: true,
+      status: 'success',
+      id: paramId,
+      storedFileId: targetSfId,
+      byte_size: savedBin.byte_size,
+      sizeBytes: savedBin.byte_size,
+      updated_at: savedBin.updated_at,
       mimeType: savedBin.mimeType,
-      originalExtension: originalExtension || existing.originalExtension,
-      sizeBytes: sizeBytes || savedBin.fileSize,
-      storedFileId: sfId,
+      ...(updatedDoc ? { document: updatedDoc } : {})
+    });
+  } catch (err: any) {
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch {}
+    }
+    console.error(`[PostgreSQL] Error en reemplazo atómico para ${paramId}:`, err?.message || err);
+    return res.status(500).json({ saved: false, error: err?.message || "Error al reemplazar el archivo en PostgreSQL" });
+  } finally {
+    if (client) client.release();
+  }
+}
+
+app.put("/api/files/:id/replace", uploadMemory.single('file'), async (req, res) => {
+  return executeAtomicReplaceFileOrDoc(req, res, 'file_or_doc');
+});
+
+app.put("/api/uploaded-documents/:id/replace-binary", uploadMemory.single('file'), async (req, res) => {
+  return executeAtomicReplaceFileOrDoc(req, res, 'doc_only');
+});
+
+app.post("/api/uploaded-documents/:id/binary", uploadMemory.single('file'), async (req, res) => {
+  const { id } = req.params;
+  if (!id) return res.status(400).json({ saved: false, error: "Document ID requerido" });
+
+  const incoming = extractIncomingBinaryServer(req);
+  if (!incoming || !incoming.buffer || incoming.buffer.length <= 0) {
+    return res.status(400).json({ saved: false, error: "Binario inválido o vacío (0 bytes)" });
+  }
+
+  const store = getCachedData();
+  if (!Array.isArray(store.uploadedDocuments)) store.uploadedDocuments = [];
+
+  const client = pgPool ? await pgPool.connect() : null;
+  try {
+    if (client) await client.query('BEGIN');
+
+    let existingDoc: any = null;
+    let targetSfId = `sf-${id}`;
+
+    if (client) {
+      const qDoc = await client.query(
+        `SELECT id, data, stored_file_id FROM uploaded_documents WHERE id = $1 LIMIT 1`,
+        [id]
+      );
+      if (qDoc.rows && qDoc.rows[0]) {
+        existingDoc = qDoc.rows[0].data ? { ...qDoc.rows[0].data, id: qDoc.rows[0].id } : { id };
+        targetSfId = qDoc.rows[0].stored_file_id || existingDoc.storedFileId || `sf-${id}`;
+      }
+    } else {
+      existingDoc = store.uploadedDocuments.find((d: any) => d && d.id === id) || { id };
+      targetSfId = existingDoc.storedFileId || `sf-${id}`;
+    }
+
+    const fileName = incoming.fileName || existingDoc?.name || `${id}.xlsx`;
+    const resolvedMeta = resolveFileMetaServer(fileName, incoming.mimeType || existingDoc?.mimeType, incoming.originalExtension || existingDoc?.originalExtension, existingDoc?.type);
+    const mimeType = incoming.mimeType && incoming.mimeType !== 'application/octet-stream' ? incoming.mimeType : resolvedMeta.rawMime;
+
+    const savedBin = await upsertStoredFileBinaryServer(
+      targetSfId,
+      incoming.buffer,
+      fileName,
+      mimeType,
+      client || undefined
+    );
+
+    const isMasterInit = String(req.query.master || req.body?.master || '') === '1' || String(req.query.master || req.body?.master || '') === 'true';
+    if (isMasterInit) {
+      await upsertStoredFileBinaryServer(
+        `sf-master-${id}`,
+        incoming.buffer,
+        `master_${fileName}`,
+        mimeType,
+        client || undefined
+      );
+    }
+
+    const updatedDoc: any = {
+      ...(existingDoc || { id }),
+      id,
+      name: fileName,
+      mimeType: savedBin.mimeType,
+      sizeBytes: savedBin.byte_size,
+      storedFileId: targetSfId,
       hasRawBinary: true,
-      ...(Array.isArray(sheets) ? { sheets } : {}),
-      updatedAt: monotonicUpdatedAt(existing)
+      sheetsModifiedAfterRaw: false,
+      updatedAt: savedBin.updated_at || monotonicUpdatedAt(existingDoc)
     };
     delete updatedDoc.rawBase64;
     delete updatedDoc.masterRawBase64;
 
-    if (pgPool) {
-      await pgPool.query(
+    if (client) {
+      await client.query(
         `INSERT INTO uploaded_documents (id, data, stored_file_id, updated_at)
          VALUES ($1, $2::jsonb, $3, CURRENT_TIMESTAMP)
          ON CONFLICT (id) DO UPDATE SET
-           data = EXCLUDED.data,
+           data = uploaded_documents.data || $2::jsonb,
            stored_file_id = EXCLUDED.stored_file_id,
            updated_at = CURRENT_TIMESTAMP`,
-        [id, JSON.stringify(updatedDoc), sfId]
+        [id, JSON.stringify(updatedDoc), targetSfId]
       );
+      await client.query('COMMIT');
     }
 
     const idx = store.uploadedDocuments.findIndex((d: any) => d && d.id === id);
-    const cacheDoc = { ...updatedDoc, rawBase64, masterRawBase64: existing?.masterRawBase64 || rawBase64 };
-    if (idx >= 0) store.uploadedDocuments[idx] = cacheDoc;
-    else store.uploadedDocuments.push(cacheDoc);
+    if (idx >= 0) store.uploadedDocuments[idx] = { ...store.uploadedDocuments[idx], ...updatedDoc };
+    else store.uploadedDocuments.push(updatedDoc);
 
     scheduleSaveToDisk();
     const clientId = req.headers['x-client-id'] || null;
     broadcastSse({ type: 'uploaded_document_updated', document: updatedDoc, clientId, time: Date.now() });
-    res.json({ status: "success", document: updatedDoc, storedFileId: sfId });
+
+    return res.json({
+      saved: true,
+      ok: true,
+      status: 'success',
+      id,
+      storedFileId: targetSfId,
+      byte_size: savedBin.byte_size,
+      updated_at: savedBin.updated_at,
+      document: updatedDoc
+    });
   } catch (err: any) {
-    console.error(`[PostgreSQL] Error replacing binary for ${id}:`, err?.message || err);
-    res.status(500).json({ error: err?.message || "No se pudo reemplazar el archivo en PostgreSQL" });
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch {}
+    }
+    console.error(`[PostgreSQL] Error en POST /api/uploaded-documents/${id}/binary:`, err?.message || err);
+    return res.status(500).json({ saved: false, error: err?.message || "Error persistiendo binario en PostgreSQL" });
+  } finally {
+    if (client) client.release();
   }
 });
 
@@ -5822,9 +6140,9 @@ const handleUpsertUploadedDocument = async (req: express.Request, res: express.R
   const paramId = req.params?.id;
   const item = req.body || {};
   const docId = paramId || item.id;
-  if (!docId) return res.status(400).json({ error: "Invalid document data" });
+  if (!docId) return res.status(400).json({ saved: false, error: "Invalid document data" });
   if (await isIdDeletedInServer(docId) && !item.forceRestore) {
-    return res.status(410).json({ error: "Deleted", id: docId });
+    return res.status(410).json({ saved: false, error: "Deleted", id: docId });
   }
   const store = getCachedData();
   if (!Array.isArray(store.uploadedDocuments)) store.uploadedDocuments = [];
@@ -5840,9 +6158,10 @@ const handleUpsertUploadedDocument = async (req: express.Request, res: express.R
   const nextUpdatedAt = monotonicUpdatedAt(existing, cleanItem.updatedAt);
   const isPartialPatchWithoutBinary = req.method === 'PATCH' && !cleanItem.rawBase64 && Boolean(pgPool);
 
-  let pgOk = true;
   let savedDoc: any = null;
   let persistedStoredFileId: string | null = existing?.storedFileId || cleanItem.storedFileId || null;
+  let verifiedByteSize: number | undefined;
+  let verifiedUpdatedAt: string = nextUpdatedAt;
 
   if (isPartialPatchWithoutBinary && pgPool) {
     const patchPayload = { ...cleanItem, id: docId, updatedAt: nextUpdatedAt };
@@ -5851,14 +6170,18 @@ const handleUpsertUploadedDocument = async (req: express.Request, res: express.R
         `UPDATE uploaded_documents
          SET data = data || $2::jsonb, updated_at = CURRENT_TIMESTAMP
          WHERE id = $1
-         RETURNING id, stored_file_id`,
+         RETURNING id, stored_file_id, updated_at`,
         [docId, JSON.stringify(patchPayload)]
       );
       if (patchRes.rowCount && patchRes.rowCount > 0) {
         persistedStoredFileId = patchRes.rows[0]?.stored_file_id || persistedStoredFileId;
+        if (patchRes.rows[0]?.updated_at) {
+          verifiedUpdatedAt = new Date(patchRes.rows[0].updated_at).toISOString();
+        }
         savedDoc = {
           ...(existing || {}),
           ...patchPayload,
+          updatedAt: verifiedUpdatedAt,
           ...(persistedStoredFileId ? { storedFileId: persistedStoredFileId } : {}),
           ...(existing?.rawBase64 ? { rawBase64: existing.rawBase64 } : {}),
           ...(existing?.masterRawBase64
@@ -5883,76 +6206,87 @@ const handleUpsertUploadedDocument = async (req: express.Request, res: express.R
     };
 
     const incomingRawSource = cleanItem.rawBase64 || cleanItem.masterRawBase64;
-    if (incomingRawSource && typeof incomingRawSource === 'string') {
-      const parsedBin = dataUriToBufferServer(
-        incomingRawSource,
-        savedDoc.mimeType || 'application/octet-stream'
-      );
+    const parsedBin = incomingRawSource && typeof incomingRawSource === 'string'
+      ? dataUriToBufferServer(incomingRawSource, savedDoc.mimeType || 'application/octet-stream')
+      : null;
+
+    const client = pgPool ? await pgPool.connect() : null;
+    try {
+      if (client) await client.query('BEGIN');
+
       if (parsedBin) {
         const sfId = `sf-${docId}`;
-        try {
-          await upsertStoredFileBinaryServer(
-            sfId,
-            parsedBin.buffer,
-            savedDoc.name || docId,
-            savedDoc.mimeType || parsedBin.mimeType
-          );
-          persistedStoredFileId = sfId;
-          savedDoc.storedFileId = sfId;
-          savedDoc.sizeBytes = savedDoc.sizeBytes || parsedBin.buffer.length;
-        } catch (binErr) {
-          console.warn(`[stored_files] Error saving uploaded binary ${docId}:`, (binErr as any)?.message || binErr);
-        }
+        const savedBin = await upsertStoredFileBinaryServer(
+          sfId,
+          parsedBin.buffer,
+          savedDoc.name || docId,
+          savedDoc.mimeType || parsedBin.mimeType,
+          client || undefined
+        );
+        persistedStoredFileId = sfId;
+        savedDoc.storedFileId = sfId;
+        savedDoc.sizeBytes = savedBin.byte_size;
+        verifiedByteSize = savedBin.byte_size;
+        verifiedUpdatedAt = savedBin.updated_at;
       }
-    }
 
-    if (cleanItem.masterRawBase64 && typeof cleanItem.masterRawBase64 === 'string') {
-      const parsedMaster = dataUriToBufferServer(
-        cleanItem.masterRawBase64,
-        savedDoc.mimeType || 'application/octet-stream'
-      );
-      if (parsedMaster) {
-        try {
+      if (cleanItem.masterRawBase64 && typeof cleanItem.masterRawBase64 === 'string') {
+        const parsedMaster = dataUriToBufferServer(
+          cleanItem.masterRawBase64,
+          savedDoc.mimeType || 'application/octet-stream'
+        );
+        if (parsedMaster) {
           await upsertStoredFileBinaryServer(
             `sf-master-${docId}`,
             parsedMaster.buffer,
             `master_${savedDoc.name || docId}`,
-            savedDoc.mimeType || parsedMaster.mimeType
+            savedDoc.mimeType || parsedMaster.mimeType,
+            client || undefined
           );
-        } catch {}
+        }
       }
-    }
 
-    if (!savedDoc.rawBase64 && dbExisting?.rawBase64) {
-      savedDoc.rawBase64 = dbExisting.rawBase64;
-    }
-    if (!savedDoc.masterRawBase64) {
-      savedDoc.masterRawBase64 = dbExisting?.masterRawBase64 || dbExisting?.rawBase64 || savedDoc.rawBase64;
-    }
+      if (!savedDoc.rawBase64 && dbExisting?.rawBase64) {
+        savedDoc.rawBase64 = dbExisting.rawBase64;
+      }
+      if (!savedDoc.masterRawBase64) {
+        savedDoc.masterRawBase64 = dbExisting?.masterRawBase64 || dbExisting?.rawBase64 || savedDoc.rawBase64;
+      }
 
-    if (pgPool && persistedStoredFileId) {
-      // Save slim metadata JSONB in uploaded_documents + link stored_file_id cleanly
-      const { rawBase64: _stripRaw, masterRawBase64: _stripMaster, ...dbJsonDoc } = savedDoc;
-      dbJsonDoc.storedFileId = persistedStoredFileId;
-      dbJsonDoc.hasRawBinary = true;
-      if (item.forceRestore) {
-        await pgPool.query(`DELETE FROM deleted_ids WHERE id = $1`, [docId]).catch(() => {});
-        unregisterDeletion(docId);
+      if (client) {
+        if (item.forceRestore) {
+          await client.query(`DELETE FROM deleted_ids WHERE id = $1`, [docId]).catch(() => {});
+          unregisterDeletion(docId);
+        }
+        const { rawBase64: _stripRaw, masterRawBase64: _stripMaster, ...dbJsonDoc } = savedDoc;
+        if (persistedStoredFileId) {
+          dbJsonDoc.storedFileId = persistedStoredFileId;
+          dbJsonDoc.hasRawBinary = true;
+        }
+        const docUpsertQ = await client.query(
+          `INSERT INTO uploaded_documents (id, data, stored_file_id, updated_at)
+           VALUES ($1, $2::jsonb, $3, CURRENT_TIMESTAMP)
+           ON CONFLICT (id) DO UPDATE SET
+             data = EXCLUDED.data,
+             stored_file_id = COALESCE(EXCLUDED.stored_file_id, uploaded_documents.stored_file_id),
+             updated_at = CURRENT_TIMESTAMP
+           RETURNING updated_at`,
+          [docId, JSON.stringify(dbJsonDoc), persistedStoredFileId]
+        );
+        if (docUpsertQ.rows?.[0]?.updated_at) {
+          verifiedUpdatedAt = new Date(docUpsertQ.rows[0].updated_at).toISOString();
+          savedDoc.updatedAt = verifiedUpdatedAt;
+        }
+        await client.query('COMMIT');
       }
-      await pgPool.query(
-        `INSERT INTO uploaded_documents (id, data, stored_file_id, updated_at)
-         VALUES ($1, $2::jsonb, $3, CURRENT_TIMESTAMP)
-         ON CONFLICT (id) DO UPDATE SET
-           data = EXCLUDED.data,
-           stored_file_id = COALESCE(EXCLUDED.stored_file_id, uploaded_documents.stored_file_id),
-           updated_at = CURRENT_TIMESTAMP`,
-        [docId, JSON.stringify(dbJsonDoc), persistedStoredFileId]
-      );
-    } else {
-      pgOk = await pgUpsert('uploaded_documents', savedDoc.id, savedDoc, Boolean(item.forceRestore));
-      if (pgPool && !pgOk) {
-        return res.status(503).json({ error: "PostgreSQL save failed for uploaded document" });
+    } catch (txErr: any) {
+      if (client) {
+        try { await client.query('ROLLBACK'); } catch {}
       }
+      console.error(`[PostgreSQL] Error guardando documento ${docId}:`, txErr?.message || txErr);
+      return res.status(500).json({ saved: false, error: txErr?.message || "Error persistiendo documento en PostgreSQL" });
+    } finally {
+      if (client) client.release();
     }
   }
 
@@ -5963,6 +6297,7 @@ const handleUpsertUploadedDocument = async (req: express.Request, res: express.R
   const { rawBase64: savedBinary, masterRawBase64: _savedMaster, ...savedMeta } = savedDoc;
   const slimDoc = {
     ...savedMeta,
+    updatedAt: verifiedUpdatedAt || savedDoc.updatedAt,
     ...(persistedStoredFileId ? { storedFileId: persistedStoredFileId } : {}),
     hasRawBinary: Boolean(savedBinary || persistedStoredFileId || existing?.hasRawBinary),
     isDeferredPayload: false
@@ -5972,7 +6307,13 @@ const handleUpsertUploadedDocument = async (req: express.Request, res: express.R
   if (req.method === 'POST') {
     broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
   }
-  res.json({ status: "success", document: slimDoc });
+  res.json({
+    saved: true,
+    status: "success",
+    ...(verifiedByteSize !== undefined ? { byte_size: verifiedByteSize } : {}),
+    updated_at: slimDoc.updatedAt,
+    document: slimDoc
+  });
 };
 app.post("/api/uploaded-documents", handleUpsertUploadedDocument);
 app.put("/api/uploaded-documents/:id", handleUpsertUploadedDocument);

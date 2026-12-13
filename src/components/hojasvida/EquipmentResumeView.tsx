@@ -134,7 +134,7 @@ export const EquipmentResumeView: React.FC = () => {
     await processSelectedExcelFiles(files);
   };
 
-  // Quick drag-and-drop direct upload into active folder (0ms optimistic UI + parallel background PostgreSQL save)
+  // Quick drag-and-drop direct upload into active folder (confirmed against PostgreSQL before opening)
   const handleQuickUploadFiles = async (files: File[]) => {
     if (!files || files.length === 0) return;
     const uploader = currentUser?.displayName || (isAdmin ? 'Administrador' : 'Equipo Mantenimiento');
@@ -143,26 +143,21 @@ export const EquipmentResumeView: React.FC = () => {
       const parsedList = await Promise.all(
         files.map((file) => parseUniversalFileToUploadedDocument(file, uploader, targetFolder))
       );
-      let firstOptimisticId = '';
-      parsedList.forEach((parsed) => {
-        void addUploadedDocument(parsed, {
-          silent: true,
-          onOptimistic: (optimisticDoc) => {
-            if (!firstOptimisticId) {
-              firstOptimisticId = optimisticDoc.id;
-              setActiveDocId(optimisticDoc.id);
-              setViewerOpenTick((t) => t + 1);
-            }
-          }
-        });
-      });
-    } catch (err) {
+      const savedDocs = await Promise.all(
+        parsedList.map((parsed) => addUploadedDocument(parsed, { silent: true }))
+      );
+      if (savedDocs[0]?.id) {
+        setActiveDocId(savedDocs[0].id);
+        setViewerOpenTick((t) => t + 1);
+      }
+      notify(`✅ ${savedDocs.length === 1 ? 'Archivo guardado en PostgreSQL' : `${savedDocs.length} archivos guardados en PostgreSQL`}`);
+    } catch (err: any) {
       console.error(err);
-      notify('Error al subir uno o más archivos');
+      notify(`❌ ${err?.message || 'Error al guardar uno o más archivos en PostgreSQL'}`);
     }
   };
 
-  // Confirm File Import and Save Documents with 0ms Optimistic UI + parallel background PostgreSQL save
+  // Confirm File Import and Save Documents (strict PostgreSQL confirmation before closing modal)
   const handleConfirmExcelImport = async () => {
     if (parsedUploadedDocs.length === 0) {
       notify('Por favor selecciona al menos un archivo');
@@ -170,42 +165,42 @@ export const EquipmentResumeView: React.FC = () => {
     }
 
     setIsImporting(true);
+    setImportError(null);
     try {
       const targetFolderId = uploadTargetFolderId || undefined;
       const docsSnapshot = [...parsedUploadedDocs];
-      let latestOptimisticId = '';
-
-      docsSnapshot.forEach((docItem) => {
-        const docToSave: Omit<UploadedDocument, 'id'> = {
-          ...docItem,
-          folderId: targetFolderId
-        };
-        void addUploadedDocument(docToSave, {
-          silent: true,
-          onOptimistic: (optimisticDoc) => {
-            latestOptimisticId = optimisticDoc.id;
-          }
-        });
-      });
+      const savedDocs = await Promise.all(
+        docsSnapshot.map((docItem) =>
+          addUploadedDocument(
+            {
+              ...docItem,
+              folderId: targetFolderId
+            },
+            { silent: true }
+          )
+        )
+      );
 
       setActiveFolderId(targetFolderId || activeFolderId || null);
-      if (latestOptimisticId) {
-        setActiveDocId(latestOptimisticId);
+      const latestSaved = savedDocs[savedDocs.length - 1];
+      if (latestSaved?.id) {
+        setActiveDocId(latestSaved.id);
         setViewerOpenTick((t) => t + 1);
       }
 
       setIsExcelModalOpen(false);
       setParsedUploadedDocs([]);
       setExcelFileName('');
-    } catch (e) {
+      notify(`✅ ${savedDocs.length === 1 ? 'Archivo guardado en PostgreSQL' : `${savedDocs.length} archivos guardados en PostgreSQL`}`);
+    } catch (e: any) {
       console.error(e);
-      notify('Ocurrió un inconveniente al guardar el documento');
+      setImportError(e?.message || 'No se pudo confirmar el guardado en PostgreSQL');
     } finally {
       setIsImporting(false);
     }
   };
 
-  // Create New Excel Document from Template (0ms optimistic open)
+  // Create New Excel Document from Template (strict PostgreSQL confirmation)
   const handleCreateNewExcelDocument = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanName = newExcelFileName.trim();
@@ -224,19 +219,16 @@ export const EquipmentResumeView: React.FC = () => {
         uploader,
         targetFolder
       );
-      void addUploadedDocument(newDocDraft, {
-        silent: true,
-        onOptimistic: (optimisticDoc) => {
-          setActiveFolderId(targetFolder || null);
-          setActiveDocId(optimisticDoc.id);
-          setViewerOpenTick((t) => t + 1);
-        }
-      });
+      const savedDoc = await addUploadedDocument(newDocDraft, { silent: true });
+      setActiveFolderId(targetFolder || null);
+      setActiveDocId(savedDoc.id);
+      setViewerOpenTick((t) => t + 1);
       setIsCreateExcelModalOpen(false);
       setNewExcelFileName('');
-    } catch (err) {
+      notify('✅ Libro Excel creado y guardado en PostgreSQL');
+    } catch (err: any) {
       console.error('Error creando libro Excel:', err);
-      notify('No se pudo crear el libro Excel');
+      notify(`❌ ${err?.message || 'No se pudo crear el libro Excel en PostgreSQL'}`);
     } finally {
       setIsCreatingExcelDoc(false);
     }
@@ -493,21 +485,45 @@ export const EquipmentResumeView: React.FC = () => {
                         parsedUploadedDocs[0].sheets[
                           Math.min(previewSheetIdx, Math.max(0, parsedUploadedDocs[0].sheets.length - 1))
                         ] || parsedUploadedDocs[0].sheets[0];
+                      const previewRowCount = Math.min(8, activePreviewSheet.rows.length);
+                      const previewColCount = Math.min(8, activePreviewSheet.headers.length);
+                      const mergeOriginMap = new Map<string, { rowSpan: number; colSpan: number }>();
+                      const coveredSet = new Set<string>();
+                      for (const m of activePreviewSheet.merges || []) {
+                        if (m.startRow >= previewRowCount || m.startCol >= previewColCount) continue;
+                        const cappedEndRow = Math.min(m.endRow, previewRowCount - 1);
+                        const cappedEndCol = Math.min(m.endCol, previewColCount - 1);
+                        const rs = Math.max(1, cappedEndRow - m.startRow + 1);
+                        const cs = Math.max(1, cappedEndCol - m.startCol + 1);
+                        mergeOriginMap.set(`${m.startRow}-${m.startCol}`, { rowSpan: rs, colSpan: cs });
+                        for (let r = m.startRow; r <= cappedEndRow; r++) {
+                          for (let c = m.startCol; c <= cappedEndCol; c++) {
+                            if (r !== m.startRow || c !== m.startCol) {
+                              coveredSet.add(`${r}-${c}`);
+                            }
+                          }
+                        }
+                      }
                       return (
                         <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white max-h-52">
                           <table className="min-w-full text-left text-[11px] border-collapse">
                             <tbody className="divide-y divide-slate-100 text-slate-700">
-                              {activePreviewSheet.rows.slice(0, 8).map((row, rIdx) => (
+                              {activePreviewSheet.rows.slice(0, previewRowCount).map((row, rIdx) => (
                                 <tr key={rIdx}>
                                   <td className="px-2 py-1 text-slate-400 border-r border-slate-200 bg-slate-50 font-mono text-[10px] w-8 text-center">
                                     {rIdx + 1}
                                   </td>
-                                  {activePreviewSheet.headers.slice(0, 8).map((_, cIdx) => {
-                                    const st = activePreviewSheet.cellStyles?.[`${rIdx}-${cIdx}`];
-                                    const disp = activePreviewSheet.cellDisplayValues?.[`${rIdx}-${cIdx}`];
+                                  {activePreviewSheet.headers.slice(0, previewColCount).map((_, cIdx) => {
+                                    const coord = `${rIdx}-${cIdx}`;
+                                    if (coveredSet.has(coord)) return null;
+                                    const merge = mergeOriginMap.get(coord);
+                                    const st = activePreviewSheet.cellStyles?.[coord];
+                                    const disp = activePreviewSheet.cellDisplayValues?.[coord];
                                     return (
                                       <td
                                         key={cIdx}
+                                        rowSpan={merge?.rowSpan}
+                                        colSpan={merge?.colSpan}
                                         style={{
                                           backgroundColor: st?.bgColor || undefined,
                                           color: st?.textColor || undefined,

@@ -47,6 +47,7 @@ import {
   isTaskVisibleToUser,
   extractTaskAssigneeNames
 } from '../utils/taskVisibility';
+import { base64ToUint8Array, inferMimeFromFile } from '../utils/excelEngine';
 const resolveApiEndpoint = (collectionName: string, id?: string): string => {
   const norm = collectionName.toLowerCase().replace(/_/g, '-');
   if (norm === 'rounds') return id ? `/api/rounds/${encodeURIComponent(id)}` : '/api/rounds';
@@ -3084,6 +3085,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   useEffect(() => {
     currentUserRef.current = currentUser;
   }, [currentUser]);
+  const tasksFetchAbortRef = useRef<AbortController | null>(null);
+  const dataSyncAbortRef = useRef<AbortController | null>(null);
 
   const setCurrentUser = (user: User | null) => {
     setCurrentUserState(user);
@@ -3113,7 +3116,15 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         tasksRef.current = scopedLocal;
         setTasks(scopedLocal);
       }
-      fetch(`/api/tasks?userId=${encodeURIComponent(user.id)}&_t=${Date.now()}`, { cache: 'no-store' })
+      if (tasksFetchAbortRef.current) {
+        try { tasksFetchAbortRef.current.abort(); } catch {}
+      }
+      const tasksAbort = new AbortController();
+      tasksFetchAbortRef.current = tasksAbort;
+      fetch(`/api/tasks?userId=${encodeURIComponent(user.id)}&_t=${Date.now()}`, {
+        cache: 'no-store',
+        signal: tasksAbort.signal
+      })
         .then((r) => (r.ok ? r.json() : null))
         .then((serverTasks) => {
           if (Array.isArray(serverTasks) && currentUserRef.current?.id === user.id) {
@@ -6206,9 +6217,17 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     // 2. Background polling fallback (every 8s) + on tab focus/visibility/pageshow/online
     const performBackgroundSync = () => {
       if (!isInitialFetchDone.current) return;
+      if (dataSyncAbortRef.current) {
+        try { dataSyncAbortRef.current.abort(); } catch {}
+      }
+      const syncAbort = new AbortController();
+      dataSyncAbortRef.current = syncAbort;
       const pollStartedAt = Date.now();
       const pollUserParam = currentUserRef.current?.id ? `&userId=${encodeURIComponent(currentUserRef.current.id)}` : '';
-      fetch(`/api/data?lite=1${pollUserParam}&_t=${Date.now()}`, { cache: 'no-store' })
+      fetch(`/api/data?lite=1${pollUserParam}&_t=${Date.now()}`, {
+        cache: 'no-store',
+        signal: syncAbort.signal
+      })
         .then(res => res.json())
         .then(data => {
           applyAuthoritativeServerData(data, false, pollStartedAt);
@@ -6688,9 +6707,17 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             if (payload.clientId && payload.clientId === clientSessionId.current) {
               return;
             }
+            if (dataSyncAbortRef.current) {
+              try { dataSyncAbortRef.current.abort(); } catch {}
+            }
+            const sseAbort = new AbortController();
+            dataSyncAbortRef.current = sseAbort;
             const sseFetchStartedAt = Date.now();
             const sseUserParam = currentUserRef.current?.id ? `&userId=${encodeURIComponent(currentUserRef.current.id)}` : '';
-            fetch(`/api/data?lite=1${sseUserParam}&_t=${Date.now()}`, { cache: 'no-store' })
+            fetch(`/api/data?lite=1${sseUserParam}&_t=${Date.now()}`, {
+              cache: 'no-store',
+              signal: sseAbort.signal
+            })
               .then(r => r.json())
               .then(fresh => {
                 applyAuthoritativeServerData(fresh, false, sseFetchStartedAt);
@@ -8736,21 +8763,29 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       return dataUrl;
     }
     try {
-      const res = await fetch('/api/files/upload', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Client-Id': clientSessionId.current
-        },
-        body: JSON.stringify({
-          dataUrl,
-          fileName: fileName || `evidencia-${Date.now()}.jpg`,
-          mimeType
-        })
-      });
-      if (res.ok) {
-        const json = await res.json().catch(() => null);
-        if (json?.url) return String(json.url);
+      const dataMimeMatch = /^data:([^;]+);base64,/i.exec(dataUrl);
+      const resolvedMime = mimeType || dataMimeMatch?.[1] || inferMimeFromFile(fileName || 'evidencia.jpg') || 'image/jpeg';
+      const resolvedName = fileName || `evidencia-${Date.now()}.jpg`;
+      const bytes = base64ToUint8Array(dataUrl);
+      if (bytes.byteLength > 0) {
+        const blob = new Blob([bytes], { type: resolvedMime });
+        const formData = new FormData();
+        formData.append('file', blob, resolvedName);
+        formData.append('fileName', resolvedName);
+        formData.append('mimeType', resolvedMime);
+        const res = await fetch('/api/files/upload', {
+          method: 'POST',
+          headers: {
+            'X-Client-Id': clientSessionId.current
+          },
+          body: formData
+        });
+        if (res.ok) {
+          const json = await res.json().catch(() => null);
+          if (json?.saved === true && Number(json?.byte_size) > 0 && json?.url) {
+            return String(json.url);
+          }
+        }
       }
     } catch {}
     return dataUrl;
@@ -9077,39 +9112,122 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       id: `doc-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       updatedAt: docData.updatedAt || nowIso
     };
+    const prevDocsSnapshot = uploadedDocumentsRef.current || [];
     unmarkDeletedUploadedDocumentId(newDoc.id);
     trackLocalCreation(newDoc.id);
-    const updated = [...(uploadedDocumentsRef.current || []).filter(d => d.id !== newDoc.id), newDoc];
-    uploadedDocumentsRef.current = updated;
-    setUploadedDocuments(updated);
-    idbSet(STORAGE_KEYS.DOCUMENTS, updated).catch(() => {});
-    safeSetItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated.map(d => ({ ...d, rawBase64: undefined, masterRawBase64: undefined }))));
-
-    try {
-      roundsChannel.current?.postMessage({ type: 'uploaded_document_updated', document: { ...newDoc, rawBase64: undefined, masterRawBase64: undefined } });
-    } catch {}
-
+    const optimisticList = [...prevDocsSnapshot.filter(d => d.id !== newDoc.id), newDoc];
+    uploadedDocumentsRef.current = optimisticList;
+    setUploadedDocuments(optimisticList);
     options?.onOptimistic?.(newDoc);
 
+    const rollbackAdd = () => {
+      uploadedDocumentsRef.current = prevDocsSnapshot;
+      setUploadedDocuments(prevDocsSnapshot);
+      idbSet(STORAGE_KEYS.DOCUMENTS, prevDocsSnapshot).catch(() => {});
+      safeSetItem(
+        STORAGE_KEYS.DOCUMENTS,
+        JSON.stringify(prevDocsSnapshot.map(d => ({ ...d, rawBase64: undefined, masterRawBase64: undefined })))
+      );
+      clearPendingDocRecovery(newDoc.id);
+      fetch(`/api/uploaded-documents/${encodeURIComponent(newDoc.id)}`, {
+        method: 'DELETE',
+        headers: { 'X-Client-Id': clientSessionId.current }
+      }).catch(() => {});
+    };
+
     try {
-      const res = await fetchWithTimeout('/api/uploaded-documents', {
+      const hasInlineBinary = Boolean(newDoc.rawBase64 || newDoc.masterRawBase64);
+      const { rawBase64: _stripRaw, masterRawBase64: _stripMaster, ...slimNewDoc } = newDoc;
+
+      const metaRes = await fetchWithTimeout('/api/uploaded-documents', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-Client-Id': clientSessionId.current
         },
-        body: JSON.stringify(newDoc)
-      }, 20000);
-      if (!res.ok) {
-        savePendingDocRecovery(newDoc);
-        if (!options?.silent) {
-          notify('⚠️ Guardado localmente; se sincronizará con PostgreSQL al reconectar');
-        }
+        body: JSON.stringify(hasInlineBinary ? slimNewDoc : newDoc)
+      }, 25000);
+      const metaJson = await metaRes.json().catch(() => null);
+      if (!metaRes.ok || metaJson?.saved !== true) {
+        throw new Error(metaJson?.error || 'PostgreSQL no confirmó el registro del documento');
       }
-    } catch {
-      savePendingDocRecovery(newDoc);
+
+      let confirmedDoc: UploadedDocument = {
+        ...newDoc,
+        ...(metaJson?.document || {}),
+        rawBase64: newDoc.rawBase64,
+        masterRawBase64: newDoc.masterRawBase64
+      };
+
+      const rawSource = newDoc.rawBase64 || newDoc.masterRawBase64;
+      if (rawSource) {
+        const bytes = base64ToUint8Array(rawSource);
+        if (bytes.byteLength <= 0) {
+          throw new Error('El archivo binario seleccionado tiene 0 bytes');
+        }
+        const mime = newDoc.mimeType || inferMimeFromFile(newDoc.name) || 'application/octet-stream';
+        const blob = new Blob([bytes], { type: mime });
+        const formData = new FormData();
+        formData.append('file', blob, newDoc.name);
+        formData.append('name', newDoc.name);
+        formData.append('mimeType', mime);
+        if (newDoc.originalExtension) {
+          formData.append('originalExtension', newDoc.originalExtension);
+        }
+
+        const binRes = await fetchWithTimeout(
+          `/api/uploaded-documents/${encodeURIComponent(newDoc.id)}/binary?master=1`,
+          {
+            method: 'POST',
+            headers: {
+              'X-Client-Id': clientSessionId.current
+            },
+            body: formData
+          },
+          60000
+        );
+        const binJson = await binRes.json().catch(() => null);
+        if (!binRes.ok || binJson?.saved !== true || !(Number(binJson?.byte_size) > 0)) {
+          throw new Error(binJson?.error || 'PostgreSQL no confirmó los bytes del archivo');
+        }
+
+        confirmedDoc = {
+          ...confirmedDoc,
+          ...(binJson?.document || {}),
+          storedFileId: binJson.storedFileId || confirmedDoc.storedFileId,
+          sizeBytes: Number(binJson.byte_size),
+          hasRawBinary: true,
+          updatedAt: binJson.updated_at || confirmedDoc.updatedAt
+        };
+      }
+
+      const finalDocs = (uploadedDocumentsRef.current || []).map(d =>
+        d.id === confirmedDoc.id ? confirmedDoc : d
+      );
+      uploadedDocumentsRef.current = finalDocs;
+      setUploadedDocuments(finalDocs);
+      idbSet(STORAGE_KEYS.DOCUMENTS, finalDocs).catch(() => {});
+      safeSetItem(
+        STORAGE_KEYS.DOCUMENTS,
+        JSON.stringify(finalDocs.map(d => ({ ...d, rawBase64: undefined, masterRawBase64: undefined })))
+      );
+      try {
+        roundsChannel.current?.postMessage({
+          type: 'uploaded_document_updated',
+          document: { ...confirmedDoc, rawBase64: undefined, masterRawBase64: undefined }
+        });
+      } catch {}
+
+      if (!options?.silent) {
+        notify('✅ Archivo guardado y verificado en PostgreSQL');
+      }
+      return confirmedDoc;
+    } catch (err: any) {
+      rollbackAdd();
+      const msg = err?.message || 'Error guardando archivo en PostgreSQL';
+      notify(`❌ ${msg}`);
+      throw new Error(msg);
     }
-    return newDoc;
   };
 
   const updateUploadedDocument = async (
@@ -9162,11 +9280,11 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         },
         body: JSON.stringify(payloadDoc)
       }, 20000);
-      if (res.ok) {
+      const resJson = await res.json().catch(() => null);
+      if (res.ok && resJson?.saved === true) {
         ok = true;
         clearPendingDocRecovery(stampedDoc.id);
-        const resJson = await res.json().catch(() => null);
-        const serverUpdatedAt = resJson?.document?.updatedAt;
+        const serverUpdatedAt = resJson?.updated_at || resJson?.document?.updatedAt;
         if (serverUpdatedAt) {
           uploadedDocumentsRef.current = (uploadedDocumentsRef.current || []).map(d =>
             d.id === stampedDoc.id ? { ...d, updatedAt: serverUpdatedAt } : d
@@ -9181,7 +9299,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       if (!skipGlobalBadge) endDbSave(ok);
     }
     if (options?.silent === false) {
-      notify(ok ? 'Documento actualizado en PostgreSQL' : '⚠️ No se pudo confirmar el guardado del documento en PostgreSQL');
+      notify(ok ? '✅ Documento actualizado en PostgreSQL' : '❌ No se pudo confirmar el guardado del documento en PostgreSQL');
     }
     return ok;
   };

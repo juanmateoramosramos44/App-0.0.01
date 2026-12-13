@@ -66,6 +66,7 @@ import { UploadedDocument, DocumentFolder, UploadedDocumentSheet } from '../../t
 import {
   openDocumentInComputerExcel,
   rebuildWorkbookBase64FromDocOffThread,
+  rebuildWorkbookBufferFromDoc,
   formatNumberWithExcelNumFmt,
   inferMimeFromFile
 } from '../../utils/excelEngine';
@@ -186,6 +187,11 @@ const base64ToArrayBufferSafe = (raw: string): ArrayBuffer => {
 const NON_MUTATING_OP_ROOTS = new Set([
   'luckysheet_select_save',
   'luckysheet_selection_range',
+  'luckysheet_alternateformat_save',
+  'visibledatarow',
+  'visibledatacolumn',
+  'ch_width',
+  'rh_height',
   'scrollLeft',
   'scrollTop',
   'zoomRatio',
@@ -248,7 +254,7 @@ const computeSheetsContentSignature = (sheets?: UploadedDocumentSheet[]): string
   }
 };
 
-const AUTOSAVE_DEBOUNCE_MS = 450;
+const AUTOSAVE_DEBOUNCE_MS = 1500;
 const SCROLL_IDLE_COOLDOWN_MS = 220;
 const SAVED_DISPLAY_DURATION_MS = 2000;
 const AUTO_CENTER_STORAGE_KEY = 'hdv_excel_auto_center';
@@ -314,6 +320,11 @@ const SaveStatusBadge: React.FC<{
         <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold text-emerald-900 bg-white/95 backdrop-blur-md border border-emerald-200 shadow-lg">
           <Check className="w-3.5 h-3.5 text-emerald-600" />
           <span>Guardado en PostgreSQL</span>
+        </div>
+      ) : status === 'error' ? (
+        <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold text-rose-900 bg-rose-50/95 backdrop-blur-md border border-rose-200 shadow-lg">
+          <AlertCircle className="w-3.5 h-3.5 text-rose-600" />
+          <span>Error al guardar en PostgreSQL</span>
         </div>
       ) : null}
     </div>
@@ -812,6 +823,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   const isDirtyRef = useRef<boolean>(false);
   const hasUserEditedDocRef = useRef<boolean>(false);
   const isMountedRef = useRef<boolean>(true);
+  const workbookMountedAtRef = useRef<number>(0);
   const lastSavedStampRef = useRef<string>('');
   const lastSyncedSignatureRef = useRef<string>('');
 
@@ -981,7 +993,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     return currentFolderDocuments[0];
   }, [currentFolderDocuments, activeDocId]);
 
-  // Fast asynchronous PostgreSQL persistence (JSON sheets + styles first, silent background binary sync)
+  // Persistencia PostgreSQL verificada (metadatos/hojas + binario .xlsx vía multipart FormData sin Base64 inflado)
   const persistDocSnapshotToDb = useCallback(async (docSnapshot: UploadedDocument, options?: { syncBinaryNow?: boolean }) => {
     if (!onUpdateDocument || !isMountedRef.current) return;
     const seq = ++saveSeqRef.current;
@@ -995,21 +1007,46 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       bgBinarySyncTimerRef.current = null;
     }
     notifySaveStatus('saving');
+
+    const uploadBinaryForm = async (targetDoc: UploadedDocument): Promise<{ saved: boolean; byte_size: number; updated_at?: string; storedFileId?: string }> => {
+      const buf = await rebuildWorkbookBufferFromDoc(targetDoc);
+      if (!buf || buf.byteLength <= 0) {
+        throw new Error('El libro Excel reconstruido resultó vacío (0 bytes)');
+      }
+      const xlsxName = targetDoc.name.toLowerCase().endsWith('.xlsx')
+        ? targetDoc.name
+        : `${targetDoc.name.replace(/\.[a-z0-9]+$/i, '')}.xlsx`;
+      const blob = new Blob([buf], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      });
+      const formData = new FormData();
+      formData.append('file', blob, xlsxName);
+      formData.append('name', xlsxName);
+      formData.append('mimeType', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      const binRes = await fetch(`/api/uploaded-documents/${encodeURIComponent(targetDoc.id)}/binary`, {
+        method: 'POST',
+        body: formData
+      });
+      const binJson = await binRes.json().catch(() => null);
+      if (!binRes.ok || binJson?.saved !== true || !(Number(binJson?.byte_size) > 0)) {
+        throw new Error(binJson?.error || 'PostgreSQL no confirmó el guardado binario (.xlsx)');
+      }
+      return {
+        saved: true,
+        byte_size: Number(binJson.byte_size),
+        updated_at: binJson.updated_at,
+        storedFileId: binJson.storedFileId
+      };
+    };
+
     try {
       const isSpreadsheet = getDocVisualType(docSnapshot) === 'spreadsheet';
       const syncBinaryNow = Boolean(options?.syncBinaryNow && isSpreadsheet);
-      let rebuiltBase64 = docSnapshot.rawBase64 || '';
-      if (syncBinaryNow) {
-        rebuiltBase64 = await rebuildWorkbookBase64FromDocOffThread(docSnapshot);
-      }
-      const approxBytes = rebuiltBase64 ? Math.round((rebuiltBase64.length * 3) / 4) : docSnapshot.sizeBytes;
       const updatedStamp = new Date().toISOString();
       const docToSave: UploadedDocument = {
         ...docSnapshot,
-        rawBase64: rebuiltBase64 || docSnapshot.rawBase64,
         masterRawBase64: docSnapshot.masterRawBase64 || docSnapshot.rawBase64,
         sheetsModifiedAfterRaw: isSpreadsheet ? !syncBinaryNow : docSnapshot.sheetsModifiedAfterRaw,
-        sizeBytes: approxBytes || docSnapshot.sizeBytes,
         updatedAt: updatedStamp
       };
       lastSavedStampRef.current = `${docToSave.id}:${updatedStamp}`;
@@ -1019,32 +1056,34 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         const updatePromise = Promise.resolve(
           onUpdateDocument(docToSave, {
             silent: true,
-            omitRawBase64: isSpreadsheet && !syncBinaryNow,
+            omitRawBase64: isSpreadsheet,
             skipGlobalSyncBadge: true
           })
         );
         const timeoutPromise = new Promise<boolean>((resolve) => {
           setTimeout(() => resolve(false), 18000);
         });
-        return (await Promise.race([updatePromise, timeoutPromise])) !== false;
+        return (await Promise.race([updatePromise, timeoutPromise])) === true;
       };
 
       let confirmedOk = await tryUpdateOnce();
       if (!confirmedOk && isMountedRef.current && saveSeqRef.current === seq) {
-        await new Promise((resolve) => setTimeout(resolve, 350));
-        if (isMountedRef.current && saveSeqRef.current === seq) {
-          confirmedOk = await tryUpdateOnce();
-        }
-      }
-      if (!confirmedOk && isMountedRef.current && saveSeqRef.current === seq) {
-        await new Promise((resolve) => setTimeout(resolve, 900));
+        await new Promise((resolve) => setTimeout(resolve, 450));
         if (isMountedRef.current && saveSeqRef.current === seq) {
           confirmedOk = await tryUpdateOnce();
         }
       }
 
+      if (confirmedOk && syncBinaryNow) {
+        const binResult = await uploadBinaryForm(docToSave);
+        docToSave.sizeBytes = binResult.byte_size;
+        docToSave.sheetsModifiedAfterRaw = false;
+        if (binResult.storedFileId) docToSave.storedFileId = binResult.storedFileId;
+        if (binResult.updated_at) docToSave.updatedAt = binResult.updated_at;
+        invalidateCachedDocumentBinary(docToSave.id);
+      }
+
       if (!isMountedRef.current) return;
-      // Si el usuario cambió a otro documento mientras guardaba el anterior, no alterar el estado visual del nuevo documento
       if (latestDocRef.current && latestDocRef.current.id !== docToSave.id) {
         return;
       }
@@ -1052,7 +1091,6 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       if (confirmedOk) {
         lastSyncedSignatureRef.current = computeSheetsContentSignature(docToSave.sheets);
 
-        // Si hubo una nueva edición mientras este guardado viajaba a PostgreSQL, asegurar que el último cambio también se guarde
         const hasNewerUnflushedEdit = editVersionRef.current !== capturedEditVersion;
         if (hasNewerUnflushedEdit) {
           if (!autosaveTimerRef.current && latestDocRef.current && latestDocRef.current.id === docToSave.id) {
@@ -1073,7 +1111,6 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
             }
           }, SAVED_DISPLAY_DURATION_MS);
 
-          // Silent off-thread .xlsx binary refresh when idle (never flashes "Guardando...")
           if (isSpreadsheet && !syncBinaryNow) {
             const targetId = docToSave.id;
             const targetSig = lastSyncedSignatureRef.current;
@@ -1082,41 +1119,45 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                 if (!isMountedRef.current || isDirtyRef.current || latestDocRef.current?.id !== targetId) return;
                 if ((Date.now() - lastScrollAtRef.current) < SCROLL_IDLE_COOLDOWN_MS) return;
                 try {
-                  const fullBase64 = await rebuildWorkbookBase64FromDocOffThread(docToSave);
-                  if (!fullBase64 || !isMountedRef.current || isDirtyRef.current || latestDocRef.current?.id !== targetId) return;
                   if (computeSheetsContentSignature(latestDocRef.current?.sheets) !== targetSig) return;
-                  const withBinary: UploadedDocument = {
+                  const binResult = await uploadBinaryForm(docToSave);
+                  if (!isMountedRef.current || latestDocRef.current?.id !== targetId) return;
+                  invalidateCachedDocumentBinary(targetId);
+                  const syncedMeta: UploadedDocument = {
                     ...docToSave,
-                    rawBase64: fullBase64,
-                    masterRawBase64: docToSave.masterRawBase64 || docToSave.rawBase64,
+                    sizeBytes: binResult.byte_size,
                     sheetsModifiedAfterRaw: false,
-                    sizeBytes: Math.round((fullBase64.length * 3) / 4) || docToSave.sizeBytes,
-                    updatedAt: new Date().toISOString()
+                    ...(binResult.storedFileId ? { storedFileId: binResult.storedFileId } : {}),
+                    updatedAt: binResult.updated_at || new Date().toISOString()
                   };
-                  invalidateCachedDocumentBinary(withBinary.id);
-                  lastSavedStampRef.current = `${withBinary.id}:${withBinary.updatedAt}`;
-                  await onUpdateDocument(withBinary, { silent: true, skipGlobalSyncBadge: true });
-                } catch {}
+                  lastSavedStampRef.current = `${syncedMeta.id}:${syncedMeta.updatedAt}`;
+                  latestDocRef.current = syncedMeta;
+                } catch (bgErr: any) {
+                  console.warn('Error sincronizando binario .xlsx en segundo plano:', bgErr?.message || bgErr);
+                }
               })();
             }, 2200);
           }
         }
       } else if (saveSeqRef.current === seq) {
-        flushUploadedDocumentKeepalive(docToSave, { omitRawBase64: isSpreadsheet && !syncBinaryNow });
-        notifySaveStatus('idle');
+        notifySaveStatus('error');
+        notify('❌ No se pudo confirmar el guardado en PostgreSQL. Tus cambios locales siguen pendientes.');
       }
-    } catch (err) {
-      console.warn('Reintento automático de autoguardado:', err);
+    } catch (err: any) {
+      console.error('Error guardando cambios en PostgreSQL:', err);
       if (isMountedRef.current && saveSeqRef.current === seq && latestDocRef.current?.id === docSnapshot.id) {
-        flushUploadedDocumentKeepalive(docSnapshot, { omitRawBase64: getDocVisualType(docSnapshot) === 'spreadsheet' });
-        notifySaveStatus('idle');
+        notifySaveStatus('error');
+        notify(`❌ Error al guardar en PostgreSQL: ${err?.message || 'Error de conexión'}`);
       }
     }
-  }, [onUpdateDocument, flushUploadedDocumentKeepalive, notifySaveStatus]);
+  }, [onUpdateDocument, notifySaveStatus, notify]);
 
   const captureLiveWorkbookSnapshot = useCallback((commitActiveCell: boolean): UploadedDocument | null => {
     const baseDoc = latestDocRef.current;
     if (!baseDoc) return null;
+    if (!hasUserEditedDocRef.current && !isDirtyRef.current) {
+      return null;
+    }
 
     if (commitActiveCell && editorContainerRef.current) {
       const activeEl = document.activeElement as HTMLElement | null;
@@ -1372,10 +1413,12 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       if (getDocVisualType(storeDoc) === 'spreadsheet') {
         const converted = uploadedDocToFortuneSheets(storeDoc);
         latestFortuneSheetsRef.current = converted;
+        workbookMountedAtRef.current = Date.now();
         setWorkbookSeedSheets(converted);
         setWorkbookSessionKey(`${storeDoc.id}-${Date.now()}`);
       } else {
         latestFortuneSheetsRef.current = null;
+        workbookMountedAtRef.current = 0;
         setWorkbookSeedSheets([]);
         setWorkbookSessionKey(storeDoc.id);
       }
@@ -1405,6 +1448,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       setDraftDoc(storeDoc);
       const converted = uploadedDocToFortuneSheets(storeDoc);
       latestFortuneSheetsRef.current = converted;
+      workbookMountedAtRef.current = Date.now();
       setWorkbookSeedSheets(converted);
       setWorkbookSessionKey(`${storeDoc.id}-${Date.now()}`);
       return;
@@ -1752,44 +1796,52 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     if (!currentDoc?.id || !file) return;
     setIsReplacingBinary(true);
     try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('No se pudo leer el archivo seleccionado.'));
-        reader.readAsDataURL(file);
-      });
       const ext = (file.name.split('.').pop() || currentDoc.originalExtension || '').toLowerCase();
       const mimeType = file.type || inferMimeFromFile(file.name) || currentDoc.mimeType || 'application/octet-stream';
-      const res = await fetch(`/api/uploaded-documents/${encodeURIComponent(currentDoc.id)}/replace-binary`, {
+      const targetEndpointId = currentDoc.storedFileId || currentDoc.id;
+
+      const formData = new FormData();
+      formData.append('file', file, file.name);
+      formData.append('name', file.name || currentDoc.name);
+      formData.append('mimeType', mimeType);
+      formData.append('originalExtension', ext);
+
+      const res = await fetch(`/api/files/${encodeURIComponent(targetEndpointId)}/replace`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          rawBase64: dataUrl,
-          name: file.name || currentDoc.name,
-          mimeType,
-          originalExtension: ext,
-          sizeBytes: file.size
-        })
+        body: formData
       });
       const payload = await res.json().catch(() => null);
-      if (!res.ok || !payload?.document) {
+      if (!res.ok || payload?.saved !== true || !(Number(payload?.byte_size) > 0) || !payload?.document) {
         throw new Error(payload?.error || 'Error reemplazando el archivo en PostgreSQL');
       }
+
       invalidateCachedDocumentBinary(currentDoc.id);
+      if (currentDoc.storedFileId) {
+        invalidateCachedDocumentBinary(currentDoc.storedFileId);
+      }
+
       const updatedDoc: UploadedDocument = {
         ...currentDoc,
         ...payload.document,
         storedFileId: payload.storedFileId || payload.document.storedFileId,
-        rawBase64: dataUrl,
-        hasRawBinary: true
+        rawBase64: undefined,
+        masterRawBase64: undefined,
+        hasRawBinary: true,
+        updatedAt: payload.updated_at || payload.document.updatedAt || new Date().toISOString()
       };
+
+      const reloaded = await loadDocumentBinaryDetailed(updatedDoc, { forceRefresh: true });
+      if (reloaded.status !== 'ok') {
+        throw new Error('Archivo reemplazado en PostgreSQL, pero falló la verificación de recarga inmediata');
+      }
+
       latestDocRef.current = updatedDoc;
       setDraftDoc(updatedDoc);
       setMissingBinaryError(null);
       if (onUpdateDocument) {
         await onUpdateDocument(updatedDoc, { silent: true, omitRawBase64: true });
       }
-      notify('✅ Archivo reemplazado y guardado en PostgreSQL.');
+      notify('✅ Archivo reemplazado y verificado en PostgreSQL.');
     } catch (err: any) {
       notify(`❌ ${err?.message || 'Error reemplazando archivo.'}`);
     } finally {
@@ -1876,6 +1928,13 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   // Filtrar operaciones reales de edición del usuario (ignora montaje inicial, resize, foco y selección)
   const handleFortuneSheetOp = useCallback((ops: Op[]) => {
     if (!Array.isArray(ops) || ops.length === 0) return;
+    const withinMountSettle = workbookMountedAtRef.current > 0 && (Date.now() - workbookMountedAtRef.current) < 250;
+    const hasExplicitStructuralOp = ops.some(
+      (op) => op?.op === 'insertRowCol' || op?.op === 'deleteRowCol' || op?.op === 'addSheet' || op?.op === 'deleteSheet'
+    );
+    if (withinMountSettle && !hasExplicitStructuralOp) {
+      return;
+    }
     if (ops.some(isRealSheetMutationOp)) {
       hasUserEditedDocRef.current = true;
     }
@@ -3225,6 +3284,23 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                           if (vType === 'spreadsheet' && Array.isArray(doc.sheets) && doc.sheets[0] && !doc.sheets[0].isDeferred) {
                             const s0 = doc.sheets[0];
                             const previewRows = (s0.rows || []).slice(0, 5);
+                            const previewColCount = Math.min(4, Math.max(s0.headers?.length || 0, ...previewRows.map(r => (Array.isArray(r) ? r.length : 0)), 1));
+                            const mergeOriginMap = new Map<string, { rowSpan: number; colSpan: number }>();
+                            const coveredSet = new Set<string>();
+                            for (const m of s0.merges || []) {
+                              if (m.startRow >= previewRows.length || m.startCol >= previewColCount) continue;
+                              const er = Math.min(m.endRow, previewRows.length - 1);
+                              const ec = Math.min(m.endCol, previewColCount - 1);
+                              mergeOriginMap.set(`${m.startRow}-${m.startCol}`, {
+                                rowSpan: Math.max(1, er - m.startRow + 1),
+                                colSpan: Math.max(1, ec - m.startCol + 1)
+                              });
+                              for (let r = m.startRow; r <= er; r++) {
+                                for (let c = m.startCol; c <= ec; c++) {
+                                  if (r !== m.startRow || c !== m.startCol) coveredSet.add(`${r}-${c}`);
+                                }
+                              }
+                            }
                             return (
                               <div className="rounded-xl bg-white border border-slate-200 overflow-hidden">
                                 <div className="px-2.5 py-1.5 bg-emerald-50 border-b border-emerald-100 text-[10px] font-bold text-emerald-800 flex items-center justify-between">
@@ -3236,11 +3312,23 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                                     <tbody>
                                       {previewRows.map((row, rI) => (
                                         <tr key={rI} className="border-b border-slate-100">
-                                          {(row || []).slice(0, 4).map((cell, cI) => (
-                                            <td key={cI} className="px-1.5 py-1 border-r border-slate-100 truncate max-w-[85px] text-slate-700">
-                                              {cell !== null && cell !== undefined ? String(cell) : ''}
-                                            </td>
-                                          ))}
+                                          {Array.from({ length: previewColCount }).map((_, cI) => {
+                                            const coord = `${rI}-${cI}`;
+                                            if (coveredSet.has(coord)) return null;
+                                            const merge = mergeOriginMap.get(coord);
+                                            const disp = s0.cellDisplayValues?.[coord];
+                                            const cellVal = Array.isArray(row) ? row[cI] : '';
+                                            return (
+                                              <td
+                                                key={cI}
+                                                rowSpan={merge?.rowSpan}
+                                                colSpan={merge?.colSpan}
+                                                className="px-1.5 py-1 border-r border-slate-100 truncate max-w-[85px] text-slate-700"
+                                              >
+                                                {disp !== undefined && disp !== '' ? disp : (cellVal !== null && cellVal !== undefined ? String(cellVal) : '')}
+                                              </td>
+                                            );
+                                          })}
                                         </tr>
                                       ))}
                                     </tbody>

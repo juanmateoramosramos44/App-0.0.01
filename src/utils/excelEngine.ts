@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
+import * as XLSX from 'xlsx';
 import type {
   CellStyleInfo,
   ExcelMergeRange,
@@ -218,30 +219,50 @@ export function getExcelColLetter(index: number): string {
   return letter;
 }
 
-function parseExcelCellAddress(ref: string): { row: number; col: number } | null {
-  const match = /^([A-Z]+)(\d+)$/i.exec(ref.trim());
-  if (!match) return null;
-  const letters = match[1].toUpperCase();
-  const rowNum = parseInt(match[2], 10) - 1;
+export function colLetterToNumber(colLetters: string): number {
+  const clean = String(colLetters || '').trim().toUpperCase();
+  if (!/^[A-Z]+$/.test(clean)) return -1;
   let colNum = 0;
-  for (let i = 0; i < letters.length; i++) {
-    colNum = colNum * 26 + (letters.charCodeAt(i) - 64);
+  for (let i = 0; i < clean.length; i++) {
+    colNum = colNum * 26 + (clean.charCodeAt(i) - 64);
   }
-  return { row: rowNum, col: colNum - 1 };
+  const zeroBased = colNum - 1;
+  return Number.isFinite(zeroBased) && zeroBased >= 0 ? zeroBased : -1;
 }
 
-function parseMergeString(rangeStr: string): ExcelMergeRange | null {
+export function parseExcelCellAddress(ref: string): { row: number; col: number } | null {
+  const match = /^([A-Z]+)(\d+)$/i.exec(String(ref || '').trim());
+  if (!match) return null;
+  const col = colLetterToNumber(match[1]);
+  const rawRow = parseInt(match[2], 10);
+  if (!Number.isFinite(rawRow) || rawRow < 1 || col < 0) return null;
+  return { row: rawRow - 1, col };
+}
+
+export function parseRange(rangeStr: string): ExcelMergeRange | null {
   const parts = String(rangeStr || '').split(':');
   if (parts.length !== 2) return null;
   const start = parseExcelCellAddress(parts[0]);
   const end = parseExcelCellAddress(parts[1]);
   if (!start || !end) return null;
+  if (
+    !Number.isFinite(start.row) ||
+    !Number.isFinite(start.col) ||
+    !Number.isFinite(end.row) ||
+    !Number.isFinite(end.col)
+  ) {
+    return null;
+  }
   return {
     startRow: Math.min(start.row, end.row),
     startCol: Math.min(start.col, end.col),
     endRow: Math.max(start.row, end.row),
     endCol: Math.max(start.col, end.col)
   };
+}
+
+function parseMergeString(rangeStr: string): ExcelMergeRange | null {
+  return parseRange(rangeStr);
 }
 
 export function formatUtcDateValue(val: Date): string {
@@ -301,6 +322,18 @@ export function isExcelDateNumFmt(numFmt?: string): boolean {
   return /h{1,2}:m{1,2}|m{1,2}:s{1,2}|\b(am\/pm|a\/p)\b/i.test(cleaned);
 }
 
+function utcDateToExcelSerial(val: Date, isDate1904: boolean = false): number {
+  const epochMs = isDate1904 ? Date.UTC(1904, 0, 1) : Date.UTC(1899, 11, 30);
+  return (val.getTime() - epochMs) / 86400000;
+}
+
+function sanitizeNumFmtForSsf(numFmt: string): string {
+  return String(numFmt || '')
+    // Convert OOXML locale currency brackets like [$$-240A] or [$COP-409] into literal currency tokens that SSF.format understands cleanly
+    .replace(/\[\$([^\]-]+)(?:-[^\]]*)?\]/g, (_m, sym) => (sym ? `"${sym === '$' ? '$' : `${sym} `}"` : '"$"'))
+    .replace(/\[[^\]]*\]/g, (bracket) => (/^\[(h+|m+|s+)\]$/i.test(bracket) ? bracket : ''));
+}
+
 function formatUtcDateWithNumFmt(val: Date, numFmt?: string): string {
   const y = val.getUTCFullYear();
   const yy = String(y).slice(-2);
@@ -309,7 +342,13 @@ function formatUtcDateWithNumFmt(val: Date, numFmt?: string): string {
   const d = String(val.getUTCDate()).padStart(2, '0');
   const dNoPad = String(val.getUTCDate());
   const mmm = SHORT_MONTHS_ES_EN[val.getUTCMonth()] || m;
-  if (!numFmt || numFmt === 'General') return `${d}/${m}/${y}`;
+  if (!numFmt || numFmt === 'General') {
+    const isEpochOnlyTime = y <= 1900 && val.getUTCMonth() === 11 && (val.getUTCDate() === 30 || val.getUTCDate() === 31);
+    if (isEpochOnlyTime) {
+      return `${String(val.getUTCHours()).padStart(2, '0')}:${String(val.getUTCMinutes()).padStart(2, '0')}`;
+    }
+    return `${d}/${m}/${y}`;
+  }
   const lower = numFmt
     .split(';')[0]
     .replace(/\[[^\]]*\]/g, '')
@@ -368,11 +407,20 @@ function formatUtcDateWithNumFmt(val: Date, numFmt?: string): string {
   if (lower.includes('d/m/yy')) return `${dNoPad}/${mNoPad}/${yy}${timeSuffix}`;
   if (lower.includes('dd-mm-yy')) return `${d}-${m}-${yy}${timeSuffix}`;
   if (lower.includes('d-m-yy')) return `${dNoPad}-${mNoPad}-${yy}${timeSuffix}`;
+
+  try {
+    const ssfFmt = sanitizeNumFmtForSsf(numFmt);
+    const serial = utcDateToExcelSerial(val, false);
+    if (Number.isFinite(serial)) {
+      const ssfFormatted = XLSX.SSF.format(ssfFmt, serial);
+      if (ssfFormatted && typeof ssfFormatted === 'string') return ssfFormatted.trim();
+    }
+  } catch {}
   return `${d}/${m}/${y}${timeSuffix}`;
 }
 
 export function formatNumberWithExcelNumFmt(num: number, numFmt?: string): string | undefined {
-  if (typeof num !== 'number' || !isFinite(num) || !numFmt || typeof numFmt !== 'string') {
+  if (typeof num !== 'number' || !Number.isFinite(num) || !numFmt || typeof numFmt !== 'string') {
     return undefined;
   }
   const trimmedFmt = numFmt.trim();
@@ -411,7 +459,14 @@ export function formatNumberWithExcelNumFmt(num: number, numFmt?: string): strin
 
   // Extract prefix/suffix currency/literals outside the number skeleton
   const numPatternMatch = /([#0][#0,.]*[#0]|[#0])/.exec(sec);
-  if (!numPatternMatch) return undefined;
+  if (!numPatternMatch) {
+    try {
+      const fallbackSsf = XLSX.SSF.format(sanitizeNumFmtForSsf(trimmedFmt), num);
+      return fallbackSsf ? String(fallbackSsf).trim() : undefined;
+    } catch {
+      return undefined;
+    }
+  }
 
   const skeleton = numPatternMatch[0];
   const beforeSkeleton = sec.slice(0, numPatternMatch.index).replace(/"/g, '').trim();
@@ -448,12 +503,18 @@ export function formatNumberWithExcelNumFmt(num: number, numFmt?: string): strin
     : rawInt;
   const numStr = rawDec !== undefined && decimals > 0 ? `${formattedInt}${decSep}${rawDec}` : formattedInt;
 
-  let prefix = beforeSkeleton.replace(/[()]/g, '').trim();
-  let suffix = afterSkeleton.replace(/[()]/g, '').trim();
+  const prefix = beforeSkeleton.replace(/[()]/g, '').trim();
+  const suffix = afterSkeleton.replace(/[()]/g, '').trim();
 
   const hasCurrency = /[$€£]|COP|USD|EUR/i.test(prefix + suffix);
   if (!hasCurrency && !isPercent && !hasGrouping && decimals === 0) {
-    return undefined;
+    try {
+      const ssfOut = XLSX.SSF.format(sanitizeNumFmtForSsf(trimmedFmt), num);
+      const cleanSsf = ssfOut ? String(ssfOut).trim() : '';
+      return cleanSsf && cleanSsf !== String(num) ? cleanSsf : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   const currencyPrefix = prefix
@@ -814,12 +875,20 @@ function extractSheetSnapshotFromWorksheet(
 
   const rawModelMerges: string[] = Array.isArray((ws as any).model?.merges) ? (ws as any).model.merges : [];
   const parsedMerges: ExcelMergeRange[] = [];
+  const mergedChildCoords = new Set<string>();
   for (const mStr of rawModelMerges) {
     const pm = parseMergeString(String(mStr));
     if (pm) {
       parsedMerges.push(pm);
       if (pm.endCol + 1 > maxColCount) {
         maxColCount = pm.endCol + 1;
+      }
+      for (let mr = pm.startRow; mr <= pm.endRow; mr++) {
+        for (let mc = pm.startCol; mc <= pm.endCol; mc++) {
+          if (mr !== pm.startRow || mc !== pm.startCol) {
+            mergedChildCoords.add(`${mr}-${mc}`);
+          }
+        }
       }
     }
   }
@@ -849,7 +918,10 @@ function extractSheetSnapshotFromWorksheet(
     let rowHasAnyContentOrStyle = false;
     for (let c = 1; c <= maxColCount; c++) {
       const cell = row.getCell(c);
-      const hasVal = cell.value !== null && cell.value !== undefined && cell.value !== '';
+      const isMergedChild =
+        mergedChildCoords.has(`${r - 1}-${c - 1}`) ||
+        Boolean(cell.isMerged && cell.master && cell.address !== cell.master.address);
+      const hasVal = !isMergedChild && cell.value !== null && cell.value !== undefined && cell.value !== '';
       const hasFill = Boolean(
         cell.fill &&
           (((cell.fill as any).type === 'pattern' &&
@@ -862,7 +934,7 @@ function extractSheetSnapshotFromWorksheet(
       const hasBorder = Boolean(
         cell.border && (cell.border.top?.style || cell.border.bottom?.style || cell.border.left?.style || cell.border.right?.style)
       );
-      const hasNumFmt = Boolean(cell.numFmt && cell.numFmt !== 'General');
+      const hasNumFmt = !isMergedChild && Boolean(cell.numFmt && cell.numFmt !== 'General');
       const hasExplicitFontOrAlign = Boolean(
         cell.font?.bold ||
         cell.font?.color ||
@@ -927,13 +999,22 @@ function extractSheetSnapshotFromWorksheet(
       const colObj = ws.getColumn(c);
       const colFallbackFmt = typeof colObj?.numFmt === 'string' ? colObj.numFmt : undefined;
       const rowFallbackFmt = typeof excelRow.numFmt === 'string' ? excelRow.numFmt : undefined;
-      const extracted = extractCellDisplayValue(cell, wbDate1904, rowFallbackFmt || colFallbackFmt);
-      rowArr.push(extracted.value);
-      if (extracted.formula) {
-        cellFormulas[`${rIdx}-${cIdx}`] = extracted.formula;
-      }
-      if (extracted.displayText) {
-        cellDisplayValues[`${rIdx}-${cIdx}`] = extracted.displayText;
+      const isMergedChild =
+        mergedChildCoords.has(`${rIdx}-${cIdx}`) ||
+        Boolean(cell.isMerged && cell.master && cell.address !== cell.master.address);
+      if (isMergedChild) {
+        // IMPORTANT: In ExcelJS, merged child cells delegate .value/.numFmt to cell.master.
+        // Never duplicate master values into covered cells so columns never shift or duplicate!
+        rowArr.push('');
+      } else {
+        const extracted = extractCellDisplayValue(cell, wbDate1904, rowFallbackFmt || colFallbackFmt);
+        rowArr.push(extracted.value);
+        if (extracted.formula) {
+          cellFormulas[`${rIdx}-${cIdx}`] = extracted.formula;
+        }
+        if (extracted.displayText) {
+          cellDisplayValues[`${rIdx}-${cIdx}`] = extracted.displayText;
+        }
       }
 
       const styleInfo: CellStyleInfo = {};
@@ -1547,11 +1628,28 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
 
     const colMinExpandedWidth: Record<number, number> = {};
     const horizontalMergeCheck = new Set<string>();
+    const mergedChildWriteSkip = new Set<string>();
     if (Array.isArray(sheet.merges)) {
       for (const m of sheet.merges) {
+        if (
+          !m ||
+          !Number.isFinite(m.startRow) ||
+          !Number.isFinite(m.startCol) ||
+          !Number.isFinite(m.endRow) ||
+          !Number.isFinite(m.endCol)
+        ) {
+          continue;
+        }
         if (m.endCol > m.startCol) {
           for (let rr = m.startRow; rr <= m.endRow; rr++) {
             horizontalMergeCheck.add(`${rr}-${m.startCol}`);
+          }
+        }
+        for (let rr = m.startRow; rr <= m.endRow; rr++) {
+          for (let cc = m.startCol; cc <= m.endCol; cc++) {
+            if (rr !== m.startRow || cc !== m.startCol) {
+              mergedChildWriteSkip.add(`${rr}-${cc}`);
+            }
           }
         }
       }
@@ -1581,6 +1679,14 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
       for (let cIdx = 0; cIdx < numCols; cIdx++) {
         const coord = `${rIdx}-${cIdx}`;
         const cell = excelRow.getCell(cIdx + 1);
+        const isMergedChildCell =
+          mergedChildWriteSkip.has(coord) ||
+          Boolean(cell.isMerged && cell.master && cell.address !== cell.master.address);
+        if (isMergedChildCell) {
+          // CRITICAL: Never write cell.value onto an ExcelJS merged child cell, or it overwrites cell.master.value!
+          continue;
+        }
+
         const targetFormula = sheet.cellFormulas?.[coord] || '';
         const rawVal = rowArr[cIdx];
         const newSt = sheet.cellStyles?.[coord];
@@ -1889,6 +1995,14 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
 
   const outBuf = await wb.xlsx.writeBuffer();
   return arrayBufferToBase64DataUrl(outBuf as ArrayBuffer);
+}
+
+export async function rebuildWorkbookBufferFromDoc(doc: UploadedDocument): Promise<ArrayBuffer> {
+  const dataUrl = await rebuildWorkbookBase64FromDocOffThread(doc);
+  const bytes = base64ToUint8Array(dataUrl);
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
 }
 
 export type ExcelTemplateType = 'hoja_vida_equipo' | 'control_mantenimiento' | 'en_blanco';
