@@ -578,7 +578,7 @@ export const DailyRoundsView: React.FC = () => {
   const isValidPhoto = (url?: string | null): boolean => {
     if (!url || typeof url !== 'string') return false;
     if (url.includes('cached_in_db')) return false;
-    return url.startsWith('data:image/') || url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/assets/') || url.startsWith('blob:');
+    return url.startsWith('data:image/') || url.startsWith('/api/files/') || url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/assets/') || url.startsWith('blob:');
   };
 
   const openPhotoPreview = (url?: string | null, title?: string) => {

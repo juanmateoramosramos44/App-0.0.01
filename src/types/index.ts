@@ -318,6 +318,7 @@ export interface UploadedDocument {
   category?: string;
   status?: string;
   tags?: string[];
+  storedFileId?: string;
   folderId?: string; // ID of the folder this document belongs to
 }
 
@@ -407,8 +408,80 @@ export interface MaintenanceTask {
   completionPhotos?: string[];
   completedAt?: string;
   completedBy?: string;
+  startedAt?: string;
+  reopenedAt?: string;
+  reopenedBy?: string;
   createdAt: string;
   updatedAt?: string;
+}
+
+export interface TaskAuditLogEntry {
+  id: number | string;
+  taskId: string;
+  action: 'creada' | 'iniciada' | 'cerrada' | 'reabierta' | 'fecha_pospuesta' | 'editada' | string;
+  userId?: string | null;
+  userName?: string | null;
+  details?: Record<string, any> | null;
+  createdAt: string;
+  taskTitle?: string;
+  taskArea?: string;
+  taskPriority?: string;
+  taskStatus?: string;
+}
+
+export interface PersistentNotification {
+  id: number | string;
+  userId?: string | null;
+  type: string;
+  title: string;
+  message: string;
+  body?: string;
+  referenceId?: string | null;
+  isRead: boolean;
+  createdAt: string;
+}
+
+export interface TaskStatsPersonSummary {
+  key: string;
+  userId: string;
+  name: string;
+  role: string;
+  totalAssigned: number;
+  pendientes: number;
+  enProgreso: number;
+  completadas: number;
+  reabiertas: number;
+  vencidasActivas: number;
+  completadasConRetraso: number;
+  vencidasTotal: number;
+  urgente: number;
+  alta: number;
+  media: number;
+  baja: number;
+  taskIds: string[];
+}
+
+export interface TaskStatsResponse {
+  generatedAt: string;
+  todayStr: string;
+  summary: {
+    total: number;
+    pendientes: number;
+    enProgreso: number;
+    completadas: number;
+    reabiertas: number;
+    vencidasActivas: number;
+    completadasConRetraso: number;
+    vencidasTotal: number;
+    byPriority: {
+      urgente: number;
+      alta: number;
+      media: number;
+      baja: number;
+    };
+  };
+  byPerson: TaskStatsPersonSummary[];
+  auditLogs: TaskAuditLogEntry[];
 }
 
 export type AuditEventType = 

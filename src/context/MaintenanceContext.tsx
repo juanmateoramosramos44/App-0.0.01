@@ -22,7 +22,8 @@ import {
   BulkScheduleParams,
   MeterDefinition,
   MeterReadingRecord,
-  BitacoraEntry
+  BitacoraEntry,
+  PersistentNotification
 } from '../types';
 import { 
   INITIAL_ROUNDS, 
@@ -303,6 +304,11 @@ interface MaintenanceContextType {
   deleteTask: (id: string) => Promise<void>;
   toggleTaskChecklistItem: (taskId: string, itemId: string) => Promise<void>;
   addTaskComment: (taskId: string, text: string, photos?: string[]) => Promise<void>;
+  startTask: (id: string) => Promise<MaintenanceTask | null>;
+  closeTask: (id: string, payload: { completionNotes: string; completionPhotos: string[] }) => Promise<MaintenanceTask | null>;
+  reopenTask: (id: string) => Promise<MaintenanceTask | null>;
+  postponeTask: (id: string, payload: { dueDate: string; dueTime?: string; reason?: string }) => Promise<MaintenanceTask | null>;
+  uploadFileBinaryToServer: (dataUrl: string, fileName?: string, mimeType?: string) => Promise<string>;
 
   // Uploaded Documents
   uploadedDocuments: UploadedDocument[];
@@ -401,6 +407,11 @@ interface MaintenanceContextType {
   notify: (msg: string | { type?: string; title?: string; message?: string; [key: string]: any }) => void;
   notificationPermission: NotificationPermission | 'unsupported';
   requestSystemNotificationPermission: () => Promise<boolean>;
+  persistentNotifications: PersistentNotification[];
+  unreadNotificationsCount: number;
+  refreshPersistentNotifications: (userIdOverride?: string) => Promise<void>;
+  markNotificationRead: (notifId: string | number) => Promise<void>;
+  markAllNotificationsRead: () => Promise<void>;
 
   // PMS Hotel Reception Integration
   pmsData: {
@@ -1255,6 +1266,19 @@ const getMoreAdvancedRequestStatus = (s1?: string, s2?: string): string => {
   return p1 >= p2 ? (s1 || 'pendiente') : (s2 || 'pendiente');
 };
 
+const shouldIncomingReopenOverride = (base: MaintenanceTask, inc: MaintenanceTask): boolean => {
+  if (!inc) return false;
+  const incReopenedMs = inc.reopenedAt ? new Date(inc.reopenedAt).getTime() || 0 : 0;
+  const baseCompletedMs = base.completedAt ? new Date(base.completedAt).getTime() || 0 : 0;
+  const baseUpdatedMs = new Date(base.updatedAt || base.createdAt || 0).getTime() || 0;
+  const incUpdatedMs = new Date(inc.updatedAt || inc.createdAt || 0).getTime() || 0;
+  if (inc.status === 'en_progreso' && !inc.completedAt) {
+    if (incReopenedMs > 0 && incReopenedMs >= baseCompletedMs) return true;
+    if (incUpdatedMs > baseUpdatedMs) return true;
+  }
+  return false;
+};
+
 const mergeTaskLists = (
   baseList: MaintenanceTask[],
   incomingList: MaintenanceTask[],
@@ -1273,25 +1297,38 @@ const mergeTaskLists = (
 
   if (isServerAuthoritative && Array.isArray(incomingList)) {
     // Modo sincronización autoritaria con PostgreSQL:
-    // Los datos del servidor son la verdad absoluta. Si un elemento no está en la base de datos,
-    // se descarta (a menos que haya sido creado localmente en los últimos segundos pendiente de envío).
     incomingMap.forEach((incItem, id) => {
       const localItem = (baseList || []).find(b => b && b.id === id);
       if (!localItem) {
         map.set(id, { ...incItem });
       } else {
-        const advancedStatus = getMoreAdvancedTaskStatus(localItem.status, incItem.status) as any;
-        const timeLocal = new Date(localItem.updatedAt || localItem.createdAt || 0).getTime();
-        const timeInc = new Date(incItem.updatedAt || incItem.createdAt || 0).getTime();
-        const mergedItem = timeInc >= timeLocal ? { ...localItem, ...incItem } : { ...incItem, ...localItem };
-        mergedItem.status = advancedStatus;
-        if (localItem.completedAt || incItem.completedAt) mergedItem.completedAt = localItem.completedAt || incItem.completedAt;
-        if (localItem.completedBy || incItem.completedBy) mergedItem.completedBy = localItem.completedBy || incItem.completedBy;
+        const timeLocal = new Date(localItem.updatedAt || localItem.createdAt || 0).getTime() || 0;
+        const timeInc = new Date(incItem.updatedAt || incItem.createdAt || 0).getTime() || 0;
+        const serverReopened = shouldIncomingReopenOverride(localItem, incItem);
+        const localReopened = shouldIncomingReopenOverride(incItem, localItem);
+
+        const mergedItem: MaintenanceTask = timeInc >= timeLocal ? { ...localItem, ...incItem } : { ...incItem, ...localItem };
+        if (serverReopened) {
+          mergedItem.status = incItem.status;
+          delete mergedItem.completedAt;
+          delete mergedItem.completedBy;
+        } else if (localReopened) {
+          mergedItem.status = localItem.status;
+          delete mergedItem.completedAt;
+          delete mergedItem.completedBy;
+        } else {
+          mergedItem.status = (timeInc >= timeLocal
+            ? incItem.status
+            : getMoreAdvancedTaskStatus(localItem.status, incItem.status)) as any;
+          if (mergedItem.status !== 'completada') {
+            delete mergedItem.completedAt;
+            delete mergedItem.completedBy;
+          }
+        }
         map.set(id, mergedItem);
       }
     });
 
-    // Preservar únicamente elementos recién creados en este dispositivo local pendientes de enviar a la API
     if (localCreatedIds && localCreatedIds.size > 0) {
       (baseList || []).forEach(item => {
         if (item && item.id && localCreatedIds.has(item.id) && !deletedIds.has(item.id) && !isRecentlyLocallyDeleted(item.id) && !map.has(item.id)) {
@@ -1300,7 +1337,6 @@ const mergeTaskLists = (
       });
     }
   } else {
-    // Modo fusión local
     (baseList || []).forEach(item => {
       if (item && item.id && !deletedIds.has(item.id) && !isRecentlyLocallyDeleted(item.id)) {
         map.set(item.id, { ...item });
@@ -1312,11 +1348,23 @@ const mergeTaskLists = (
         map.set(id, { ...item });
       } else {
         const existing = map.get(id)!;
-        const advancedStatus = getMoreAdvancedTaskStatus(existing.status, item.status) as any;
-        const existingTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
-        const incomingTime = new Date(item.updatedAt || item.createdAt || 0).getTime();
-        const mergedItem = incomingTime >= existingTime ? { ...existing, ...item } : { ...item, ...existing };
-        mergedItem.status = advancedStatus;
+        const existingTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime() || 0;
+        const incomingTime = new Date(item.updatedAt || item.createdAt || 0).getTime() || 0;
+        const incReopened = shouldIncomingReopenOverride(existing, item);
+        const mergedItem: MaintenanceTask = incomingTime >= existingTime ? { ...existing, ...item } : { ...item, ...existing };
+        if (incReopened) {
+          mergedItem.status = item.status;
+          delete mergedItem.completedAt;
+          delete mergedItem.completedBy;
+        } else {
+          mergedItem.status = (incomingTime >= existingTime
+            ? item.status
+            : getMoreAdvancedTaskStatus(existing.status, item.status)) as any;
+          if (mergedItem.status !== 'completada') {
+            delete mergedItem.completedAt;
+            delete mergedItem.completedBy;
+          }
+        }
         map.set(id, mergedItem);
       }
     });
@@ -1721,7 +1769,7 @@ const normalizeRoundRecord = (round: DailyRound, currentActiveId?: string): Dail
 };
 
   const isPhotoValidShared = (url?: string | null): boolean =>
-    Boolean(url && typeof url === 'string' && !url.includes('cached_in_db') && (url.startsWith('data:image/') || url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/assets/') || url.startsWith('blob:')));
+    Boolean(url && typeof url === 'string' && !url.includes('cached_in_db') && (url.startsWith('data:image/') || url.startsWith('/api/files/') || url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/assets/') || url.startsWith('blob:')));
 
   const mergeActiveCheckpointsUnion = (
     primary: RoundCheckpoint[] = [],
@@ -1829,7 +1877,7 @@ const mergeRoundLists = (
   const map = new Map<string, DailyRound>();
 
   const isPhotoValid = (url?: string | null): boolean => 
-    Boolean(url && typeof url === 'string' && !url.includes('cached_in_db') && (url.startsWith('data:image/') || url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/assets/') || url.startsWith('blob:')));
+    Boolean(url && typeof url === 'string' && !url.includes('cached_in_db') && (url.startsWith('data:image/') || url.startsWith('/api/files/') || url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/assets/') || url.startsWith('blob:')));
 
   const mergeCheckpointsWithPhotos = (
     primary: RoundCheckpoint[],
@@ -2763,6 +2811,56 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     };
   }, [setSelectedTab]);
   const [notification, setNotification] = useState<string | null>(null);
+  const [persistentNotifications, setPersistentNotifications] = useState<PersistentNotification[]>([]);
+  const persistentNotificationsRef = useRef<PersistentNotification[]>([]);
+  useEffect(() => { persistentNotificationsRef.current = persistentNotifications; }, [persistentNotifications]);
+  const unreadNotificationsCount = useMemo(
+    () => persistentNotifications.filter(n => n && !n.isRead).length,
+    [persistentNotifications]
+  );
+
+  const refreshPersistentNotifications = useCallback(async (userIdOverride?: string) => {
+    const uid = userIdOverride || currentUserRef.current?.id;
+    if (!uid) {
+      setPersistentNotifications([]);
+      return;
+    }
+    try {
+      const res = await fetch(`/api/notifications?userId=${encodeURIComponent(uid)}&_t=${Date.now()}`, { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.notifications)) {
+          setPersistentNotifications(data.notifications);
+        }
+      }
+    } catch {}
+  }, []);
+
+  const markNotificationRead = useCallback(async (notifId: string | number) => {
+    const strId = String(notifId);
+    setPersistentNotifications(prev => prev.map(n => String(n.id) === strId ? { ...n, isRead: true } : n));
+    try {
+      await fetch(`/api/notifications/${encodeURIComponent(strId)}/read`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Id': clientSessionId.current },
+        body: JSON.stringify({ userId: currentUserRef.current?.id })
+      });
+    } catch {}
+  }, []);
+
+  const markAllNotificationsRead = useCallback(async () => {
+    const uid = currentUserRef.current?.id;
+    if (!uid) return;
+    setPersistentNotifications(prev => prev.map(n => ({ ...n, isRead: true })));
+    try {
+      await fetch('/api/notifications/read-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Id': clientSessionId.current },
+        body: JSON.stringify({ userId: uid })
+      });
+    } catch {}
+  }, []);
+
   const [isCloudSynced, setIsCloudSynced] = useState<boolean>(true);
   const [dbSyncStatus, setDbSyncStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const dbSyncResetTimerRef = useRef<any>(null);
@@ -2835,134 +2933,19 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
   const [isIncidentModalOpen, setIsIncidentModalOpen] = useState<boolean>(false);
 
-  // Entities: Clean state without pre-seeded mock records
-  const [incidents, setIncidents] = useState<Incident[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.INCIDENTS);
-    let parsedIncidents: Incident[] = [];
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) parsedIncidents = parsed;
-      } catch (e) { console.error(e); }
-    }
-    const deletedIds = getDeletedIncidentIds();
-    const baseIncidents = parsedIncidents.filter(i => i && i.id && !deletedIds.has(i.id));
-    const savedRounds = localStorage.getItem(STORAGE_KEYS.ROUNDS);
-    let roundsList: DailyRound[] = [];
-    if (savedRounds) {
-      try {
-        const parsedR = JSON.parse(savedRounds);
-        if (Array.isArray(parsedR) && parsedR.length > 0) {
-          roundsList = parsedR.filter(r => r && r.id && !getDeletedRoundIds().has(r.id));
-        }
-      } catch (e) {}
-    }
-    return extractAnomaliesAsIncidents(roundsList, baseIncidents, deletedIds);
-  });
-
-  const [requests, setRequests] = useState<HotelRequest[]>(() => {
-    const deletedIds = getDeletedRequestIds();
-    const saved = localStorage.getItem(STORAGE_KEYS.REQUESTS);
-    let baseList: HotelRequest[] = [];
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          baseList = parsed.filter((r: HotelRequest) => r && r.id && !deletedIds.has(r.id));
-        }
-      } catch (e) { console.error(e); }
-    }
-    return baseList;
-  });
-
-  const [tasks, setTasks] = useState<MaintenanceTask[]>(() => {
-    const deletedIds = getDeletedTaskIds();
-    const saved = localStorage.getItem(STORAGE_KEYS.TASKS);
-    let baseList: MaintenanceTask[] = [];
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          baseList = parsed.filter(t => t && t.id && !deletedIds.has(t.id));
-        }
-      } catch (e) { console.error(e); }
-    }
-    safeSetItem(STORAGE_KEYS.TASKS, JSON.stringify(baseList));
-    return baseList;
-  });
-
-  const [schedules, setSchedules] = useState<TechnicianSchedule[]>(() => {
-    const deletedIds = getDeletedScheduleIds();
-    const saved = localStorage.getItem(STORAGE_KEYS.SCHEDULES);
-    let baseList: TechnicianSchedule[] = [];
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          baseList = parsed.filter((s: TechnicianSchedule) => s && s.id && !deletedIds.has(s.id) && !isLegacyMockSchedule(s));
-        }
-      } catch (e) { console.error(e); }
-    }
-    safeSetItem(STORAGE_KEYS.SCHEDULES, JSON.stringify(baseList));
-    return baseList;
-  });
-
-  const [shiftSwapRequests, setShiftSwapRequests] = useState<ShiftSwapRequest[]>(() => {
-    const deletedIds = getDeletedShiftSwapIds();
-    const saved = localStorage.getItem(STORAGE_KEYS.SHIFT_SWAPS);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed.filter((s: ShiftSwapRequest) => s && s.id && !deletedIds.has(s.id));
-      } catch (e) { console.error(e); }
-    }
-    return [];
-  });
-
-  const [meters, setMeters] = useState<MeterDefinition[]>(() => {
-    const deletedIds = getDeletedMeterIds();
-    const saved = localStorage.getItem(STORAGE_KEYS.METERS);
-    let baseList: MeterDefinition[] = [];
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          baseList = parsed.filter((m: MeterDefinition) => 
-            m && m.id && !deletedIds.has(m.id) && (m.code ? !deletedIds.has(m.code) : true)
-          );
-        }
-      } catch (e) { console.error(e); }
-    }
-    return baseList;
-  });
+  // Entities: PostgreSQL Single Source of Truth (cero datos operativos desde localStorage)
+  const [incidents, setIncidents] = useState<Incident[]>([]);
+  const [requests, setRequests] = useState<HotelRequest[]>([]);
+  const [tasks, setTasks] = useState<MaintenanceTask[]>([]);
+  const [schedules, setSchedules] = useState<TechnicianSchedule[]>([]);
+  const [shiftSwapRequests, setShiftSwapRequests] = useState<ShiftSwapRequest[]>([]);
+  const [meters, setMeters] = useState<MeterDefinition[]>([]);
   const metersRef = useRef<MeterDefinition[]>(meters);
-  useEffect(() => { 
-    metersRef.current = meters; 
-    safeSetItem(STORAGE_KEYS.METERS, JSON.stringify(meters));
+  useEffect(() => {
+    metersRef.current = meters;
   }, [meters]);
 
-  const [meterReadingsLog, setMeterReadingsLog] = useState<MeterReadingRecord[]>(() => {
-    const deletedIds = getDeletedMeterReadingIds();
-    const deletedMeterIds = getDeletedMeterIds();
-    const saved = localStorage.getItem(STORAGE_KEYS.METER_READINGS_LOG);
-    let baseList: MeterReadingRecord[] = [];
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          baseList = deduplicateReadings(parsed.filter((r: MeterReadingRecord) => 
-            r && 
-            r.id && 
-            !deletedIds.has(r.id) && 
-            !deletedMeterIds.has(r.meterId) && 
-            !DEMO_METER_IDS.includes(r.meterId) &&
-            !DEMO_READING_IDS.includes(r.id)
-          ));
-        }
-      } catch (e) { console.error(e); }
-    }
-    return baseList;
-  });
+  const [meterReadingsLog, setMeterReadingsLog] = useState<MeterReadingRecord[]>([]);
   const meterReadingsLogRef = useRef<MeterReadingRecord[]>(meterReadingsLog);
   useEffect(() => { meterReadingsLogRef.current = meterReadingsLog; }, [meterReadingsLog]);
 
@@ -3014,26 +2997,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
   const [activeRound, setActiveRound] = useState<DailyRound | null>(() => getValidLocalActiveRound());
 
-  const [rounds, setRounds] = useState<DailyRound[]>(() => {
-    const deletedIds = getDeletedRoundIds();
-    const localDraftId = activeRound?.id;
-    const saved = localStorage.getItem(STORAGE_KEYS.ROUNDS);
-    let baseList: DailyRound[] = [];
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          baseList = parsed.filter(r => {
-            if (!r || !r.id || deletedIds.has(r.id)) return false;
-            // Nunca renderizar en arranque desde localStorage rondas 'en_progreso' de otros dispositivos hasta que el servidor confirme en vivo
-            if (r.status === 'en_progreso' && r.id !== localDraftId) return false;
-            return true;
-          });
-        }
-      } catch (e) { console.error(e); }
-    }
-    return baseList;
-  });
+  const [rounds, setRounds] = useState<DailyRound[]>(() => (activeRound ? [activeRound] : []));
 
   const completedRoundIdsRef = useRef<Set<string>>(new Set());
   const completingAtomicRoundIdsRef = useRef<Set<string>>(new Set());
@@ -3062,63 +3026,13 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     return Array.from(map.values());
   }, [rounds, activeRound?.id]);
 
-  const [bitacora, setBitacora] = useState<BitacoraEntry[]>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEYS.BITACORA);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed.filter((b: BitacoraEntry) => b && b.id);
-      }
-    } catch (e) { console.error(e); }
-    return [];
-  });
+  const [bitacora, setBitacora] = useState<BitacoraEntry[]>([]);
   const bitacoraRef = useRef<BitacoraEntry[]>(bitacora);
   useEffect(() => { bitacoraRef.current = bitacora; }, [bitacora]);
 
-  const [uploadedDocuments, setUploadedDocuments] = useState<UploadedDocument[]>(() => {
-    const deletedIds = getDeletedUploadedDocumentIds();
-    const saved = localStorage.getItem(STORAGE_KEYS.DOCUMENTS);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed.filter((d: UploadedDocument) => d && d.id && !deletedIds.has(d.id));
-      } catch (e) { console.error(e); }
-    }
-    return [];
-  });
-
-  const [documentFolders, setDocumentFolders] = useState<DocumentFolder[]>(() => {
-    const deletedIds = getDeletedDocumentFolderIds();
-    const saved = localStorage.getItem('hotel_doc_folders');
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed.filter((f: DocumentFolder) => f && f.id && !deletedIds.has(f.id));
-      } catch (e) { console.error(e); }
-    }
-    return [];
-  });
-
-  const [users, setUsers] = useState<User[]>(() => {
-    const saved = localStorage.getItem('hotel_maint_users');
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          const deletedIds = getDeletedUserIds();
-          return parsed.filter(
-            (u: User) =>
-              u &&
-              u.id &&
-              !FAKE_USER_IDS.has(u.id) &&
-              u.displayName !== 'Administrador Principal' &&
-              !deletedIds.has(u.id)
-          );
-        }
-      } catch (e) {}
-    }
-    return [];
-  });
+  const [uploadedDocuments, setUploadedDocuments] = useState<UploadedDocument[]>([]);
+  const [documentFolders, setDocumentFolders] = useState<DocumentFolder[]>([]);
+  const [users, setUsers] = useState<User[]>([]);
   const [currentUser, setCurrentUserState] = useState<User | null>(() => {
     try {
       if (typeof window !== 'undefined' && window.location && window.location.search) {
@@ -3209,11 +3123,12 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
               : serverTasks.filter((t: any) => t && t.id && !deletedIds.has(t.id) && isTaskVisibleToUser(t, user));
             tasksRef.current = filtered;
             setTasks(filtered);
-            localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(filtered));
           }
         })
         .catch(() => {});
+      void refreshPersistentNotifications(user.id);
     } else {
+      setPersistentNotifications([]);
       localStorage.setItem('hotel_maint_explicit_logout', 'true');
       localStorage.removeItem('hotel_maint_current_user');
       sessionStorage.removeItem('hotel_maint_current_user');
@@ -6279,6 +6194,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         }
         setIsInitialSyncDone(true);
         void flushPendingDocRecoveryQueue();
+        void refreshPersistentNotifications();
       })
       .catch(err => {
         console.warn('Server sync initial fetch warning:', err);
@@ -6299,6 +6215,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         })
         .catch(() => {});
 
+      void refreshPersistentNotifications();
       flushPendingOfflineRounds();
       void flushPendingDocRecoveryQueue();
     };
@@ -6457,6 +6374,26 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             setRequests(merged);
             localStorage.setItem(STORAGE_KEYS.REQUESTS, JSON.stringify(merged));
             idbSet(STORAGE_KEYS.REQUESTS, merged).catch(() => {});
+          } else if (payload && payload.type === 'notification_created') {
+            const activeMe = currentUserRef.current;
+            const targetUserIds: string[] = Array.isArray(payload.targetUserIds)
+              ? payload.targetUserIds.map(String)
+              : (payload.notification?.userId ? [String(payload.notification.userId)] : []);
+            if (activeMe && targetUserIds.includes(String(activeMe.id))) {
+              void refreshPersistentNotifications(activeMe.id);
+              if (!payload.clientId || payload.clientId !== clientSessionId.current) {
+                const nObj = payload.notification;
+                if (nObj?.title) {
+                  notify(`${nObj.title}${nObj.message ? ` — ${nObj.message}` : ''}`);
+                  playAlertSound();
+                }
+              }
+            }
+          } else if (payload && payload.type === 'notification_updated') {
+            const activeMe = currentUserRef.current;
+            if (activeMe && (!payload.userId || String(payload.userId) === String(activeMe.id))) {
+              void refreshPersistentNotifications(activeMe.id);
+            }
           } else if (payload && payload.type === 'task_closed_admin_alert' && payload.notification) {
             const activeMe = currentUserRef.current;
             if (!activeMe || !isAdminUserRecord(activeMe)) return;
@@ -6483,12 +6420,13 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             }
             const prevTasks = tasksRef.current || [];
             const deletedIds = getDeletedTaskIds();
-            const merged = mergeTaskLists(prevTasks, [incomingTask], deletedIds, undefined, false);
+            const merged = mergeTaskLists(prevTasks, [incomingTask], deletedIds, undefined, true);
             checkAndNotifyNewTasks([incomingTask], prevTasks);
             tasksRef.current = merged;
             setTasks(merged);
-            localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(merged));
-            idbSet(STORAGE_KEYS.TASKS, merged).catch(() => {});
+            if (activeViewer) {
+              void refreshPersistentNotifications(activeViewer.id);
+            }
           } else if (payload && payload.type === 'task_deleted' && payload.taskId) {
             const delId = payload.taskId;
             trackLocalDeletion(delId);
@@ -6751,7 +6689,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
               return;
             }
             const sseFetchStartedAt = Date.now();
-            fetch(`/api/data?lite=1&_t=${Date.now()}`, { cache: 'no-store' })
+            const sseUserParam = currentUserRef.current?.id ? `&userId=${encodeURIComponent(currentUserRef.current.id)}` : '';
+            fetch(`/api/data?lite=1${sseUserParam}&_t=${Date.now()}`, { cache: 'no-store' })
               .then(r => r.json())
               .then(fresh => {
                 applyAuthoritativeServerData(fresh, false, sseFetchStartedAt);
@@ -8787,10 +8726,198 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     await updateTask(taskId, updateData);
   };
 
+  const uploadFileBinaryToServer = useCallback(async (
+    dataUrl: string,
+    fileName?: string,
+    mimeType?: string
+  ): Promise<string> => {
+    if (!dataUrl || typeof dataUrl !== 'string') return dataUrl;
+    if (dataUrl.startsWith('/api/files/') || dataUrl.startsWith('http://') || dataUrl.startsWith('https://')) {
+      return dataUrl;
+    }
+    try {
+      const res = await fetch('/api/files/upload', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': clientSessionId.current
+        },
+        body: JSON.stringify({
+          dataUrl,
+          fileName: fileName || `evidencia-${Date.now()}.jpg`,
+          mimeType
+        })
+      });
+      if (res.ok) {
+        const json = await res.json().catch(() => null);
+        if (json?.url) return String(json.url);
+      }
+    } catch {}
+    return dataUrl;
+  }, []);
+
+  const applyServerReturnedTask = useCallback((serverTask: MaintenanceTask) => {
+    if (!serverTask || !serverTask.id) return;
+    const prev = tasksRef.current || [];
+    const exists = prev.some(t => t.id === serverTask.id);
+    const nextList = exists
+      ? prev.map(t => (t.id === serverTask.id ? serverTask : t))
+      : [serverTask, ...prev];
+    tasksRef.current = nextList;
+    setTasks(nextList);
+  }, []);
+
+  const startTask = useCallback(async (id: string): Promise<MaintenanceTask | null> => {
+    beginDbSave();
+    try {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(id)}/start`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': clientSessionId.current
+        },
+        body: JSON.stringify({
+          performedById: currentUserRef.current?.id,
+          performedByName: currentUserRef.current?.displayName || currentUserRef.current?.email || 'Técnico'
+        })
+      });
+      const json = await res.json().catch(() => null);
+      endDbSave(res.ok);
+      if (res.ok && json?.task) {
+        applyServerReturnedTask(json.task);
+        notify('▶️ Tarea iniciada (En Progreso)');
+        return json.task as MaintenanceTask;
+      }
+      notify(`❌ ${json?.error || 'No se pudo iniciar la tarea en PostgreSQL'}`);
+      return null;
+    } catch {
+      endDbSave(false);
+      notify('❌ Error de conexión al iniciar la tarea.');
+      return null;
+    }
+  }, [applyServerReturnedTask, beginDbSave, endDbSave, notify]);
+
+  const closeTask = useCallback(async (
+    id: string,
+    payload: { completionNotes: string; completionPhotos: string[] }
+  ): Promise<MaintenanceTask | null> => {
+    beginDbSave();
+    try {
+      const persistedPhotos: string[] = [];
+      for (let i = 0; i < (payload.completionPhotos || []).length; i++) {
+        const rawPhoto = payload.completionPhotos[i];
+        const uploadedUrl = await uploadFileBinaryToServer(
+          rawPhoto,
+          `tarea-cierre-${id}-${i + 1}-${Date.now()}.jpg`
+        );
+        persistedPhotos.push(uploadedUrl);
+      }
+
+      const res = await fetch(`/api/tasks/${encodeURIComponent(id)}/close`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': clientSessionId.current
+        },
+        body: JSON.stringify({
+          completionNotes: payload.completionNotes,
+          completionPhotos: persistedPhotos,
+          performedById: currentUserRef.current?.id,
+          performedByName: currentUserRef.current?.displayName || currentUserRef.current?.email || 'Técnico'
+        })
+      });
+      const json = await res.json().catch(() => null);
+      endDbSave(res.ok);
+      if (res.ok && json?.task) {
+        notifiedClosureAlertIdsRef.current.add(id);
+        applyServerReturnedTask(json.task);
+        notify('✅ Tarea cerrada y archivada en PostgreSQL');
+        return json.task as MaintenanceTask;
+      }
+      notify(`❌ ${json?.error || 'No se pudo cerrar la tarea en PostgreSQL'}`);
+      return null;
+    } catch {
+      endDbSave(false);
+      notify('❌ Error de conexión al cerrar la tarea.');
+      return null;
+    }
+  }, [applyServerReturnedTask, beginDbSave, endDbSave, notify, uploadFileBinaryToServer]);
+
+  const reopenTask = useCallback(async (id: string): Promise<MaintenanceTask | null> => {
+    beginDbSave();
+    try {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(id)}/reopen`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': clientSessionId.current
+        },
+        body: JSON.stringify({
+          performedById: currentUserRef.current?.id,
+          performedByName: currentUserRef.current?.displayName || currentUserRef.current?.email || 'Administrador'
+        })
+      });
+      const json = await res.json().catch(() => null);
+      endDbSave(res.ok);
+      if (res.ok && json?.task) {
+        applyServerReturnedTask(json.task);
+        notify('🔄 Tarea reabierta correctamente (En Progreso)');
+        return json.task as MaintenanceTask;
+      }
+      notify(`❌ ${json?.error || 'No se pudo reabrir la tarea en PostgreSQL'}`);
+      return null;
+    } catch {
+      endDbSave(false);
+      notify('❌ Error de conexión al reabrir la tarea.');
+      return null;
+    }
+  }, [applyServerReturnedTask, beginDbSave, endDbSave, notify]);
+
+  const postponeTask = useCallback(async (
+    id: string,
+    payload: { dueDate: string; dueTime?: string; reason?: string }
+  ): Promise<MaintenanceTask | null> => {
+    beginDbSave();
+    try {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(id)}/postpone`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': clientSessionId.current
+        },
+        body: JSON.stringify({
+          ...payload,
+          performedById: currentUserRef.current?.id,
+          performedByName: currentUserRef.current?.displayName || currentUserRef.current?.email || 'Administrador'
+        })
+      });
+      const json = await res.json().catch(() => null);
+      endDbSave(res.ok);
+      if (res.ok && json?.task) {
+        applyServerReturnedTask(json.task);
+        notify('📅 Fecha límite pospuesta y registrada en PostgreSQL');
+        return json.task as MaintenanceTask;
+      }
+      notify(`❌ ${json?.error || 'No se pudo posponer la fecha en PostgreSQL'}`);
+      return null;
+    } catch {
+      endDbSave(false);
+      notify('❌ Error de conexión al posponer la fecha límite.');
+      return null;
+    }
+  }, [applyServerReturnedTask, beginDbSave, endDbSave, notify]);
+
   const addTaskComment = async (taskId: string, text: string, photos?: string[]) => {
     if (!text.trim() && (!photos || photos.length === 0)) return;
     const task = (tasksRef.current || []).find(t => t.id === taskId);
     if (!task) return;
+
+    const uploadedPhotos: string[] = [];
+    if (Array.isArray(photos) && photos.length > 0) {
+      for (let i = 0; i < photos.length; i++) {
+        uploadedPhotos.push(await uploadFileBinaryToServer(photos[i], `tarea-avance-${taskId}-${i + 1}.jpg`));
+      }
+    }
 
     const newComment: TaskComment = {
       id: `cmt-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
@@ -8799,14 +8926,13 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       userRole: currentUser?.role || 'técnico',
       text: text.trim(),
       timestamp: getLocalDateTimeString(),
-      photos: photos && photos.length > 0 ? photos : undefined,
+      photos: uploadedPhotos.length > 0 ? uploadedPhotos : undefined,
       isProgressLog: true
     };
 
     const comments = [...(task.comments || []), newComment];
     const updateData: Partial<MaintenanceTask> = {
       comments,
-      // Si la tarea estaba en estado pendiente y se registra un avance, pasar a en_progreso
       status: task.status === 'pendiente' ? 'en_progreso' : task.status
     };
     await updateTask(taskId, updateData);
@@ -11296,6 +11422,11 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         deleteTask,
         toggleTaskChecklistItem,
         addTaskComment,
+        startTask,
+        closeTask,
+        reopenTask,
+        postponeTask,
+        uploadFileBinaryToServer,
         users,
         addUser,
         updateUser,
@@ -11350,6 +11481,11 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         notify,
         notificationPermission,
         requestSystemNotificationPermission,
+        persistentNotifications,
+        unreadNotificationsCount,
+        refreshPersistentNotifications,
+        markNotificationRead,
+        markAllNotificationsRead,
         pmsData,
         refreshPmsData,
         stateAuditResult,

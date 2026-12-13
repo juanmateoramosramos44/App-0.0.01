@@ -6,6 +6,8 @@ import {
   TaskStatus, 
   TaskCategory, 
   TaskChecklistItem,
+  TaskAuditLogEntry,
+  TaskStatsResponse,
   User as UserType 
 } from '../../types';
 import { 
@@ -46,7 +48,12 @@ import {
   FileDown,
   Loader2,
   LayoutList,
-  LayoutGrid
+  LayoutGrid,
+  BarChart3,
+  CalendarClock,
+  History,
+  RefreshCw,
+  Eye
 } from 'lucide-react';
 import { 
   getLocalDateString, 
@@ -334,8 +341,12 @@ export const TasksView: React.FC = () => {
     addTask,
     updateTask,
     deleteTask,
+    startTask,
+    closeTask,
+    reopenTask,
+    postponeTask,
+    uploadFileBinaryToServer,
     toggleTaskChecklistItem,
-    addTaskComment,
     currentUser,
     users,
     settings,
@@ -394,17 +405,18 @@ export const TasksView: React.FC = () => {
   const [priorityFilter, setPriorityFilter] = useState<string>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
 
-  // View Mode: Lista (default) vs Cuadros, persisted in localStorage
-  const [viewMode, setViewMode] = useState<'lista' | 'cuadros'>(() => {
+  // View Mode: Lista (default) vs Cuadros vs Estadísticas, persisted in localStorage
+  const [viewMode, setViewMode] = useState<'lista' | 'cuadros' | 'estadisticas'>(() => {
     try {
       const saved = localStorage.getItem('hotel_tasks_view_mode');
-      return saved === 'cuadros' ? 'cuadros' : 'lista';
+      if (saved === 'cuadros' || saved === 'estadisticas') return saved;
+      return 'lista';
     } catch {
       return 'lista';
     }
   });
 
-  const handleChangeViewMode = (mode: 'lista' | 'cuadros') => {
+  const handleChangeViewMode = (mode: 'lista' | 'cuadros' | 'estadisticas') => {
     setViewMode(mode);
     try {
       localStorage.setItem('hotel_tasks_view_mode', mode);
@@ -421,19 +433,89 @@ export const TasksView: React.FC = () => {
   const [completionNotes, setCompletionNotes] = useState('');
   const [completionPhotos, setCompletionPhotos] = useState<string[]>([]);
   const [completionError, setCompletionError] = useState('');
+  const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
 
-  // Task detail, progress tracking & comments modal
+  // Postpone due date modal
+  const [postponingTask, setPostponingTask] = useState<MaintenanceTask | null>(null);
+  const [postponeDueDate, setPostponeDueDate] = useState('');
+  const [postponeDueTime, setPostponeDueTime] = useState('');
+  const [postponeReason, setPostponeReason] = useState('');
+  const [postponeError, setPostponeError] = useState('');
+  const [isSavingPostpone, setIsSavingPostpone] = useState(false);
+
+  // Task detail modal (strictly read-only + PostgreSQL audit logs)
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
-  const [progressText, setProgressText] = useState('');
-  const [progressPhotos, setProgressPhotos] = useState<string[]>([]);
-  const progressFileInputRef = useRef<HTMLInputElement>(null);
-  const progressCameraInputRef = useRef<HTMLInputElement>(null);
+  const [activeTaskAuditLogs, setActiveTaskAuditLogs] = useState<TaskAuditLogEntry[]>([]);
+  const [isLoadingAuditLogs, setIsLoadingAuditLogs] = useState(false);
+
+  // Statistics & Records tab state
+  const [statsStartDate, setStatsStartDate] = useState('');
+  const [statsEndDate, setStatsEndDate] = useState('');
+  const [statsPerson, setStatsPerson] = useState('all');
+  const [statsStatus, setStatsStatus] = useState('all');
+  const [statsPriority, setStatsPriority] = useState('all');
+  const [statsOverdueOnly, setStatsOverdueOnly] = useState(false);
+  const [statsData, setStatsData] = useState<TaskStatsResponse | null>(null);
+  const [isLoadingStats, setIsLoadingStats] = useState(false);
 
   // Derived live activeTask to guarantee 100% real-time freshness
   const activeTask = useMemo(() => {
     if (!activeTaskId) return null;
     return (tasks || []).find(t => t.id === activeTaskId) || null;
   }, [activeTaskId, tasks]);
+
+  useEffect(() => {
+    if (!activeTask?.id) {
+      setActiveTaskAuditLogs([]);
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingAuditLogs(true);
+    fetch(`/api/tasks/${encodeURIComponent(activeTask.id)}/audit-logs?_t=${Date.now()}`, {
+      cache: 'no-store'
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (!cancelled && json && Array.isArray(json.logs)) {
+          setActiveTaskAuditLogs(json.logs);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setIsLoadingAuditLogs(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTask?.id, activeTask?.updatedAt, activeTask?.status, activeTask?.dueDate]);
+
+  const fetchTaskStatistics = useCallback(async (silent = false) => {
+    if (!silent) setIsLoadingStats(true);
+    try {
+      const params = new URLSearchParams();
+      if (statsStartDate) params.set('startDate', statsStartDate);
+      if (statsEndDate) params.set('endDate', statsEndDate);
+      if (statsPerson && statsPerson !== 'all') params.set('technician', statsPerson);
+      if (statsStatus && statsStatus !== 'all') params.set('status', statsStatus);
+      if (statsPriority && statsPriority !== 'all') params.set('priority', statsPriority);
+      if (statsOverdueOnly) params.set('overdueOnly', 'true');
+      if (currentUser?.id) params.set('requesterUserId', currentUser.id);
+      params.set('_t', String(Date.now()));
+      const res = await fetch(`/api/tasks/stats?${params.toString()}`, { cache: 'no-store' });
+      if (res.ok) {
+        const json = (await res.json()) as TaskStatsResponse;
+        setStatsData(json);
+      }
+    } catch {
+    } finally {
+      if (!silent) setIsLoadingStats(false);
+    }
+  }, [statsStartDate, statsEndDate, statsPerson, statsStatus, statsPriority, statsOverdueOnly, currentUser?.id]);
+
+  useEffect(() => {
+    if (viewMode !== 'estadisticas') return;
+    void fetchTaskStatistics(Boolean(statsData));
+  }, [viewMode, fetchTaskStatistics, tasks]);
 
   // Auto-open specific task when arriving from a Web Push notification deep-link (?tab=tareas&taskId=...)
   useEffect(() => {
@@ -666,19 +748,29 @@ export const TasksView: React.FC = () => {
   const handleAddPhotos = async (e: React.ChangeEvent<HTMLInputElement>, isCompletion = false) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
+    setIsUploadingPhoto(true);
     try {
       const fileList: File[] = Array.from(files);
-      const promises = fileList.map(file => processImageFile(file));
-      const base64List = await Promise.all(promises);
+      const uploadedUrls = await Promise.all(
+        fileList.map(async (file, idx) => {
+          const compressed = await processImageFile(file);
+          return uploadFileBinaryToServer(
+            compressed,
+            file.name || `tarea-foto-${Date.now()}-${idx + 1}.jpg`,
+            'image/jpeg'
+          );
+        })
+      );
       if (isCompletion) {
-        setCompletionPhotos(prev => [...prev, ...base64List]);
+        setCompletionPhotos(prev => [...prev, ...uploadedUrls]);
         setCompletionError('');
       } else {
-        setFormPhotos(prev => [...prev, ...base64List]);
+        setFormPhotos(prev => [...prev, ...uploadedUrls]);
       }
     } catch (err) {
       notify('Error al procesar la imagen seleccionada');
     } finally {
+      setIsUploadingPhoto(false);
       if (e.target) e.target.value = '';
     }
   };
@@ -765,6 +857,13 @@ export const TasksView: React.FC = () => {
     }
     const assignedToIds = Array.from(assignedIdsSet);
 
+    const persistedFormPhotos: string[] = [];
+    for (let i = 0; i < formPhotos.length; i++) {
+      persistedFormPhotos.push(
+        await uploadFileBinaryToServer(formPhotos[i], `tarea-inicial-${Date.now()}-${i + 1}.jpg`, 'image/jpeg')
+      );
+    }
+
     const taskPayload = {
       title: formTitle.trim(),
       description: formDescription.trim(),
@@ -780,7 +879,7 @@ export const TasksView: React.FC = () => {
       dueTime: formDueTime || undefined,
       estimatedMinutes: formEstimatedMinutes ? parseInt(formEstimatedMinutes, 10) : undefined,
       checklist: formChecklist,
-      photos: formPhotos,
+      photos: persistedFormPhotos,
       status: (editingTask ? editingTask.status : 'pendiente') as TaskStatus,
       createdById: editingTask ? editingTask.createdById : (currentUser?.id || 'usr-anon'),
       createdByName: editingTask ? editingTask.createdByName : (currentUser?.displayName || currentUser?.email || 'Compañero de Mantenimiento'),
@@ -839,78 +938,56 @@ export const TasksView: React.FC = () => {
       return;
     }
 
-    const nowIso = new Date().toISOString();
-    const completedBy = currentUser?.displayName || currentUser?.email || 'Técnico de Turno';
     const closingTaskId = completingTask.id;
-    const closingTaskTitle = completingTask.title;
-    
-    // Auto-mark all checklist items as completed if not done
-    const updatedChecklist = (completingTask.checklist || []).map(item => ({
-      ...item,
-      completed: true,
-      completedAt: item.completedAt || nowIso,
-      completedBy: item.completedBy || completedBy
-    }));
-
-    // Optimistic UI (0 ms): cerrar inmediatamente en UI sin bloquear al usuario
+    const photosToSubmit = [...completionPhotos];
     setCompletionError('');
     setCompletingTask(null);
-    notify(`✅ ¡Tarea "${closingTaskTitle}" completada con éxito!`);
 
-    void updateTask(closingTaskId, {
-      status: 'completada',
+    await closeTask(closingTaskId, {
       completionNotes: trimmedNotes,
-      completionPhotos: completionPhotos,
-      completedAt: nowIso,
-      completedBy: completedBy,
-      checklist: updatedChecklist,
-      updatedAt: nowIso
+      completionPhotos: photosToSubmit
     });
   };
 
   const handleStartTask = async (task: MaintenanceTask) => {
-    notify(`▶️ Tarea iniciada: "${task.title}"`);
-    void updateTask(task.id, {
-      status: 'en_progreso',
-      updatedAt: new Date().toISOString()
-    });
+    await startTask(task.id);
   };
 
   const handleReopenTask = async (task: MaintenanceTask) => {
-    notify(`🔄 Tarea reabierta: "${task.title}"`);
-    void updateTask(task.id, {
-      status: 'en_progreso',
-      updatedAt: new Date().toISOString()
-    });
+    await reopenTask(task.id);
   };
 
-  const handleAddProgressPhotos = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
-    try {
-      const fileList: File[] = Array.from(files);
-      const promises = fileList.map(file => processImageFile(file));
-      const base64List = await Promise.all(promises);
-      setProgressPhotos(prev => [...prev, ...base64List]);
-    } catch (err) {
-      notify('Error al procesar la foto de avance');
+  const handleOpenPostponeModal = (task: MaintenanceTask) => {
+    setPostponingTask(task);
+    setPostponeDueDate(task.dueDate || getLocalDateString());
+    setPostponeDueTime(task.dueTime || '');
+    setPostponeReason('');
+    setPostponeError('');
+  };
+
+  const handleConfirmPostpone = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!postponingTask) return;
+    if (!postponeDueDate.trim()) {
+      setPostponeError('Debes seleccionar una nueva fecha límite.');
+      return;
     }
-    if (e.target) e.target.value = '';
-  };
-
-  const handleRemoveProgressPhoto = (index: number) => {
-    setProgressPhotos(prev => prev.filter((_, i) => i !== index));
-  };
-
-  const handleSaveProgress = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!activeTask) return;
-    if (!progressText.trim() && progressPhotos.length === 0) return;
-
-    await addTaskComment(activeTask.id, progressText.trim(), progressPhotos);
-    setProgressText('');
-    setProgressPhotos([]);
-    notify('✅ Avance registrado en la bitácora de la tarea');
+    setIsSavingPostpone(true);
+    setPostponeError('');
+    try {
+      const result = await postponeTask(postponingTask.id, {
+        dueDate: postponeDueDate.trim(),
+        dueTime: postponeDueTime.trim() || undefined,
+        reason: postponeReason.trim() || undefined
+      });
+      if (result) {
+        setPostponingTask(null);
+      } else {
+        setPostponeError('No se pudo actualizar la fecha en el servidor.');
+      }
+    } finally {
+      setIsSavingPostpone(false);
+    }
   };
 
   const formatCommentTimestamp = (isoOrDateStr?: string) => {
@@ -1276,7 +1353,7 @@ export const TasksView: React.FC = () => {
             </button>
           </div>
 
-          {/* View Mode Switcher: Lista vs Cuadros */}
+          {/* View Mode Switcher: Lista vs Cuadros vs Estadísticas */}
           <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl shrink-0 self-start md:self-auto">
             <button
               type="button"
@@ -1304,72 +1381,519 @@ export const TasksView: React.FC = () => {
               <LayoutGrid className="w-3.5 h-3.5 text-emerald-600" />
               <span>Cuadros</span>
             </button>
+            <button
+              type="button"
+              onClick={() => handleChangeViewMode('estadisticas')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
+                viewMode === 'estadisticas'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+              title="Registros de auditoría y estadísticas por persona"
+            >
+              <BarChart3 className="w-3.5 h-3.5 text-blue-600" />
+              <span>Estadísticas</span>
+            </button>
           </div>
         </div>
 
-        {/* Dropdown Filters Row */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-3 border-t border-slate-100">
-          {/* Asignado a / Compañero registrado en configuración */}
-          {isAdmin ? (
-            <BeautifulSelect
-              label="Compañero Asignado"
-              value={assignmentFilter === 'my_tasks' || assignmentFilter === 'created_by_me' ? 'all' : assignmentFilter}
-              onChange={(val) => setAssignmentFilter(val)}
-              options={companionFilterOptions}
-              leadingIcon={<Users className="w-3.5 h-3.5 text-emerald-600" />}
-              placeholder="Todos los compañeros"
-            />
-          ) : (
-            <div className="w-full">
-              <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1 truncate">
-                Usuario Asignado
-              </label>
-              <div className="w-full px-3 py-2 bg-emerald-50 border border-emerald-200 rounded-xl text-xs font-semibold text-emerald-900 flex items-center justify-between shadow-2xs">
-                <div className="flex items-center gap-2 truncate">
-                  <User className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  <span className="truncate">{currentUser?.displayName || 'Mi Usuario'}</span>
+        {viewMode !== 'estadisticas' && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-3 border-t border-slate-100">
+            {/* Asignado a / Compañero registrado en configuración */}
+            {isAdmin ? (
+              <BeautifulSelect
+                label="Compañero Asignado"
+                value={assignmentFilter === 'my_tasks' || assignmentFilter === 'created_by_me' ? 'all' : assignmentFilter}
+                onChange={(val) => setAssignmentFilter(val)}
+                options={companionFilterOptions}
+                leadingIcon={<Users className="w-3.5 h-3.5 text-emerald-600" />}
+                placeholder="Todos los compañeros"
+              />
+            ) : (
+              <div className="w-full">
+                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1 truncate">
+                  Usuario Asignado
+                </label>
+                <div className="w-full px-3 py-2 bg-emerald-50 border border-emerald-200 rounded-xl text-xs font-semibold text-emerald-900 flex items-center justify-between shadow-2xs">
+                  <div className="flex items-center gap-2 truncate">
+                    <User className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span className="truncate">{currentUser?.displayName || 'Mi Usuario'}</span>
+                  </div>
+                  <span className="text-[10px] bg-emerald-200/70 text-emerald-900 font-bold px-1.5 py-0.5 rounded-full shrink-0">
+                    Asignadas a ti
+                  </span>
                 </div>
-                <span className="text-[10px] bg-emerald-200/70 text-emerald-900 font-bold px-1.5 py-0.5 rounded-full shrink-0">
-                  Asignadas a ti
-                </span>
               </div>
-            </div>
-          )}
+            )}
 
-          {/* Estado */}
-          <BeautifulSelect
-            label="Estado"
-            value={statusFilter}
-            onChange={(val) => setStatusFilter(val)}
-            options={statusFilterOptions}
-            leadingIcon={<Clock className="w-3.5 h-3.5 text-blue-600" />}
-            placeholder="Todos los estados"
-          />
+            {/* Estado */}
+            <BeautifulSelect
+              label="Estado"
+              value={statusFilter}
+              onChange={(val) => setStatusFilter(val)}
+              options={statusFilterOptions}
+              leadingIcon={<Clock className="w-3.5 h-3.5 text-blue-600" />}
+              placeholder="Todos los estados"
+            />
 
-          {/* Prioridad */}
-          <BeautifulSelect
-            label="Prioridad"
-            value={priorityFilter}
-            onChange={(val) => setPriorityFilter(val)}
-            options={priorityFilterOptions}
-            leadingIcon={<AlertTriangle className="w-3.5 h-3.5 text-rose-600" />}
-            placeholder="Todas las prioridades"
-          />
+            {/* Prioridad */}
+            <BeautifulSelect
+              label="Prioridad"
+              value={priorityFilter}
+              onChange={(val) => setPriorityFilter(val)}
+              options={priorityFilterOptions}
+              leadingIcon={<AlertTriangle className="w-3.5 h-3.5 text-rose-600" />}
+              placeholder="Todas las prioridades"
+            />
 
-          {/* Categoría */}
-          <BeautifulSelect
-            label="Categoría"
-            value={categoryFilter}
-            onChange={(val) => setCategoryFilter(val)}
-            options={categoryFilterOptions}
-            leadingIcon={<Wrench className="w-3.5 h-3.5 text-teal-600" />}
-            placeholder="Todas las categorías"
-          />
-        </div>
+            {/* Categoría */}
+            <BeautifulSelect
+              label="Categoría"
+              value={categoryFilter}
+              onChange={(val) => setCategoryFilter(val)}
+              options={categoryFilterOptions}
+              leadingIcon={<Wrench className="w-3.5 h-3.5 text-teal-600" />}
+              placeholder="Todas las categorías"
+            />
+          </div>
+        )}
       </div>
 
-      {/* Task List / Cards Grid */}
-      {filteredTasks.length === 0 ? (
+      {/* Task List / Cards Grid / Registros y Estadísticas */}
+      {viewMode === 'estadisticas' ? (
+        <div className="space-y-5">
+          {/* Estadísticas Filters Bar */}
+          <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 shadow-sm space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-blue-50 text-blue-600 border border-blue-200">
+                  <BarChart3 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">
+                    Registros y Estadísticas de Tareas
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Rendimiento por compañero, tareas vencidas, prioridades y trazabilidad en PostgreSQL.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => void fetchTaskStatistics(false)}
+                  disabled={isLoadingStats}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingStats ? 'animate-spin' : ''}`} />
+                  <span>Actualizar</span>
+                </button>
+                {(statsStartDate || statsEndDate || statsPerson !== 'all' || statsStatus !== 'all' || statsPriority !== 'all' || statsOverdueOnly) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStatsStartDate('');
+                      setStatsEndDate('');
+                      setStatsPerson('all');
+                      setStatsStatus('all');
+                      setStatsPriority('all');
+                      setStatsOverdueOnly(false);
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold transition-colors cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Limpiar filtros</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 pt-3 border-t border-slate-100">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                  Desde
+                </label>
+                <input
+                  type="date"
+                  value={statsStartDate}
+                  onChange={(e) => setStatsStartDate(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                  Hasta
+                </label>
+                <input
+                  type="date"
+                  value={statsEndDate}
+                  onChange={(e) => setStatsEndDate(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                  Persona
+                </label>
+                <select
+                  value={statsPerson}
+                  onChange={(e) => setStatsPerson(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                >
+                  <option value="all">Todas las personas</option>
+                  {Array.from(
+                    new Set([
+                      ...configuredCompanions,
+                      ...(statsData?.byPerson || []).map((p) => p.name).filter((n) => n && n !== 'Todo el equipo (General)')
+                    ])
+                  ).map((personName) => (
+                    <option key={personName} value={personName}>
+                      {personName}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                  Estado
+                </label>
+                <select
+                  value={statsStatus}
+                  onChange={(e) => setStatsStatus(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                >
+                  <option value="all">Todos</option>
+                  <option value="pendiente">Pendiente</option>
+                  <option value="en_progreso">En Progreso</option>
+                  <option value="completada">Completada</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                  Prioridad
+                </label>
+                <select
+                  value={statsPriority}
+                  onChange={(e) => setStatsPriority(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                >
+                  <option value="all">Todas</option>
+                  <option value="urgente">Urgente</option>
+                  <option value="alta">Alta</option>
+                  <option value="media">Media</option>
+                  <option value="baja">Baja</option>
+                </select>
+              </div>
+              <div className="flex items-end">
+                <button
+                  type="button"
+                  onClick={() => setStatsOverdueOnly((prev) => !prev)}
+                  className={`w-full px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                    statsOverdueOnly
+                      ? 'bg-rose-600 text-white border-rose-600 shadow-sm'
+                      : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                  }`}
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>Solo vencidas</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Summary KPI Grid */}
+          {statsData && (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-2xs">
+                  <div className="text-[11px] font-bold text-slate-500 uppercase">Total</div>
+                  <div className="text-2xl font-black text-slate-900 mt-1 tabular-nums">{statsData.summary.total}</div>
+                </div>
+                <div className="bg-amber-50 rounded-2xl p-4 border border-amber-200 shadow-2xs">
+                  <div className="text-[11px] font-bold text-amber-800 uppercase">Pendientes</div>
+                  <div className="text-2xl font-black text-amber-900 mt-1 tabular-nums">{statsData.summary.pendientes}</div>
+                </div>
+                <div className="bg-blue-50 rounded-2xl p-4 border border-blue-200 shadow-2xs">
+                  <div className="text-[11px] font-bold text-blue-800 uppercase">En Progreso</div>
+                  <div className="text-2xl font-black text-blue-900 mt-1 tabular-nums">{statsData.summary.enProgreso}</div>
+                </div>
+                <div className="bg-emerald-50 rounded-2xl p-4 border border-emerald-200 shadow-2xs">
+                  <div className="text-[11px] font-bold text-emerald-800 uppercase">Completadas</div>
+                  <div className="text-2xl font-black text-emerald-900 mt-1 tabular-nums">{statsData.summary.completadas}</div>
+                </div>
+                <div className="bg-indigo-50 rounded-2xl p-4 border border-indigo-200 shadow-2xs">
+                  <div className="text-[11px] font-bold text-indigo-800 uppercase">Reabiertas</div>
+                  <div className="text-2xl font-black text-indigo-900 mt-1 tabular-nums">{statsData.summary.reabiertas}</div>
+                </div>
+                <div className="bg-rose-50 rounded-2xl p-4 border border-rose-200 shadow-2xs">
+                  <div className="text-[11px] font-bold text-rose-800 uppercase">Vencidas</div>
+                  <div className="text-2xl font-black text-rose-900 mt-1 tabular-nums">{statsData.summary.vencidasTotal}</div>
+                  <div className="text-[10px] font-semibold text-rose-700 mt-0.5 tabular-nums">
+                    Activas: {statsData.summary.vencidasActivas} • Tarde: {statsData.summary.completadasConRetraso}
+                  </div>
+                </div>
+              </div>
+
+              {/* Priority Breakdown */}
+              <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <span className="text-xs font-bold text-slate-700 uppercase tracking-wider">
+                  Distribución por Prioridad
+                </span>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 flex-1 sm:max-w-xl">
+                  <div className="px-3 py-2 rounded-xl bg-rose-50 border border-rose-200 flex items-center justify-between text-xs font-bold text-rose-800">
+                    <span>Urgente</span>
+                    <span className="tabular-nums text-sm">{statsData.summary.byPriority.urgente}</span>
+                  </div>
+                  <div className="px-3 py-2 rounded-xl bg-orange-50 border border-orange-200 flex items-center justify-between text-xs font-bold text-orange-800">
+                    <span>Alta</span>
+                    <span className="tabular-nums text-sm">{statsData.summary.byPriority.alta}</span>
+                  </div>
+                  <div className="px-3 py-2 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-between text-xs font-bold text-blue-800">
+                    <span>Media</span>
+                    <span className="tabular-nums text-sm">{statsData.summary.byPriority.media}</span>
+                  </div>
+                  <div className="px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between text-xs font-bold text-emerald-800">
+                    <span>Baja</span>
+                    <span className="tabular-nums text-sm">{statsData.summary.byPriority.baja}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Per-person Statistics Table */}
+              <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+                <div className="px-4 sm:px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <Users className="w-4 h-4 text-emerald-600" />
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Desglose por Persona ({statsData.byPerson.length})
+                    </h3>
+                  </div>
+                  <span className="text-[11px] text-slate-500">
+                    Toca una persona para filtrar sus tareas y auditoría
+                  </span>
+                </div>
+
+                {statsData.byPerson.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-slate-500">
+                    No hay registros de personas para los filtros seleccionados.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-50/80 border-b border-slate-200 text-[11px] font-bold text-slate-600 uppercase tracking-wider">
+                          <th className="py-3 px-4">Persona</th>
+                          <th className="py-3 px-3 text-center">Total</th>
+                          <th className="py-3 px-3 text-center">Pend.</th>
+                          <th className="py-3 px-3 text-center">En Prog.</th>
+                          <th className="py-3 px-3 text-center">Comp.</th>
+                          <th className="py-3 px-3 text-center">Reabiertas</th>
+                          <th className="py-3 px-3 text-center">Vencidas</th>
+                          <th className="py-3 px-4">Prioridades (U / A / M / B)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {statsData.byPerson.map((person) => {
+                          const isSelectedPerson =
+                            statsPerson !== 'all' &&
+                            normalizeTechName(statsPerson) === normalizeTechName(person.name);
+                          return (
+                            <tr
+                              key={person.key}
+                              onClick={() =>
+                                setStatsPerson(isSelectedPerson ? 'all' : person.name)
+                              }
+                              className={`transition-colors cursor-pointer ${
+                                isSelectedPerson
+                                  ? 'bg-blue-50/90'
+                                  : 'hover:bg-slate-50'
+                              }`}
+                            >
+                              <td className="py-3 px-4">
+                                <div className="font-bold text-slate-900">{person.name}</div>
+                                <div className="text-[10px] text-slate-500 capitalize">{person.role}</div>
+                              </td>
+                              <td className="py-3 px-3 text-center font-black text-slate-900 tabular-nums">
+                                {person.totalAssigned}
+                              </td>
+                              <td className="py-3 px-3 text-center font-bold text-amber-700 tabular-nums">
+                                {person.pendientes}
+                              </td>
+                              <td className="py-3 px-3 text-center font-bold text-blue-700 tabular-nums">
+                                {person.enProgreso}
+                              </td>
+                              <td className="py-3 px-3 text-center font-bold text-emerald-700 tabular-nums">
+                                {person.completadas}
+                              </td>
+                              <td className="py-3 px-3 text-center font-bold text-indigo-700 tabular-nums">
+                                {person.reabiertas}
+                              </td>
+                              <td className="py-3 px-3 text-center tabular-nums">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-md font-bold ${
+                                    person.vencidasTotal > 0
+                                      ? 'bg-rose-100 text-rose-800 border border-rose-200'
+                                      : 'text-slate-500'
+                                  }`}
+                                  title={`Activas vencidas: ${person.vencidasActivas}, Completadas tarde: ${person.completadasConRetraso}`}
+                                >
+                                  {person.vencidasTotal}
+                                </span>
+                              </td>
+                              <td className="py-3 px-4 tabular-nums">
+                                <div className="flex items-center gap-1.5 text-[11px] font-bold">
+                                  <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200">{person.urgente}U</span>
+                                  <span className="px-1.5 py-0.5 rounded bg-orange-50 text-orange-700 border border-orange-200">{person.alta}A</span>
+                                  <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200">{person.media}M</span>
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">{person.baja}B</span>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {/* Filtered Tasks Preview for Selected Filters / Person */}
+              {(() => {
+                const matchingStatsTaskIds = new Set(
+                  statsData.byPerson.flatMap((p) => p.taskIds || [])
+                );
+                const visibleStatsTasks = userAllowedTasks.filter((t) =>
+                  matchingStatsTaskIds.has(t.id)
+                );
+                return (
+                  <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+                    <div className="px-4 sm:px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2">
+                        <CheckSquare className="w-4 h-4 text-blue-600" />
+                        <h3 className="text-sm font-bold text-slate-900">
+                          Tareas Incluidas en el Reporte ({visibleStatsTasks.length})
+                        </h3>
+                      </div>
+                      {statsPerson !== 'all' && (
+                        <span className="px-2.5 py-0.5 rounded-lg bg-blue-100 text-blue-800 text-xs font-bold">
+                          Persona: {statsPerson}
+                        </span>
+                      )}
+                    </div>
+                    {visibleStatsTasks.length === 0 ? (
+                      <div className="p-6 text-center text-xs text-slate-500">
+                        No hay tareas coincidentes con los filtros aplicados.
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-slate-100 max-h-80 overflow-y-auto">
+                        {visibleStatsTasks.map((t) => {
+                          const sCfg = STATUS_CONFIG[t.status] || STATUS_CONFIG.pendiente;
+                          const pCfg = PRIORITY_CONFIG[t.priority] || PRIORITY_CONFIG.media;
+                          const dueInfo = getDueDateBadgeInfo(t);
+                          return (
+                            <button
+                              key={t.id}
+                              type="button"
+                              onClick={() => setActiveTaskId(t.id)}
+                              className="w-full text-left px-4 py-3 hover:bg-slate-50 flex flex-col sm:flex-row sm:items-center justify-between gap-2 transition-colors cursor-pointer"
+                            >
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="px-1.5 py-0.5 text-[10px] font-black rounded bg-slate-900 text-white font-mono">
+                                    #{taskOrderMap.get(t.id) || 1}
+                                  </span>
+                                  <span className={`px-2 py-0.5 text-[10px] font-bold rounded border ${pCfg.bg} ${pCfg.text} ${pCfg.border}`}>
+                                    {pCfg.label}
+                                  </span>
+                                  <span className="text-xs font-bold text-slate-900 truncate">
+                                    {t.title}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-3 text-[11px] text-slate-500 flex-wrap">
+                                  <span>{getTaskAssigneeNames(t).join(', ') || t.assignedToName || 'Todo el equipo'}</span>
+                                  <span>• {t.area}</span>
+                                  {dueInfo && (
+                                    <span className={`px-1.5 py-0.2 rounded font-bold border ${dueInfo.badgeClass}`}>
+                                      {dueInfo.prefix} {dueInfo.text}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className={`px-2 py-0.5 text-[11px] font-bold rounded-lg border ${sCfg.bg} ${sCfg.text} ${sCfg.border}`}>
+                                  {sCfg.label}
+                                </span>
+                                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600">
+                                  <Eye className="w-3.5 h-3.5" />
+                                  <span>Ver detalle</span>
+                                </span>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* Global Audit Log Timeline */}
+              <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+                <div className="px-4 sm:px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <History className="w-4 h-4 text-indigo-600" />
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Historial de Auditoría ({statsData.auditLogs.length})
+                    </h3>
+                  </div>
+                </div>
+                {statsData.auditLogs.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-slate-500">
+                    No hay eventos de auditoría registrados para este filtro.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-100 max-h-96 overflow-y-auto">
+                    {statsData.auditLogs.map((log) => (
+                      <div
+                        key={String(log.id)}
+                        onClick={() => {
+                          if (log.taskId) setActiveTaskId(log.taskId);
+                        }}
+                        className="px-4 py-3 hover:bg-slate-50 flex flex-col sm:flex-row sm:items-center justify-between gap-2 cursor-pointer transition-colors"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200 text-[10px] font-bold uppercase">
+                              {log.action.replace('_', ' ')}
+                            </span>
+                            <span className="text-xs font-bold text-slate-900 truncate">
+                              {log.taskTitle || log.taskId}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-600 flex items-center gap-2 flex-wrap">
+                            <span className="font-semibold text-slate-800">{log.userName || 'Sistema'}</span>
+                            {log.details?.previousDueDate && log.details?.newDueDate && (
+                              <span>
+                                • Fecha: {log.details.previousDueDate} → <strong>{log.details.newDueDate}</strong>
+                              </span>
+                            )}
+                            {log.details?.reason && (
+                              <span className="italic text-slate-500">• Motivo: {log.details.reason}</span>
+                            )}
+                          </div>
+                        </div>
+                        <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
+                          {formatTaskDateTimeReadable(log.createdAt) || log.createdAt}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      ) : filteredTasks.length === 0 ? (
         <div className="bg-white rounded-2xl p-12 text-center border border-slate-200">
           <div className="w-16 h-16 bg-slate-100 text-slate-400 rounded-2xl flex items-center justify-center mx-auto mb-4">
             <CheckSquare className="w-8 h-8" />
@@ -1541,7 +2065,10 @@ export const TasksView: React.FC = () => {
                     {task.status === 'pendiente' && (
                       <button
                         type="button"
-                        onClick={() => handleStartTask(task)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleStartTask(task);
+                        }}
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap"
                         title="Iniciar tarea"
                       >
@@ -1550,10 +2077,13 @@ export const TasksView: React.FC = () => {
                       </button>
                     )}
 
-                    {(task.status === 'pendiente' || task.status === 'en_progreso') && (
+                    {task.status === 'en_progreso' && (
                       <button
                         type="button"
-                        onClick={() => handleOpenCompleteModal(task)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleOpenCompleteModal(task);
+                        }}
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap"
                         title="Cerrar tarea al 100%"
                       >
@@ -1562,9 +2092,42 @@ export const TasksView: React.FC = () => {
                       </button>
                     )}
 
+                    {(task.status === 'pendiente' || task.status === 'en_progreso') && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleOpenPostponeModal(task);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap"
+                        title="Posponer fecha límite"
+                      >
+                        <CalendarClock className="w-3.5 h-3.5" />
+                        <span>Posponer fecha</span>
+                      </button>
+                    )}
+
+                    {task.status === 'completada' && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleReopenTask(task);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-800 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap"
+                        title="Reabrir tarea"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Reabrir</span>
+                      </button>
+                    )}
+
                     <button
                       type="button"
-                      onClick={() => handleDownloadTaskPdf(task)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDownloadTaskPdf(task);
+                      }}
                       disabled={downloadingTaskId === task.id}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap disabled:opacity-50"
                       title="Descargar PDF"
@@ -1575,7 +2138,10 @@ export const TasksView: React.FC = () => {
 
                     <button
                       type="button"
-                      onClick={() => openEditModal(task)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openEditModal(task);
+                      }}
                       className="p-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg border border-slate-200 cursor-pointer"
                       title="Editar tarea"
                     >
@@ -1584,7 +2150,10 @@ export const TasksView: React.FC = () => {
 
                     <button
                       type="button"
-                      onClick={() => setTaskToDelete(task)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setTaskToDelete(task);
+                      }}
                       className="p-1.5 bg-white hover:bg-rose-50 text-slate-400 hover:text-rose-600 rounded-lg border border-slate-200 cursor-pointer"
                       title="Eliminar tarea"
                     >
@@ -1882,21 +2451,27 @@ export const TasksView: React.FC = () => {
                 </div>
 
                 {/* Card Footer: Action Buttons */}
-                <div className="p-3.5 sm:p-4 bg-slate-50/80 border-t border-slate-100 rounded-b-2xl flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 flex-wrap min-w-0">
+                <div
+                  className="p-3.5 sm:p-4 bg-slate-50/80 border-t border-slate-100 rounded-b-2xl flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 flex-wrap min-w-0"
+                  onClick={(e) => e.stopPropagation()}
+                >
                   <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-                    {/* Botón para abrir avances y bitácora */}
+                    {/* Botón para abrir detalle de solo lectura y auditoría */}
                     <button
                       type="button"
-                      onClick={() => setActiveTaskId(task.id)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setActiveTaskId(task.id);
+                      }}
                       className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                         commentsCount > 0
                           ? 'bg-blue-100 text-blue-800 hover:bg-blue-200 border border-blue-200'
                           : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200'
                       }`}
-                      title="Abrir resumen de avances y fotos"
+                      title="Abrir detalle y auditoría de la tarea"
                     >
-                      <MessageSquare className="w-3.5 h-3.5 shrink-0" />
-                      <span>{commentsCount > 0 ? `${commentsCount} avances` : 'Avance'}</span>
+                      <Eye className="w-3.5 h-3.5 shrink-0" />
+                      <span>{commentsCount > 0 ? `Detalle (${commentsCount})` : 'Ver Detalle'}</span>
                     </button>
 
                     {/* Botón Descargar PDF para cada tarea individual */}
@@ -1926,7 +2501,10 @@ export const TasksView: React.FC = () => {
                     {/* Edit button */}
                     <button
                       type="button"
-                      onClick={() => openEditModal(task)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openEditModal(task);
+                      }}
                       className="p-1.5 bg-white hover:bg-slate-200 text-slate-700 rounded-xl border border-slate-200 transition-colors cursor-pointer shrink-0"
                       title="Editar detalles de la tarea"
                     >
@@ -1936,7 +2514,10 @@ export const TasksView: React.FC = () => {
                     {/* Delete button */}
                     <button
                       type="button"
-                      onClick={() => setTaskToDelete(task)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setTaskToDelete(task);
+                      }}
                       className="p-1.5 bg-white hover:bg-rose-50 text-slate-400 hover:text-rose-600 rounded-xl border border-slate-200 hover:border-rose-200 transition-colors cursor-pointer shrink-0"
                       title="Eliminar tarea"
                     >
@@ -1944,40 +2525,50 @@ export const TasksView: React.FC = () => {
                     </button>
                   </div>
 
-                  {/* Main Action buttons based on status */}
+                  {/* Main Action buttons based on strict status state machine */}
                   <div className="flex items-center gap-1.5 flex-wrap w-full sm:w-auto sm:justify-end min-w-0">
                     {task.status === 'pendiente' && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => handleStartTask(task)}
-                          className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold shadow-sm transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
-                          title="Iniciar tarea"
-                        >
-                          <Play className="w-3 h-3 fill-current shrink-0" />
-                          <span>Iniciar</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleOpenCompleteModal(task)}
-                          className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-semibold shadow-sm transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
-                          title="Cerrar tarea directamente al 100%"
-                        >
-                          <Check className="w-3.5 h-3.5 stroke-[3] shrink-0" />
-                          <span>Cerrar</span>
-                        </button>
-                      </>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleStartTask(task);
+                        }}
+                        className="inline-flex items-center justify-center gap-1 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold shadow-sm transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
+                        title="Iniciar tarea"
+                      >
+                        <Play className="w-3 h-3 fill-current shrink-0" />
+                        <span>Iniciar</span>
+                      </button>
                     )}
 
                     {task.status === 'en_progreso' && (
                       <button
                         type="button"
-                        onClick={() => handleOpenCompleteModal(task)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleOpenCompleteModal(task);
+                        }}
                         className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-sm transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
                         title="Terminar y cerrar tarea al 100%"
                       >
                         <Check className="w-3.5 h-3.5 stroke-[3] shrink-0" />
-                        <span>Cerrar Tarea</span>
+                        <span>Cerrar</span>
+                      </button>
+                    )}
+
+                    {(task.status === 'pendiente' || task.status === 'en_progreso') && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleOpenPostponeModal(task);
+                        }}
+                        className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
+                        title="Posponer fecha límite"
+                      >
+                        <CalendarClock className="w-3.5 h-3.5 shrink-0" />
+                        <span>Posponer fecha</span>
                       </button>
                     )}
 
@@ -1989,8 +2580,11 @@ export const TasksView: React.FC = () => {
                         </span>
                         <button
                           type="button"
-                          onClick={() => handleReopenTask(task)}
-                          className="inline-flex items-center gap-1 px-2 py-1 bg-slate-200 hover:bg-slate-300 text-slate-800 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleReopenTask(task);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-800 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0"
                           title="Reabrir tarea"
                         >
                           <RotateCcw className="w-3 h-3 shrink-0" />
@@ -2798,7 +3392,114 @@ export const TasksView: React.FC = () => {
       )}
 
       {/* ========================================================================= */}
-      {/* MODAL: SEGUIMIENTO, RESUMEN DE AVANCES Y CIERRE DE TAREA */}
+      {/* MODAL: POSPONER FECHA LÍMITE */}
+      {/* ========================================================================= */}
+      {postponingTask && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto animate-fade-in">
+          <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full overflow-hidden border border-slate-200">
+            <div className="px-5 py-4 bg-amber-600 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 bg-amber-700 rounded-xl">
+                  <CalendarClock className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold">Posponer Fecha Límite</h2>
+                  <p className="text-[11px] text-amber-100 truncate max-w-[230px]">
+                    {postponingTask.title}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPostponingTask(null)}
+                className="p-1.5 text-amber-100 hover:text-white rounded-lg hover:bg-amber-700 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmPostpone} className="p-5 space-y-4">
+              {postponeError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold rounded-xl flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{postponeError}</span>
+                </div>
+              )}
+
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-600 space-y-1">
+                <div>
+                  <span className="font-semibold text-slate-800">Fecha límite actual:</span>{' '}
+                  {postponingTask.dueDate ? formatDisplayDate(postponingTask.dueDate) : 'Sin fecha'}
+                  {postponingTask.dueTime ? ` • ${formatDisplayTime(postponingTask.dueTime)}` : ''}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                    Nueva Fecha <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="date"
+                    value={postponeDueDate}
+                    onChange={(e) => {
+                      setPostponeDueDate(e.target.value);
+                      setPostponeError('');
+                    }}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                    Nueva Hora (Opcional)
+                  </label>
+                  <input
+                    type="time"
+                    value={postponeDueTime}
+                    onChange={(e) => setPostponeDueTime(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                  Motivo de la Reprogramación
+                </label>
+                <textarea
+                  rows={2}
+                  value={postponeReason}
+                  onChange={(e) => setPostponeReason(e.target.value)}
+                  placeholder="Ej: En espera de repuesto, prioridad en habitación ocupada..."
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                />
+              </div>
+
+              <div className="pt-2 border-t border-slate-100 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPostponingTask(null)}
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingPostpone}
+                  className="px-5 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-xl shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  {isSavingPostpone ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CalendarClock className="w-3.5 h-3.5" />}
+                  <span>Guardar Nueva Fecha</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL: DETALLE DE TAREA (ESTRICTAMENTE SOLO LECTURA + AUDITORÍA) */}
       {/* ========================================================================= */}
       {activeTask && (
         <div className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in">
@@ -2807,12 +3508,12 @@ export const TasksView: React.FC = () => {
             <div className="px-4 sm:px-5 py-3.5 sm:py-4 bg-slate-900 text-white flex items-center justify-between gap-2 flex-wrap shrink-0">
               <div className="flex items-center space-x-3 min-w-0 pr-2 flex-1">
                 <div className="p-2.5 bg-blue-500/20 text-blue-400 rounded-2xl shrink-0">
-                  <ListTodo className="w-5 h-5" />
+                  <Eye className="w-5 h-5" />
                 </div>
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                      Gestión de Tarea
+                      Detalle de Tarea (Solo Lectura)
                     </span>
                     <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-blue-600 text-white shadow-2xs">
                       Tarea #{taskOrderMap.get(activeTask.id) || 1}
@@ -2849,89 +3550,26 @@ export const TasksView: React.FC = () => {
 
                 <button
                   type="button"
-                  onClick={() => {
-                    setActiveTaskId(null);
-                    setProgressText('');
-                    setProgressPhotos([]);
-                  }}
+                  onClick={() => setActiveTaskId(null)}
                   className="p-2 text-slate-400 hover:text-white rounded-xl hover:bg-slate-800 transition-colors shrink-0 cursor-pointer"
+                  aria-label="Cerrar detalle"
                 >
                   <X className="w-5 h-5" />
                 </button>
               </div>
             </div>
 
-            {/* Scrollable Content Body */}
+            {/* Scrollable Read-Only Content Body */}
             <div className="p-5 overflow-y-auto flex-1 space-y-4 bg-slate-50/50">
-              {/* Banner Oficial Descargar Reporte en PDF */}
-              <div className="bg-gradient-to-r from-slate-900 via-blue-950 to-slate-900 text-white p-3.5 rounded-2xl border border-blue-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-md">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="p-2.5 bg-rose-500/20 text-rose-400 rounded-xl shrink-0 border border-rose-500/30">
-                    <FileDown className="w-5 h-5" />
-                  </div>
-                  <div className="min-w-0">
-                    <p className="text-xs font-bold text-white flex items-center gap-1.5 flex-wrap">
-                      <span>Reporte Oficial en PDF de la Tarea</span>
-                      {Array.isArray(activeTask.checklist) && activeTask.checklist.length > 0 && (
-                        <span className="text-[10px] bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 px-1.5 py-0.2 rounded font-semibold">
-                          Procedimiento Incluido
-                        </span>
-                      )}
-                    </p>
-                    <p className="text-[11px] text-slate-300 mt-0.5 truncate">
-                      Descarga el reporte técnico tal cual como se realizó: pasos, bitácora y registro fotográfico.
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => handleDownloadTaskPdf(activeTask)}
-                  disabled={downloadingTaskId === activeTask.id}
-                  className="w-full sm:w-auto justify-center px-3.5 py-2 bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs rounded-xl shadow-md transition-all active:scale-95 cursor-pointer flex items-center gap-1.5 shrink-0 disabled:opacity-50"
-                >
-                  {downloadingTaskId === activeTask.id ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Generando...</span>
-                    </>
-                  ) : (
-                    <>
-                      <FileDown className="w-3.5 h-3.5" />
-                      <span>Descargar PDF</span>
-                    </>
-                  )}
-                </button>
-              </div>
-              {/* Task Overview Card (Complete Task Information) */}
+              {/* Task Overview Card (Strictly Read-Only Information) */}
               <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs space-y-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
                     Información Completa de la Tarea
                   </span>
-                  <div className="flex items-center gap-1.5">
-                    {activeTask.status === 'pendiente' && (
-                      <button
-                        type="button"
-                        onClick={() => handleStartTask(activeTask)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold cursor-pointer"
-                      >
-                        <Play className="w-3 h-3 fill-current" />
-                        <span>Iniciar Tarea</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const t = activeTask;
-                        setActiveTaskId(null);
-                        openEditModal(t);
-                      }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 text-[11px] font-bold cursor-pointer"
-                    >
-                      <Edit2 className="w-3 h-3" />
-                      <span>Editar</span>
-                    </button>
-                  </div>
+                  <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-600">
+                    Vista de Solo Lectura
+                  </span>
                 </div>
 
                 {activeTask.description && (
@@ -3002,6 +3640,23 @@ export const TasksView: React.FC = () => {
                       {formatTaskDateTimeReadable(activeTask.createdAt) || 'Registrada'}
                     </span>
                   </div>
+                  {activeTask.startedAt && (
+                    <div className="p-2.5 bg-blue-50/70 rounded-xl border border-blue-200">
+                      <span className="text-[10px] uppercase font-bold text-blue-700 block">Iniciada</span>
+                      <span className="font-semibold text-blue-950 block mt-0.5 tabular-nums leading-snug">
+                        {formatTaskDateTimeReadable(activeTask.startedAt) || activeTask.startedAt}
+                      </span>
+                    </div>
+                  )}
+                  {activeTask.reopenedAt && (
+                    <div className="p-2.5 bg-indigo-50 rounded-xl border border-indigo-200">
+                      <span className="text-[10px] uppercase font-bold text-indigo-700 block">Última Reapertura</span>
+                      <span className="font-semibold text-indigo-950 block mt-0.5 tabular-nums leading-snug">
+                        {formatTaskDateTimeReadable(activeTask.reopenedAt) || activeTask.reopenedAt}
+                        {activeTask.reopenedBy ? ` • ${activeTask.reopenedBy}` : ''}
+                      </span>
+                    </div>
+                  )}
                   {activeTask.status === 'completada' && (
                     <div className="p-2.5 bg-emerald-50 rounded-xl border border-emerald-200 col-span-2 sm:col-span-2">
                       <span className="text-[10px] uppercase font-extrabold text-emerald-700 block">
@@ -3041,13 +3696,13 @@ export const TasksView: React.FC = () => {
                 )}
               </div>
 
-              {/* Checklist Interactivo */}
+              {/* Checklist (Strictly Read-Only Display without Checkboxes) */}
               {activeTask.checklist && activeTask.checklist.length > 0 && (
                 <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs space-y-2.5">
                   <div className="flex items-center justify-between text-xs font-bold text-slate-800">
                     <span className="flex items-center gap-1.5">
-                      <CheckSquare className="w-4 h-4 text-emerald-600" />
-                      <span>Pasos a Realizar ({activeTask.checklist.filter(c => c.completed).length}/{activeTask.checklist.length})</span>
+                      <ListTodo className="w-4 h-4 text-emerald-600" />
+                      <span>Pasos del Procedimiento ({activeTask.checklist.filter(c => c.completed).length}/{activeTask.checklist.length})</span>
                     </span>
                     <span className="text-emerald-700">
                       {Math.round((activeTask.checklist.filter(c => c.completed).length / activeTask.checklist.length) * 100)}%
@@ -3062,76 +3717,41 @@ export const TasksView: React.FC = () => {
                   </div>
 
                   <div className="space-y-1.5 pt-1">
-                    {activeTask.checklist.map(item => (
-                      <label 
+                    {activeTask.checklist.map((item, idx) => (
+                      <div 
                         key={item.id}
-                        className={`flex items-start gap-2.5 p-2 rounded-xl text-xs cursor-pointer border transition-colors ${
+                        className={`flex items-start gap-2.5 p-2 rounded-xl text-xs border ${
                           item.completed 
-                            ? 'bg-emerald-50/70 border-emerald-200 text-slate-500 line-through'
-                            : 'bg-slate-50 hover:bg-white border-slate-200 text-slate-800'
+                            ? 'bg-emerald-50/70 border-emerald-200 text-slate-600'
+                            : 'bg-slate-50 border-slate-200 text-slate-800'
                         }`}
                       >
-                        <input
-                          type="checkbox"
-                          checked={item.completed}
-                          onChange={() => toggleTaskChecklistItem(activeTask.id, item.id)}
-                          className="mt-0.5 rounded text-emerald-600 focus:ring-emerald-500 cursor-pointer w-4 h-4 shrink-0"
-                        />
-                        <span className="leading-snug select-none">{item.text}</span>
-                      </label>
+                        {item.completed ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                        ) : (
+                          <span className="w-4 h-4 rounded-full bg-slate-200 text-slate-700 font-bold text-[10px] flex items-center justify-center shrink-0 mt-0.5">
+                            {idx + 1}
+                          </span>
+                        )}
+                        <span className={`leading-snug ${item.completed ? 'line-through' : ''}`}>{item.text}</span>
+                      </div>
                     ))}
                   </div>
                 </div>
               )}
 
-              {/* Acceso para Cerrar/Terminar Tarea cuando esté lista al 100% */}
-              {activeTask.status !== 'completada' ? (
-                <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 flex flex-col sm:flex-row items-center justify-between gap-3 shadow-2xs">
-                  <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-sm">
-                      <Check className="w-5 h-5 stroke-[3]" />
-                    </div>
-                    <div>
-                      <h4 className="text-xs font-bold text-emerald-950 uppercase tracking-wider">
-                        ¿Tarea finalizada al 100%?
-                      </h4>
-                      <p className="text-xs text-emerald-800 mt-0.5">
-                        Si ya terminaste todo el trabajo, cierra la tarea y sube la foto de resultado.
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      handleOpenCompleteModal(activeTask);
-                    }}
-                    className="w-full sm:w-auto px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-md transition-all active:scale-95 flex items-center justify-center gap-2 shrink-0 cursor-pointer"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>Cerrar Tarea (100% OK)</span>
-                  </button>
-                </div>
-              ) : (
+              {/* Read-Only Completion Summary when Completed */}
+              {activeTask.status === 'completada' && (
                 <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 space-y-3">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-2 text-emerald-900 font-bold text-xs">
-                        <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-                        <span>Tarea Finalizada y Cerrada con Éxito (100% OK)</span>
-                      </div>
-                      <p className="text-[11px] font-semibold text-emerald-800 pl-7 tabular-nums">
-                        Completada el {formatTaskDateTimeReadable(activeTask.completedAt || activeTask.updatedAt) || 'Registrada'}
-                        {activeTask.completedBy ? ` • Responsable: ${activeTask.completedBy}` : ''}
-                      </p>
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2 text-emerald-900 font-bold text-xs">
+                      <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                      <span>Tarea Finalizada y Cerrada (100% OK)</span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => handleReopenTask(activeTask)}
-                      className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-emerald-300 text-emerald-800 text-[11px] font-semibold rounded-lg flex items-center gap-1 cursor-pointer transition-colors shrink-0"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                      <span>Reabrir</span>
-                    </button>
+                    <p className="text-[11px] font-semibold text-emerald-800 pl-7 tabular-nums">
+                      Completada el {formatTaskDateTimeReadable(activeTask.completedAt || activeTask.updatedAt) || 'Registrada'}
+                      {activeTask.completedBy ? ` • Responsable: ${activeTask.completedBy}` : ''}
+                    </p>
                   </div>
                   {activeTask.completionNotes && (
                     <p className="text-xs text-emerald-900/90 whitespace-pre-line bg-white/70 p-2.5 rounded-xl border border-emerald-100">
@@ -3158,114 +3778,23 @@ export const TasksView: React.FC = () => {
                 </div>
               )}
 
-              {/* Formulario para ir Resumiendo Avances y Cargar Fotos */}
+              {/* Read-Only Comments / Progress Notes */}
               <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs space-y-3">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center gap-1.5">
-                    <Sparkles className="w-4 h-4 text-blue-600" />
-                    <span>Registrar Avance / Novedad de Trabajo</span>
-                  </label>
-                  <span className="text-[10px] text-slate-400 font-medium">
-                    Visible en tiempo real
-                  </span>
-                </div>
-
-                <textarea
-                  rows={2}
-                  value={progressText}
-                  onChange={(e) => setProgressText(e.target.value)}
-                  placeholder="Escribe el resumen de lo que vas haciendo en la tarea (ej: se colocaron las primeras baldas, se lijó la zona, piezas listas)..."
-                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all placeholder:text-slate-400"
-                />
-
-                {/* Previsualización de Fotos de Avance listas para registrar */}
-                {progressPhotos.length > 0 && (
-                  <div>
-                    <span className="text-[11px] font-semibold text-slate-600 block mb-1">
-                      Fotos de avance listas para adjuntar ({progressPhotos.length}):
-                    </span>
-                    <div className="flex items-center gap-2 overflow-x-auto py-1">
-                      {progressPhotos.map((photo, pIdx) => (
-                        <div key={pIdx} className="relative w-16 h-16 rounded-xl overflow-hidden border border-slate-200 shrink-0 group shadow-2xs">
-                          <img src={photo} alt={`Avance ${pIdx + 1}`} className="w-full h-full object-cover" />
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveProgressPhoto(pIdx)}
-                            className="absolute top-1 right-1 p-1 bg-rose-600 hover:bg-rose-700 text-white rounded-full shadow-sm cursor-pointer"
-                          >
-                            <X className="w-3 h-3" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100 flex-wrap">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <button
-                      type="button"
-                      onClick={() => progressCameraInputRef.current?.click()}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-2xs transition-all active:scale-95 cursor-pointer"
-                    >
-                      <Camera className="w-3.5 h-3.5 shrink-0" />
-                      <span>Cámara Directa</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => progressFileInputRef.current?.click()}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition-all active:scale-95 cursor-pointer"
-                    >
-                      <ImageIcon className="w-3.5 h-3.5 text-blue-600" />
-                      <span>{progressPhotos.length > 0 ? `Galería (${progressPhotos.length})` : 'Galería'}</span>
-                    </button>
-                  </div>
-                  <input
-                    type="file"
-                    ref={progressCameraInputRef}
-                    onChange={handleAddProgressPhotos}
-                    accept="image/*"
-                    capture="environment"
-                    className="hidden"
-                  />
-                  <input
-                    type="file"
-                    ref={progressFileInputRef}
-                    onChange={handleAddProgressPhotos}
-                    accept="image/*"
-                    multiple
-                    className="hidden"
-                  />
-
-                  <button
-                    type="button"
-                    onClick={handleSaveProgress}
-                    disabled={!progressText.trim() && progressPhotos.length === 0}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-xl text-xs font-bold shadow-sm transition-all active:scale-95 cursor-pointer"
-                  >
-                    <Send className="w-3.5 h-3.5" />
-                    <span>Registrar Avance</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Bitácora / Línea de Tiempo de Avances Registrados */}
-              <div className="space-y-3">
                 <div className="flex items-center justify-between text-xs font-bold text-slate-800">
                   <span className="flex items-center gap-1.5">
-                    <Clock className="w-4 h-4 text-slate-400" />
-                    <span>Historial y Resumen de Avances ({activeTask.comments?.length || 0})</span>
+                    <MessageSquare className="w-4 h-4 text-slate-400" />
+                    <span>Notas y Registros ({activeTask.comments?.length || 0})</span>
                   </span>
                 </div>
 
                 {(!activeTask.comments || activeTask.comments.length === 0) ? (
-                  <div className="text-center py-8 bg-white rounded-2xl border border-dashed border-slate-200 text-xs text-slate-400">
-                    Aún no se han registrado resúmenes de avance en esta tarea. Usa el cuadro superior para agregar lo que vas haciendo y fotos del progreso.
+                  <div className="text-center py-4 bg-slate-50 rounded-xl border border-dashed border-slate-200 text-xs text-slate-400">
+                    Sin notas o comentarios adicionales registrados.
                   </div>
                 ) : (
-                  <div className="space-y-3 max-h-72 overflow-y-auto pr-1">
+                  <div className="space-y-3 max-h-60 overflow-y-auto pr-1">
                     {[...(activeTask.comments || [])].reverse().map((comment) => (
-                      <div key={comment.id} className="p-3.5 bg-white rounded-2xl border border-slate-200/90 shadow-2xs space-y-2">
+                      <div key={comment.id} className="p-3 bg-slate-50 rounded-2xl border border-slate-200/90 space-y-2">
                         <div className="flex items-center justify-between text-xs">
                           <div className="flex items-center gap-2">
                             <div className="w-6 h-6 rounded-full bg-blue-600 text-white flex items-center justify-center text-[10px] font-bold shrink-0">
@@ -3273,7 +3802,7 @@ export const TasksView: React.FC = () => {
                             </div>
                             <span className="font-bold text-slate-900">{comment.userName}</span>
                             {comment.userRole && (
-                              <span className="text-[10px] bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded font-medium">
+                              <span className="text-[10px] bg-white border border-slate-200 text-slate-600 px-1.5 py-0.5 rounded font-medium">
                                 {comment.userRole}
                               </span>
                             )}
@@ -3289,7 +3818,6 @@ export const TasksView: React.FC = () => {
                           </p>
                         )}
 
-                        {/* Fotos adjuntas a este avance */}
                         {comment.photos && comment.photos.length > 0 && (
                           <div className="flex items-center gap-2 overflow-x-auto pl-8 pt-1">
                             {comment.photos.map((photo, pIdx) => (
@@ -3312,6 +3840,56 @@ export const TasksView: React.FC = () => {
                   </div>
                 )}
               </div>
+
+              {/* Chronological Audit Trail (PostgreSQL task_audit_logs) */}
+              <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs space-y-3">
+                <div className="flex items-center justify-between text-xs font-bold text-slate-800">
+                  <span className="flex items-center gap-1.5">
+                    <History className="w-4 h-4 text-indigo-600" />
+                    <span>Auditoría de Cambios ({activeTaskAuditLogs.length})</span>
+                  </span>
+                  {isLoadingAuditLogs && <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />}
+                </div>
+
+                {activeTaskAuditLogs.length === 0 ? (
+                  <div className="text-center py-4 bg-slate-50 rounded-xl border border-dashed border-slate-200 text-xs text-slate-400">
+                    {isLoadingAuditLogs ? 'Cargando trazabilidad...' : 'No hay eventos de auditoría registrados aún.'}
+                  </div>
+                ) : (
+                  <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                    {activeTaskAuditLogs.map((log) => (
+                      <div key={String(log.id)} className="p-2.5 bg-slate-50 rounded-xl border border-slate-200 text-xs flex items-start justify-between gap-3">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-900 font-bold uppercase text-[10px]">
+                              {log.action.replace('_', ' ')}
+                            </span>
+                            <span className="font-bold text-slate-800">{log.userName || 'Sistema'}</span>
+                          </div>
+                          {log.details?.previousDueDate && log.details?.newDueDate && (
+                            <p className="text-[11px] text-slate-600">
+                              Fecha límite: {log.details.previousDueDate} → <strong>{log.details.newDueDate}</strong>
+                            </p>
+                          )}
+                          {log.details?.reason && (
+                            <p className="text-[11px] text-slate-500 italic">
+                              Motivo: {log.details.reason}
+                            </p>
+                          )}
+                          {log.details?.completionNotes && (
+                            <p className="text-[11px] text-emerald-800 line-clamp-2">
+                              Cierre: {log.details.completionNotes}
+                            </p>
+                          )}
+                        </div>
+                        <span className="text-[10px] text-slate-400 whitespace-nowrap shrink-0 tabular-nums">
+                          {formatTaskDateTimeReadable(log.createdAt) || log.createdAt}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Modal Footer */}
@@ -3321,11 +3899,7 @@ export const TasksView: React.FC = () => {
               </span>
               <button
                 type="button"
-                onClick={() => {
-                  setActiveTaskId(null);
-                  setProgressText('');
-                  setProgressPhotos([]);
-                }}
+                onClick={() => setActiveTaskId(null)}
                 className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl transition-colors cursor-pointer"
               >
                 Cerrar Ventana

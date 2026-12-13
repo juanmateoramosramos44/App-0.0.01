@@ -464,54 +464,12 @@ export function getQueuedNotifications(): AppNotification[] {
   if (typeof window === 'undefined') return [];
   try {
     const raw = localStorage.getItem(IN_APP_NOTIFICATIONS_STORAGE_KEY);
-    if (!raw) return getInitialDefaultNotifications();
+    if (!raw) return [];
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-    return getInitialDefaultNotifications();
+    return Array.isArray(parsed) ? parsed : [];
   } catch {
-    return getInitialDefaultNotifications();
+    return [];
   }
-}
-
-function getInitialDefaultNotifications(): AppNotification[] {
-  const initial: AppNotification[] = [
-    {
-      id: 'notif-initial-01',
-      title: '📋 Tarea Asignada: Purga y desinfección de ACS',
-      body: 'Se te ha asignado la tarea urgente #2 en Sala de Calderas.',
-      category: 'tareas',
-      timestamp: new Date(Date.now() - 35 * 60000).toISOString(),
-      read: false,
-      priority: 'urgente',
-      relatedId: 'tsk-002',
-      targetUserName: 'Carlos Gómez'
-    },
-    {
-      id: 'notif-initial-02',
-      title: '🛎️ Nueva Solicitud: Cambio de cerradura suite 501',
-      body: 'Recepción reporta requerimiento urgente en Piso 5 Suite.',
-      category: 'solicitudes',
-      timestamp: new Date(Date.now() - 120 * 60000).toISOString(),
-      read: false,
-      priority: 'alta',
-      relatedId: 'req-2'
-    },
-    {
-      id: 'notif-initial-03',
-      title: '🔄 Ronda Técnica Sincronizada',
-      body: '98 rondas técnicas cargadas y consolidadas en PostgreSQL.',
-      category: 'rondas',
-      timestamp: new Date(Date.now() - 240 * 60000).toISOString(),
-      read: true,
-      priority: 'normal'
-    }
-  ];
-  try {
-    if (typeof window !== 'undefined') {
-      localStorage.setItem(IN_APP_NOTIFICATIONS_STORAGE_KEY, JSON.stringify(initial));
-    }
-  } catch {}
-  return initial;
 }
 
 export function saveQueuedNotifications(list: AppNotification[]) {

@@ -2169,7 +2169,7 @@ export async function openDocumentInComputerExcel(doc: UploadedDocument): Promis
     try {
       const targetEndpoint = isSpreadsheet
         ? `/api/uploaded-documents/${encodeURIComponent(doc.id)}/download`
-        : `/api/files/${encodeURIComponent(doc.id)}/content?download=1`;
+        : `/api/files/${encodeURIComponent(doc.storedFileId || doc.id)}/view?download=1`;
       const res = await fetch(targetEndpoint, { cache: 'default' });
       if (res.ok) {
         const blob = await res.blob();

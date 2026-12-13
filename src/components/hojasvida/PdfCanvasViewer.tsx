@@ -9,20 +9,23 @@ import {
   Maximize,
   Loader2,
   AlertCircle,
-  FileText
+  FileText,
+  Upload
 } from 'lucide-react';
-import { getCachedDocumentBinary, loadDocumentBinary } from '../../utils/documentBinaryCache';
+import { getCachedDocumentBinary, loadDocumentBinaryDetailed } from '../../utils/documentBinaryCache';
 
 // Local bundled Vite worker (zero external CDNs)
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 interface PdfCanvasViewerProps {
   docId?: string;
+  storedFileId?: string;
   updatedAt?: string;
   rawBase64?: string;
   viewUrl?: string;
   fileName: string;
   isFullscreen?: boolean;
+  onReplaceMissingFile?: (file: File) => Promise<void> | void;
 }
 
 interface PdfPageCanvasProps {
@@ -184,14 +187,17 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
 
 export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   docId,
+  storedFileId,
   updatedAt,
   rawBase64,
   viewUrl,
   fileName,
-  isFullscreen = false
+  isFullscreen = false,
+  onReplaceMissingFile
 }) => {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const pageElementsRef = useRef<Map<number, HTMLDivElement>>(new Map());
+  const replaceInputRef = useRef<HTMLInputElement | null>(null);
   const hasSyncCache = Boolean(getCachedDocumentBinary(docId, updatedAt) || rawBase64);
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
@@ -201,6 +207,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const [containerWidth, setContainerWidth] = useState<number>(820);
   const [isLoading, setIsLoading] = useState<boolean>(!hasSyncCache);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [isMissingInServer, setIsMissingInServer] = useState<boolean>(false);
+  const [isReplacing, setIsReplacing] = useState<boolean>(false);
 
   const registerPageEl = useCallback((pageNum: number, el: HTMLDivElement | null) => {
     if (el) {
@@ -235,32 +243,49 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     const cachedImmediate = getCachedDocumentBinary(docId, updatedAt);
     setIsLoading(!cachedImmediate && !rawBase64);
     setLoadError(null);
+    setIsMissingInServer(false);
     setPdfDoc(null);
     setNumPages(0);
     setCurrentPage(1);
 
     const loadPdf = async () => {
       try {
-        const loaded = cachedImmediate
-          ? cachedImmediate
-          : await loadDocumentBinary({
-              id: docId || '',
-              name: fileName,
-              mimeType: 'application/pdf',
-              rawBase64,
-              updatedAt,
-              viewUrl
-            });
+        let bufferToRender: ArrayBuffer | null = cachedImmediate ? cachedImmediate.buffer : null;
+        if (!bufferToRender) {
+          const loadResult = await loadDocumentBinaryDetailed({
+            id: docId || '',
+            storedFileId,
+            name: fileName,
+            mimeType: 'application/pdf',
+            rawBase64,
+            updatedAt,
+            viewUrl
+          });
+          if (cancelled) return;
+          if (loadResult.status === 'missing') {
+            setIsMissingInServer(true);
+            setLoadError('Archivo no encontrado en el servidor');
+            setIsLoading(false);
+            return;
+          }
+          if (loadResult.status === 'error' || loadResult.data.buffer.byteLength === 0) {
+            setLoadError(loadResult.status === 'error' ? loadResult.message : 'Documento PDF vacío o dañado.');
+            setIsLoading(false);
+            return;
+          }
+          bufferToRender = loadResult.data.buffer;
+        }
 
         if (cancelled) return;
-        if (!loaded || loaded.buffer.byteLength === 0) {
-          setLoadError('Documento PDF no disponible en el servidor.');
+        if (!bufferToRender || bufferToRender.byteLength === 0) {
+          setIsMissingInServer(true);
+          setLoadError('Archivo no encontrado en el servidor');
           setIsLoading(false);
           return;
         }
 
         // Pass a fresh slice so pdf.js worker transfer never detaches the cached Map ArrayBuffer
-        const workerCopy = new Uint8Array(loaded.buffer.slice(0));
+        const workerCopy = new Uint8Array(bufferToRender.slice(0));
         loadingTask = pdfjsLib.getDocument({
           data: workerCopy,
           disableAutoFetch: false,
@@ -303,7 +328,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         } catch {}
       }
     };
-  }, [docId, updatedAt, rawBase64, viewUrl, fileName]);
+  }, [docId, storedFileId, updatedAt, rawBase64, viewUrl, fileName]);
 
   const scrollToPage = useCallback((targetPage: number) => {
     const clamped = Math.max(1, Math.min(numPages || 1, targetPage));
@@ -395,13 +420,45 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             <span>Abriendo "{fileName}"...</span>
           </div>
         ) : loadError && !pdfDoc ? (
-          <div className="h-full min-h-[240px] flex flex-col items-center justify-center gap-2 text-center p-6">
-            <AlertCircle className="w-6 h-6 text-rose-500" />
+          <div className="h-full min-h-[260px] flex flex-col items-center justify-center gap-3 text-center p-6">
+            <div className="w-12 h-12 rounded-2xl bg-rose-50 border border-rose-200 flex items-center justify-center">
+              <AlertCircle className="w-6 h-6 text-rose-500" />
+            </div>
             <p className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
               <FileText className="w-4 h-4 text-rose-600" />
               <span>{fileName}</span>
             </p>
-            <p className="text-xs text-slate-500">{loadError}</p>
+            <p className="text-xs font-semibold text-rose-700">{loadError}</p>
+            {isMissingInServer && onReplaceMissingFile && (
+              <div className="pt-1">
+                <input
+                  ref={replaceInputRef}
+                  type="file"
+                  accept="application/pdf,.pdf"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!f) return;
+                    setIsReplacing(true);
+                    try {
+                      await onReplaceMissingFile(f);
+                    } finally {
+                      setIsReplacing(false);
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={isReplacing}
+                  onClick={() => replaceInputRef.current?.click()}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold shadow-sm cursor-pointer transition-colors"
+                >
+                  {isReplacing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                  <span>{isReplacing ? 'Subiendo reemplazo...' : 'Reemplazar archivo'}</span>
+                </button>
+              </div>
+            )}
           </div>
         ) : pdfDoc ? (
           Array.from({ length: numPages }, (_, idx) => idx + 1).map((pageNum) => (

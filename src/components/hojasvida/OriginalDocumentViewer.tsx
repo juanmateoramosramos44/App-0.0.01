@@ -73,6 +73,7 @@ import {
   getCachedDocumentBinary,
   setCachedDocumentBinary,
   loadDocumentBinary,
+  loadDocumentBinaryDetailed,
   invalidateCachedDocumentBinary
 } from '../../utils/documentBinaryCache';
 import { PdfCanvasViewer } from './PdfCanvasViewer';
@@ -575,6 +576,9 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   const pinchStartDistRef = useRef<number | null>(null);
   const pinchStartZoomRef = useRef<number>(1);
   const [printPayload, setPrintPayload] = useState<PrintPayload | null>(null);
+  const [missingBinaryError, setMissingBinaryError] = useState<string | null>(null);
+  const [isReplacingBinary, setIsReplacingBinary] = useState<boolean>(false);
+  const replaceBinaryInputRef = useRef<HTMLInputElement | null>(null);
 
   // Windows Explorer state: 8 visual modes, Sort (10+ criteria + native insertion), Group By, Details & Preview panes
   const [winViewMode, setWinViewMode] = useState<WindowsViewMode>(() => {
@@ -1432,6 +1436,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     setSvgSanitizedHtml('');
     setTextPreviewContent('');
     setIsDecodingPreview(false);
+    setMissingBinaryError(null);
     setMediaZoom(1);
     setMediaRotation(0);
 
@@ -1445,8 +1450,16 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     const ext = (currentDoc.originalExtension || currentDoc.name.split('.').pop() || '').toLowerCase();
 
     const loadArrayBuffer = async (): Promise<ArrayBuffer | null> => {
-      const loaded = await loadDocumentBinary(currentDoc);
-      return loaded ? loaded.buffer.slice(0) : null;
+      const res = await loadDocumentBinaryDetailed(currentDoc);
+      if (res.status === 'missing') {
+        if (!cancelled) setMissingBinaryError('Archivo no encontrado en el servidor');
+        return null;
+      }
+      if (res.status === 'error') {
+        if (!cancelled) setMissingBinaryError(res.message || 'No se pudo cargar el archivo desde el servidor.');
+        return null;
+      }
+      return res.data.buffer.slice(0);
     };
 
     if (currentVisualType === 'word') {
@@ -1678,6 +1691,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       return;
     }
 
+    setMissingBinaryError(null);
     const syncCached = getCachedDocumentBinary(currentDoc.id, currentDoc.updatedAt);
     if (syncCached) {
       const mime = syncCached.mimeType || currentDoc.mimeType || inferMimeFromFile(currentDoc.name);
@@ -1689,10 +1703,20 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     }
 
     void (async () => {
-      const loaded = await loadDocumentBinary(currentDoc);
-      if (cancelled || !loaded) return;
-      const mime = loaded.mimeType || currentDoc.mimeType || inferMimeFromFile(currentDoc.name);
-      createdUrl = URL.createObjectURL(new Blob([loaded.buffer], { type: mime }));
+      const loadRes = await loadDocumentBinaryDetailed(currentDoc);
+      if (cancelled) return;
+      if (loadRes.status === 'missing') {
+        setMediaPreviewState(null);
+        setMissingBinaryError('Archivo no encontrado en el servidor');
+        return;
+      }
+      if (loadRes.status === 'error') {
+        setMediaPreviewState(null);
+        setMissingBinaryError(loadRes.message || 'No se pudo cargar el archivo.');
+        return;
+      }
+      const mime = loadRes.data.mimeType || currentDoc.mimeType || inferMimeFromFile(currentDoc.name);
+      createdUrl = URL.createObjectURL(new Blob([loadRes.data.buffer], { type: mime }));
       if (!cancelled) {
         setMediaPreviewState({ docId: currentDoc.id, updatedAt: currentDoc.updatedAt, url: createdUrl });
       } else {
@@ -1707,7 +1731,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         URL.revokeObjectURL(createdUrl);
       }
     };
-  }, [currentDoc?.id, currentDoc?.updatedAt, currentDoc?.rawBase64, currentDoc?.name, currentDoc?.mimeType, currentVisualType]);
+  }, [currentDoc?.id, currentDoc?.storedFileId, currentDoc?.updatedAt, currentDoc?.rawBase64, currentDoc?.name, currentDoc?.mimeType, currentVisualType]);
 
   const previewBlobUrl =
     currentDoc &&
@@ -1719,9 +1743,59 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
 
   const inlineDocumentViewUrl = useMemo(() => {
     if (!currentDoc?.id) return null;
+    const targetId = currentDoc.storedFileId || currentDoc.id;
     const versionSuffix = currentDoc.updatedAt ? `?v=${encodeURIComponent(currentDoc.updatedAt)}` : '';
-    return `/api/files/${encodeURIComponent(currentDoc.id)}/content${versionSuffix}`;
-  }, [currentDoc?.id, currentDoc?.updatedAt]);
+    return `/api/files/${encodeURIComponent(targetId)}/view${versionSuffix}`;
+  }, [currentDoc?.id, currentDoc?.storedFileId, currentDoc?.updatedAt]);
+
+  const handleReplaceMissingBinary = useCallback(async (file: File) => {
+    if (!currentDoc?.id || !file) return;
+    setIsReplacingBinary(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('No se pudo leer el archivo seleccionado.'));
+        reader.readAsDataURL(file);
+      });
+      const ext = (file.name.split('.').pop() || currentDoc.originalExtension || '').toLowerCase();
+      const mimeType = file.type || inferMimeFromFile(file.name) || currentDoc.mimeType || 'application/octet-stream';
+      const res = await fetch(`/api/uploaded-documents/${encodeURIComponent(currentDoc.id)}/replace-binary`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rawBase64: dataUrl,
+          name: file.name || currentDoc.name,
+          mimeType,
+          originalExtension: ext,
+          sizeBytes: file.size
+        })
+      });
+      const payload = await res.json().catch(() => null);
+      if (!res.ok || !payload?.document) {
+        throw new Error(payload?.error || 'Error reemplazando el archivo en PostgreSQL');
+      }
+      invalidateCachedDocumentBinary(currentDoc.id);
+      const updatedDoc: UploadedDocument = {
+        ...currentDoc,
+        ...payload.document,
+        storedFileId: payload.storedFileId || payload.document.storedFileId,
+        rawBase64: dataUrl,
+        hasRawBinary: true
+      };
+      latestDocRef.current = updatedDoc;
+      setDraftDoc(updatedDoc);
+      setMissingBinaryError(null);
+      if (onUpdateDocument) {
+        await onUpdateDocument(updatedDoc, { silent: true, omitRawBase64: true });
+      }
+      notify('✅ Archivo reemplazado y guardado en PostgreSQL.');
+    } catch (err: any) {
+      notify(`❌ ${err?.message || 'Error reemplazando archivo.'}`);
+    } finally {
+      setIsReplacingBinary(false);
+    }
+  }, [currentDoc, onUpdateDocument, notify]);
 
   const recordEditedStyleCoord = useCallback((sheetIdx: number, r: number, c: number) => {
     if (isNaN(sheetIdx) || sheetIdx < 0 || isNaN(r) || r < 0 || isNaN(c) || c < 0) return;
@@ -3700,12 +3774,50 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
             ) : currentVisualType === 'pdf' ? (
               <PdfCanvasViewer
                 docId={currentDoc.id}
+                storedFileId={currentDoc.storedFileId}
                 updatedAt={currentDoc.updatedAt}
                 rawBase64={currentDoc.rawBase64}
                 viewUrl={inlineDocumentViewUrl || undefined}
                 fileName={currentDoc.name}
                 isFullscreen={isFullscreen}
+                onReplaceMissingFile={handleReplaceMissingBinary}
               />
+            ) : missingBinaryError ? (
+              <div
+                className={`w-full bg-slate-50 flex flex-col items-center justify-center p-6 text-center gap-3 ${
+                  isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[420px]'
+                }`}
+              >
+                <div className="w-12 h-12 rounded-2xl bg-rose-50 border border-rose-200 flex items-center justify-center">
+                  <AlertCircle className="w-6 h-6 text-rose-500" />
+                </div>
+                <div className="space-y-1 max-w-md">
+                  <h4 className="text-sm font-bold text-slate-900 break-words">{currentDoc.name}</h4>
+                  <p className="text-xs font-semibold text-rose-700">{missingBinaryError}</p>
+                  <p className="text-[11px] text-slate-500">
+                    Puedes volver a subir el archivo para restaurarlo permanentemente en PostgreSQL.
+                  </p>
+                </div>
+                <input
+                  ref={replaceBinaryInputRef}
+                  type="file"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = '';
+                    if (f) await handleReplaceMissingBinary(f);
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={isReplacingBinary}
+                  onClick={() => replaceBinaryInputRef.current?.click()}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold shadow-sm cursor-pointer transition-colors"
+                >
+                  {isReplacingBinary ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+                  <span>{isReplacingBinary ? 'Guardando reemplazo...' : 'Reemplazar archivo'}</span>
+                </button>
+              </div>
             ) : currentVisualType === 'image' ? (
               <div
                 onTouchStart={(e) => {

@@ -339,9 +339,10 @@ export function isValidRoundPhotoUrl(u?: string | null): boolean {
   if (typeof u !== 'string') return false;
   const trimmed = u.trim();
   return (
-    trimmed.length >= 25 &&
+    trimmed.length >= 12 &&
     !trimmed.includes('cached_in_db') &&
     (trimmed.startsWith('data:image/') ||
+      trimmed.startsWith('/api/files/') ||
       trimmed.startsWith('http://') ||
       trimmed.startsWith('https://') ||
       trimmed.startsWith('/assets/') ||

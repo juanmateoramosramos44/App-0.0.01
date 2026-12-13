@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useMaintenance, isUserOwnRound } from '../../context/MaintenanceContext';
 import { UpdateBell } from '../updates/UpdateBell';
 import { 
@@ -28,6 +28,8 @@ import {
   MessageSquare,
   Bell,
   BellOff,
+  BellRing,
+  Inbox,
   CheckSquare,
   Hotel,
   UserCheck,
@@ -62,7 +64,11 @@ export const Navbar: React.FC = () => {
     updateUser,
     notify,
     isSectionAllowed,
-    isAdmin
+    isAdmin,
+    persistentNotifications,
+    unreadNotificationsCount,
+    markNotificationRead,
+    markAllNotificationsRead
   } = useMaintenance();
 
   const isJuanMateoAdmin = !currentUser || 
@@ -115,6 +121,8 @@ export const Navbar: React.FC = () => {
   const [adjustDept, setAdjustDept] = useState('');
   const [adjustPhone, setAdjustPhone] = useState('');
   const [isSavingUserAdjust, setIsSavingUserAdjust] = useState(false);
+  const [isNotifInboxOpen, setIsNotifInboxOpen] = useState(false);
+  const notifInboxRef = useRef<HTMLDivElement>(null);
 
   const getInitials = (name?: string) => {
     if (!name) return 'US';
@@ -123,15 +131,69 @@ export const Navbar: React.FC = () => {
     return name.slice(0, 2).toUpperCase();
   };
 
-  // Close sidebar on ESC key
+  const formatNotifDate = (isoStr?: string) => {
+    if (!isoStr) return '';
+    try {
+      const d = new Date(isoStr);
+      if (isNaN(d.getTime())) return '';
+      return d.toLocaleString('es-CO', {
+        day: '2-digit',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+    } catch {
+      return '';
+    }
+  };
+
+  const handleOpenPersistentNotification = (item: any) => {
+    if (!item) return;
+    if (!item.isRead) {
+      void markNotificationRead(item.id);
+    }
+    setIsNotifInboxOpen(false);
+    const type = String(item.type || '');
+    const refId = String(item.referenceId || '').trim();
+    if (type.startsWith('task_')) {
+      setSelectedTab('tareas');
+      if (refId) {
+        try {
+          const url = new URL(window.location.href);
+          url.searchParams.set('tab', 'tareas');
+          url.searchParams.set('taskId', refId);
+          window.history.pushState({}, '', url.toString());
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        } catch {}
+      }
+    } else if (type.includes('round')) {
+      setSelectedTab('rondas');
+    } else if (type.includes('incident')) {
+      setSelectedTab('incidencias');
+    } else if (type.includes('request')) {
+      setSelectedTab('solicitudes');
+    }
+  };
+
+  // Close sidebar & notification inbox on ESC key or outside click
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setIsSidebarOpen(false);
+        setIsNotifInboxOpen(false);
+      }
+    };
+    const handlePointerDownOutside = (e: PointerEvent) => {
+      if (notifInboxRef.current && !notifInboxRef.current.contains(e.target as Node)) {
+        setIsNotifInboxOpen(false);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    document.addEventListener('pointerdown', handlePointerDownOutside);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('pointerdown', handlePointerDownOutside);
+    };
   }, []);
 
   // Mantener siempre visible en la barra superior el módulo activo
@@ -446,6 +508,109 @@ export const Navbar: React.FC = () => {
 
             {/* Quick Actions */}
             <div className="flex items-center space-x-2 sm:space-x-3">
+              {/* Persistent PostgreSQL Notification Inbox */}
+              <div ref={notifInboxRef} className="relative">
+                <button
+                  id="btn-notification-inbox"
+                  type="button"
+                  onClick={() => setIsNotifInboxOpen((prev) => !prev)}
+                  className={`relative p-2 rounded-xl transition-colors cursor-pointer ${
+                    isNotifInboxOpen
+                      ? 'bg-slate-800 text-white ring-1 ring-blue-500/40'
+                      : unreadNotificationsCount > 0
+                      ? 'text-amber-300 hover:text-amber-200 hover:bg-slate-800'
+                      : 'text-slate-400 hover:text-white hover:bg-white/10'
+                  }`}
+                  title="Bandeja de notificaciones"
+                  aria-label="Bandeja de notificaciones"
+                >
+                  {unreadNotificationsCount > 0 ? (
+                    <BellRing className="w-5 h-5" />
+                  ) : (
+                    <Inbox className="w-5 h-5" />
+                  )}
+                  {unreadNotificationsCount > 0 && (
+                    <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-black flex items-center justify-center border-2 border-slate-900 shadow-sm tabular-nums">
+                      {unreadNotificationsCount > 99 ? '99+' : unreadNotificationsCount}
+                    </span>
+                  )}
+                </button>
+
+                {isNotifInboxOpen && (
+                  <div className="fixed sm:absolute right-2 sm:right-0 top-16 sm:top-full sm:mt-2 w-[calc(100vw-1rem)] sm:w-96 max-w-md bg-white text-slate-900 rounded-2xl border border-slate-200 shadow-2xl z-[140] overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+                    <div className="px-4 py-3 bg-slate-900 text-white flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Bell className="w-4 h-4 text-blue-400 shrink-0" />
+                        <span className="text-xs font-bold truncate">Notificaciones ({unreadNotificationsCount} sin leer)</span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {unreadNotificationsCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void markAllNotificationsRead()}
+                            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-blue-300 transition-colors cursor-pointer"
+                          >
+                            Marcar todas leídas
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setIsNotifInboxOpen(false)}
+                          className="p-1 text-slate-400 hover:text-white rounded-lg cursor-pointer"
+                          aria-label="Cerrar notificaciones"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="max-h-[65vh] overflow-y-auto divide-y divide-slate-100">
+                      {(persistentNotifications || []).length === 0 ? (
+                        <div className="p-8 text-center text-slate-500">
+                          <BellOff className="w-8 h-8 mx-auto text-slate-300 mb-2" />
+                          <p className="text-xs font-semibold text-slate-600">No tienes notificaciones pendientes</p>
+                          <p className="text-[11px] text-slate-400 mt-0.5">
+                            Las alertas de tareas, rondas y cambios llegarán aquí en tiempo real.
+                          </p>
+                        </div>
+                      ) : (
+                        (persistentNotifications || []).map((item) => (
+                          <button
+                            key={String(item.id)}
+                            type="button"
+                            onClick={() => handleOpenPersistentNotification(item)}
+                            className={`w-full text-left px-4 py-3 flex items-start gap-3 transition-colors cursor-pointer ${
+                              item.isRead
+                                ? 'bg-white hover:bg-slate-50'
+                                : 'bg-blue-50/70 hover:bg-blue-50'
+                            }`}
+                          >
+                            <span
+                              className={`mt-1.5 w-2 h-2 rounded-full shrink-0 ${
+                                item.isRead ? 'bg-slate-300' : 'bg-blue-600'
+                              }`}
+                            />
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex items-start justify-between gap-2">
+                                <p className={`text-xs leading-snug ${item.isRead ? 'font-semibold text-slate-800' : 'font-bold text-slate-950'}`}>
+                                  {item.title}
+                                </p>
+                                <span className="text-[10px] text-slate-400 whitespace-nowrap shrink-0 tabular-nums">
+                                  {formatNotifDate(item.createdAt)}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-slate-600 leading-relaxed whitespace-pre-line break-words">
+                                {item.message || item.body}
+                              </p>
+                            </div>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <UpdateBell />
 
               {currentUser && (

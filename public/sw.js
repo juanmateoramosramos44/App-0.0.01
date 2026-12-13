@@ -1,7 +1,7 @@
 // public/sw.js
 // Service Worker para instalación PWA en Teléfono y Computador, soporte Offline y Notificaciones Push
 
-const CACHE_NAME = 'wake-maintenance-pwa-v9';
+const CACHE_NAME = 'wake-maintenance-pwa-v10';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -41,17 +41,24 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  if (event.request.method !== 'GET') return;
-
   const url = event.request.url;
 
-  // No interceptar peticiones de la API, SSE, Vite HMR o Firestore en vivo
+  // NetworkOnly estricto para /api/, SSE, Vite HMR y endpoints dinámicos (nunca usar caché)
+  if (url.includes('/api/')) {
+    if (event.request.headers.get('accept')?.includes('text/event-stream')) {
+      return;
+    }
+    event.respondWith(fetch(event.request));
+    return;
+  }
+
+  if (event.request.method !== 'GET') return;
+
   if (
-    url.includes('/api/') ||
     url.includes('firestore.googleapis.com') ||
     url.includes('googleapis.com') ||
     url.includes('/@vite/') ||
-    url.includes('?v=') && url.includes('/node_modules/')
+    (url.includes('?v=') && url.includes('/node_modules/'))
   ) {
     return;
   }
