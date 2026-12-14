@@ -1,9 +1,99 @@
-export const DEFAULT_MAX_PHOTO_BYTES = 120 * 1024; // ~120 KB (ultra ligero para carga instantánea en señal mínima)
+export const DEFAULT_MAX_PHOTO_BYTES = 260 * 1024; // Compresión equilibrada (~1280px, 0.75 calidad, <=260 KB)
+export const DEFAULT_CAPTURE_MAX_DIM = 1280;
+export const DEFAULT_CAPTURE_QUALITY = 0.75;
 
 export interface ImageCompressionOptions {
   maxDimension?: number;
   quality?: number;
   maxBytes?: number;
+}
+
+/**
+ * Genera un UUID v4 único para idempotencia estricta de fotografías en rondas (client_photo_id).
+ */
+export function generateClientPhotoId(): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+  } catch {}
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+/**
+ * Normaliza la URL de una foto de ronda para comparaciones estables sin falsos duplicados
+ * entre variantes /view y /content o espacios en blanco.
+ */
+export function normalizeRoundPhotoIdentity(url?: string | null): string {
+  if (!url || typeof url !== 'string') return '';
+  const trimmed = url.trim();
+  const apiMatch = /^\/api\/files\/([^/?#]+)\/(?:view|content)(?:[?#].*)?$/.exec(trimmed);
+  if (apiMatch && apiMatch[1]) {
+    return `sf:${apiMatch[1]}`;
+  }
+  return trimmed;
+}
+
+/**
+ * Calcula una huella determinística rápida del contenido de una URL o DataURL para deduplicación.
+ */
+export function computePhotoSignature(url?: string | null): string {
+  if (!url || typeof url !== 'string') return '';
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  const apiMatch = /^\/api\/files\/([^/?#]+)\/(?:view|content)(?:[?#].*)?$/.exec(trimmed);
+  if (apiMatch && apiMatch[1]) {
+    return `sf:${apiMatch[1]}`;
+  }
+  let hash1 = 0x811c9dc5;
+  let hash2 = 0x9e3779b9;
+  const step = Math.max(1, Math.floor(trimmed.length / 2048));
+  for (let i = 0; i < trimmed.length; i += step) {
+    const code = trimmed.charCodeAt(i);
+    hash1 ^= code;
+    hash1 = Math.imul(hash1, 0x01000193);
+    hash2 ^= code + i;
+    hash2 = Math.imul(hash2, 0x85ebca6b);
+  }
+  return `sig:${trimmed.length}:${(hash1 >>> 0).toString(16)}_${(hash2 >>> 0).toString(16)}`;
+}
+
+/**
+ * Convierte un DataURL de imagen a Blob y devuelve una URL blob: ligera para vista previa inmediata en RAM.
+ */
+export function dataUrlToBlobObjectUrl(dataUrl: string): string | null {
+  if (typeof window === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) return null;
+  if (!dataUrl || !dataUrl.startsWith('data:image/')) return null;
+  try {
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx < 0) return null;
+    const header = dataUrl.slice(5, commaIdx);
+    const mimeMatch = /^([^;]+)/.exec(header);
+    const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+    const b64 = dataUrl.slice(commaIdx + 1);
+    const binStr = atob(b64);
+    const bytes = new Uint8Array(binStr.length);
+    for (let i = 0; i < binStr.length; i++) {
+      bytes[i] = binStr.charCodeAt(i);
+    }
+    const blob = new Blob([bytes], { type: mime });
+    return URL.createObjectURL(blob);
+  } catch {
+    return null;
+  }
+}
+
+export function revokeBlobObjectUrl(url?: string | null): void {
+  if (!url || typeof url !== 'string' || !url.startsWith('blob:')) return;
+  try {
+    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(url);
+    }
+  } catch {}
 }
 
 /**
@@ -20,16 +110,15 @@ export function estimateDataUrlBytes(dataUrl: string): number {
 
 /**
  * Comprime cualquier imagen DataURL / Base64 localmente usando Canvas HTML5
- * hasta garantizar un peso máximo <= maxBytes (por defecto <= 120KB),
- * liberando de inmediato el buffer de Canvas y la referencia Image en RAM móvil.
+ * con resolución equilibrada (1280px, calidad 0.75) hasta <= maxBytes (por defecto <= 260KB).
  */
 export function compressImageDataUrl(
   dataUrl: string,
   options: ImageCompressionOptions = {}
 ): Promise<string> {
   const {
-    maxDimension = 800,
-    quality = 0.65,
+    maxDimension = DEFAULT_CAPTURE_MAX_DIM,
+    quality = DEFAULT_CAPTURE_QUALITY,
     maxBytes = DEFAULT_MAX_PHOTO_BYTES
   } = options;
 
@@ -83,15 +172,15 @@ export function compressImageDataUrl(
           return;
         }
 
-        const dimensionSteps = [maxDimension, 700, 580, 460].filter(
+        const dimensionSteps = [maxDimension, 1024, 840, 680].filter(
           (d, idx, arr) => d <= maxDimension && arr.indexOf(d) === idx
         );
         if (dimensionSteps.length === 0) dimensionSteps.push(maxDimension);
 
-        const qualitySteps = [quality, 0.54, 0.44, 0.34, 0.26, 0.20].filter(
+        const qualitySteps = [quality, 0.65, 0.55, 0.45, 0.35].filter(
           (q, idx, arr) => q <= quality && arr.indexOf(q) === idx
         );
-        if (qualitySteps.length === 0) qualitySteps.push(0.42);
+        if (qualitySteps.length === 0) qualitySteps.push(0.55);
 
         let bestResult = dataUrl;
         let bestBytes = estimateDataUrlBytes(dataUrl);
@@ -173,9 +262,85 @@ export function compressImageFile(
 }
 
 /**
+ * Deduplica estrictamente listas de fotos por client_photo_id, identidad /api/files y firma de contenido.
+ * Si dos fuentes (local data:image/... y servidor /api/files/...) comparten el mismo client_photo_id,
+ * conserva la versión más liviana/canónica (/api/files/ si está disponible) sin duplicar jamás.
+ */
+export function mergePhotosWithClientIds(
+  sources: Array<{
+    urls?: (string | undefined | null)[];
+    photos?: (string | undefined | null)[];
+    clientIds?: Record<string, string>;
+    photoClientIds?: Record<string, string>;
+  }>
+): { photos: string[]; photoClientIds?: Record<string, string> } {
+  const orderedKeys: string[] = [];
+  const chosenUrlByKey = new Map<string, string>();
+  const cidByKey = new Map<string, string>();
+  const keyByCid = new Map<string, string>();
+  const keyByNormUrl = new Map<string, string>();
+  const keyBySig = new Map<string, string>();
+
+  const isServerUrl = (u: string) => u.startsWith('/api/files/') || u.startsWith('http://') || u.startsWith('https://');
+
+  for (const src of sources) {
+    const list = Array.isArray(src?.urls) ? src.urls : (Array.isArray(src?.photos) ? src.photos : null);
+    if (!src || !list) continue;
+    const cids = src.clientIds || src.photoClientIds || {};
+    for (const rawUrl of list) {
+      if (!isValidRoundPhotoUrl(rawUrl)) continue;
+      const trimmed = (rawUrl as string).trim();
+      const norm = normalizeRoundPhotoIdentity(trimmed);
+      const cid = cids[trimmed] || cids[norm] || undefined;
+      const sig = computePhotoSignature(trimmed);
+
+      let matchedKey =
+        (cid && keyByCid.get(cid)) ||
+        keyByNormUrl.get(norm) ||
+        (sig ? keyBySig.get(sig) : undefined);
+
+      if (!matchedKey) {
+        matchedKey = cid ? `cid:${cid}` : (norm || sig || trimmed);
+        orderedKeys.push(matchedKey);
+        chosenUrlByKey.set(matchedKey, trimmed);
+      } else {
+        const existingUrl = chosenUrlByKey.get(matchedKey) || '';
+        // Preferir la URL servida desde PostgreSQL (/api/files/...) sobre DataURL local si ambas comparten el mismo client_photo_id
+        if (isServerUrl(trimmed) && !isServerUrl(existingUrl)) {
+          chosenUrlByKey.set(matchedKey, trimmed);
+        }
+      }
+
+      if (cid) {
+        cidByKey.set(matchedKey, cid);
+        keyByCid.set(cid, matchedKey);
+      }
+      if (norm) keyByNormUrl.set(norm, matchedKey);
+      if (sig) keyBySig.set(sig, matchedKey);
+    }
+  }
+
+  const photos: string[] = [];
+  const nextClientIds: Record<string, string> = {};
+  for (const k of orderedKeys) {
+    const finalUrl = chosenUrlByKey.get(k);
+    if (!finalUrl) continue;
+    photos.push(finalUrl);
+    const cid = cidByKey.get(k);
+    if (cid) {
+      nextClientIds[finalUrl] = cid;
+    }
+  }
+
+  return {
+    photos,
+    photoClientIds: Object.keys(nextClientIds).length > 0 ? nextClientIds : undefined
+  };
+}
+
+/**
  * Comprime secuencialmente (una por una) todas las fotografías adjuntas en los puntos,
- * subcampos, medidores y anomalías de una ronda, evitando picos de memoria en teléfonos
- * y permitiendo cerrar rondas en baja señal de forma estable.
+ * subcampos, medidores y anomalías de una ronda, preservando sus client_photo_id sin duplicar.
  */
 export async function compressRoundPhotos<T extends Record<string, any>>(
   round: T,
@@ -184,8 +349,8 @@ export async function compressRoundPhotos<T extends Record<string, any>>(
   if (!round || typeof round !== 'object') return round;
 
   const opts: ImageCompressionOptions = {
-    maxDimension: options.maxDimension ?? 800,
-    quality: options.quality ?? 0.65,
+    maxDimension: options.maxDimension ?? DEFAULT_CAPTURE_MAX_DIM,
+    quality: options.quality ?? DEFAULT_CAPTURE_QUALITY,
     maxBytes: options.maxBytes ?? DEFAULT_MAX_PHOTO_BYTES
   };
 
@@ -210,19 +375,32 @@ export async function compressRoundPhotos<T extends Record<string, any>>(
     return out;
   };
 
-  const compressPhotoList = async (list?: (string | undefined | null)[]): Promise<string[] | undefined> => {
-    if (!Array.isArray(list) || list.length === 0) return undefined;
-    const next: string[] = [];
-    const seen = new Set<string>();
+  const compressListAndClientIds = async (
+    list?: (string | undefined | null)[],
+    existingCids?: Record<string, string>
+  ): Promise<{ photos: string[] | undefined; photoClientIds: Record<string, string> | undefined }> => {
+    if (!Array.isArray(list) || list.length === 0) {
+      return { photos: undefined, photoClientIds: undefined };
+    }
+    const nextRaw: string[] = [];
+    const mappedCids: Record<string, string> = {};
     for (const item of list) {
       if (!isValidRoundPhotoUrl(item)) continue;
-      const compressed = await compressOnce(item);
-      if (compressed && !seen.has(compressed)) {
-        seen.add(compressed);
-        next.push(compressed);
+      const trimmed = (item as string).trim();
+      const origCid = existingCids?.[trimmed] || existingCids?.[normalizeRoundPhotoIdentity(trimmed)];
+      const compressed = await compressOnce(trimmed);
+      if (compressed) {
+        nextRaw.push(compressed);
+        if (origCid) {
+          mappedCids[compressed] = origCid;
+        }
       }
     }
-    return next.length > 0 ? next : undefined;
+    const merged = mergePhotosWithClientIds([{ urls: nextRaw, clientIds: mappedCids }]);
+    return {
+      photos: merged.photos.length > 0 ? merged.photos : undefined,
+      photoClientIds: merged.photoClientIds
+    };
   };
 
   try {
@@ -235,8 +413,9 @@ export async function compressRoundPhotos<T extends Record<string, any>>(
           continue;
         }
         const compressedPhotoUrl = await compressOnce(chk.photoUrl);
-        const compressedPhotos = await compressPhotoList(
-          mergeUniquePhotos(chk.photos, chk.photoUrl ? [chk.photoUrl] : [])
+        const { photos: compressedPhotos, photoClientIds: chkCids } = await compressListAndClientIds(
+          mergeUniquePhotos(chk.photos, chk.photoUrl ? [chk.photoUrl] : []),
+          chk.photoClientIds
         );
 
         let nextFields = chk.measurementFields;
@@ -248,21 +427,24 @@ export async function compressRoundPhotos<T extends Record<string, any>>(
               continue;
             }
             const fUrl = await compressOnce(f.photoUrl);
-            const fPhotos = await compressPhotoList(
-              mergeUniquePhotos(f.photos, f.photoUrl ? [f.photoUrl] : [])
+            const { photos: fPhotos, photoClientIds: fCids } = await compressListAndClientIds(
+              mergeUniquePhotos(f.photos, f.photoUrl ? [f.photoUrl] : []),
+              f.photoClientIds
             );
             nextFields.push({
               ...f,
-              photoUrl: fUrl || (fPhotos && fPhotos[fPhotos.length - 1]) || undefined,
-              photos: fPhotos
+              photoUrl: (fPhotos && fPhotos[fPhotos.length - 1]) || fUrl || undefined,
+              photos: fPhotos,
+              photoClientIds: fCids
             });
           }
         }
 
         nextCheckpoints.push({
           ...chk,
-          photoUrl: compressedPhotoUrl || (compressedPhotos && compressedPhotos[compressedPhotos.length - 1]) || undefined,
+          photoUrl: (compressedPhotos && compressedPhotos[compressedPhotos.length - 1]) || compressedPhotoUrl || undefined,
           photos: compressedPhotos,
+          photoClientIds: chkCids,
           measurementFields: nextFields
         });
       }
@@ -271,12 +453,33 @@ export async function compressRoundPhotos<T extends Record<string, any>>(
     let nextMeterReadings = round.meterReadings;
     if (nextMeterReadings && typeof nextMeterReadings === 'object') {
       const mr: any = { ...nextMeterReadings };
-      if (mr.waterMeterPhotoUrl) mr.waterMeterPhotoUrl = await compressOnce(mr.waterMeterPhotoUrl);
-      if (mr.waterMeterPhotos) mr.waterMeterPhotos = await compressPhotoList(mr.waterMeterPhotos);
-      if (mr.electricMeterPhotoUrl) mr.electricMeterPhotoUrl = await compressOnce(mr.electricMeterPhotoUrl);
-      if (mr.electricMeterPhotos) mr.electricMeterPhotos = await compressPhotoList(mr.electricMeterPhotos);
-      if (mr.gasMeterPhotoUrl) mr.gasMeterPhotoUrl = await compressOnce(mr.gasMeterPhotoUrl);
-      if (mr.gasMeterPhotos) mr.gasMeterPhotos = await compressPhotoList(mr.gasMeterPhotos);
+      if (mr.waterMeterPhotoUrl || mr.waterMeterPhotos) {
+        const w = await compressListAndClientIds(
+          mergeUniquePhotos(mr.waterMeterPhotos, mr.waterMeterPhotoUrl ? [mr.waterMeterPhotoUrl] : []),
+          mr.waterPhotoClientIds
+        );
+        mr.waterMeterPhotos = w.photos;
+        mr.waterMeterPhotoUrl = w.photos ? w.photos[w.photos.length - 1] : undefined;
+        mr.waterPhotoClientIds = w.photoClientIds;
+      }
+      if (mr.electricMeterPhotoUrl || mr.electricMeterPhotos) {
+        const e = await compressListAndClientIds(
+          mergeUniquePhotos(mr.electricMeterPhotos, mr.electricMeterPhotoUrl ? [mr.electricMeterPhotoUrl] : []),
+          mr.electricPhotoClientIds
+        );
+        mr.electricMeterPhotos = e.photos;
+        mr.electricMeterPhotoUrl = e.photos ? e.photos[e.photos.length - 1] : undefined;
+        mr.electricPhotoClientIds = e.photoClientIds;
+      }
+      if (mr.gasMeterPhotoUrl || mr.gasMeterPhotos) {
+        const g = await compressListAndClientIds(
+          mergeUniquePhotos(mr.gasMeterPhotos, mr.gasMeterPhotoUrl ? [mr.gasMeterPhotoUrl] : []),
+          mr.gasPhotoClientIds
+        );
+        mr.gasMeterPhotos = g.photos;
+        mr.gasMeterPhotoUrl = g.photos ? g.photos[g.photos.length - 1] : undefined;
+        mr.gasPhotoClientIds = g.photoClientIds;
+      }
 
       if (mr.customMeters && typeof mr.customMeters === 'object') {
         const nextCustom: Record<string, any> = {};
@@ -286,14 +489,15 @@ export async function compressRoundPhotos<T extends Record<string, any>>(
             nextCustom[k] = cm;
             continue;
           }
-          const cmUrl = await compressOnce(cm.photoUrl);
-          const cmPhotos = await compressPhotoList(
-            mergeUniquePhotos(cm.photos, cm.photoUrl ? [cm.photoUrl] : [])
+          const cmOut = await compressListAndClientIds(
+            mergeUniquePhotos(cm.photos, cm.photoUrl ? [cm.photoUrl] : []),
+            cm.photoClientIds
           );
           nextCustom[k] = {
             ...cm,
-            photoUrl: cmUrl || (cmPhotos && cmPhotos[cmPhotos.length - 1]) || undefined,
-            photos: cmPhotos
+            photoUrl: cmOut.photos ? cmOut.photos[cmOut.photos.length - 1] : undefined,
+            photos: cmOut.photos,
+            photoClientIds: cmOut.photoClientIds
           };
         }
         mr.customMeters = nextCustom;
@@ -309,26 +513,28 @@ export async function compressRoundPhotos<T extends Record<string, any>>(
           nextAnomalies.push(a);
           continue;
         }
-        const aUrl = await compressOnce(a.photoUrl);
-        const aPhotos = await compressPhotoList(
-          mergeUniquePhotos(a.photos, a.photoUrl ? [a.photoUrl] : [])
+        const aOut = await compressListAndClientIds(
+          mergeUniquePhotos(a.photos, a.photoUrl ? [a.photoUrl] : []),
+          a.photoClientIds
         );
         nextAnomalies.push({
           ...a,
-          photoUrl: aUrl || (aPhotos && aPhotos[aPhotos.length - 1]) || undefined,
-          photos: aPhotos
+          photoUrl: aOut.photos ? aOut.photos[aOut.photos.length - 1] : undefined,
+          photos: aOut.photos,
+          photoClientIds: aOut.photoClientIds
         });
       }
     }
 
-    const nextRootPhotos = await compressPhotoList(round.photos);
+    const rootOut = await compressListAndClientIds(round.photos, round.photoClientIds);
 
     return {
       ...round,
       checkpoints: nextCheckpoints,
       meterReadings: nextMeterReadings,
       anomalies: nextAnomalies,
-      photos: nextRootPhotos
+      photos: rootOut.photos,
+      photoClientIds: rootOut.photoClientIds
     };
   } finally {
     cache.clear();
@@ -357,15 +563,18 @@ export function mergeUniquePhotos(
   ...lists: ((string | undefined | null)[] | undefined | null)[]
 ): string[] {
   const result: string[] = [];
-  const seen = new Set<string>();
+  const seenIdentity = new Set<string>();
+  const seenSig = new Set<string>();
 
   const addIfValid = (u?: string | null) => {
     if (!isValidRoundPhotoUrl(u)) return;
     const trimmed = (u as string).trim();
-    if (!seen.has(trimmed)) {
-      seen.add(trimmed);
-      result.push(trimmed);
-    }
+    const norm = normalizeRoundPhotoIdentity(trimmed);
+    const sig = computePhotoSignature(trimmed);
+    if (seenIdentity.has(norm) || (sig && seenSig.has(sig))) return;
+    seenIdentity.add(norm);
+    if (sig) seenSig.add(sig);
+    result.push(trimmed);
   };
 
   lists.forEach((list) => {
@@ -388,8 +597,9 @@ export function collectRoundPhotoUrls(round: any): string[] {
   const add = (u?: string | null) => {
     if (!isValidRoundPhotoUrl(u)) return;
     const trimmed = (u as string).trim();
-    if (!seen.has(trimmed)) {
-      seen.add(trimmed);
+    const norm = normalizeRoundPhotoIdentity(trimmed);
+    if (!seen.has(norm)) {
+      seen.add(norm);
       result.push(trimmed);
     }
   };
@@ -440,4 +650,3 @@ export function collectRoundPhotoUrls(round: any): string[] {
 
   return result;
 }
-

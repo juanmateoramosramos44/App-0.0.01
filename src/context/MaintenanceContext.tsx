@@ -110,7 +110,17 @@ export const getDoc = async (_docRef: any) => ({
 export const arrayUnion = (...items: any[]) => items;
 export const onSnapshot = (_ref: any, _next?: any, _error?: any) => () => {};
 import { getCheckpointButtonAction, getFieldButtonAction, isCheckpointAlarmActive, getIncompleteCheckpoints, isCheckpointComplete, isCheckpointPhotoRequired, hasCheckpointRequiredPhoto, validateRoundCompletion, findTemplateCheckpoint } from '../utils/roundButtonUtils';
-import { mergeUniquePhotos, collectRoundPhotoUrls, compressRoundPhotos } from '../utils/imageCompression';
+import {
+  mergeUniquePhotos,
+  mergePhotosWithClientIds,
+  collectRoundPhotoUrls,
+  compressRoundPhotos,
+  generateClientPhotoId,
+  normalizeRoundPhotoIdentity,
+  DEFAULT_CAPTURE_MAX_DIM,
+  DEFAULT_CAPTURE_QUALITY,
+  DEFAULT_MAX_PHOTO_BYTES
+} from '../utils/imageCompression';
 import { sendSystemNotification, playAlertSound, requestNotificationPermission, isNotificationSupported, syncPushSubscriptionWithServer, broadcastServerPushNotification, getActivePushEndpoint, getDeliveredNotificationIds, markNotificationDelivered, getQueuedNotifications } from '../lib/notifications';
 import { getLocalDateTimeString, getLocalDateString } from '../utils/dateUtils';
 import { performStateAudit, StateAuditResult, CANONICAL_INCIDENT_MAP, correctionsToAuditLogEntries, getInitialAuditLogs } from '../utils/stateAudit';
@@ -361,7 +371,8 @@ interface MaintenanceContextType {
     immediate?: boolean,
     photoUrl?: string,
     photosOverride?: string[],
-    photoAction?: 'append' | 'remove' | 'replace'
+    photoAction?: 'append' | 'remove' | 'replace',
+    photoClientIdsOverride?: Record<string, string>
   ) => void;
   updateActiveRoundMeasurementField: (
     chkId: string,
@@ -372,7 +383,8 @@ interface MaintenanceContextType {
     immediate?: boolean,
     photoUrl?: string,
     photosOverride?: string[],
-    photoAction?: 'append' | 'remove' | 'replace'
+    photoAction?: 'append' | 'remove' | 'replace',
+    photoClientIdsOverride?: Record<string, string>
   ) => void;
   removeActiveRoundPhoto: (target: {
     targetType: 'checkpoint' | 'field' | 'generalWater' | 'generalElectric' | 'generalGas' | 'customMeter' | 'anomaly';
@@ -394,7 +406,7 @@ interface MaintenanceContextType {
   ) => Promise<DailyRound | undefined>;
   cancelActiveRound: () => void;
   deleteRound: (roundId: string) => Promise<void>;
-  resumeRound: (round: DailyRound) => void;
+  resumeRound: (round: DailyRound) => Promise<void>;
   
   // Settings & System
   settings: SystemSettings;
@@ -1515,10 +1527,16 @@ const normalizeRoundRecord = (round: DailyRound, currentActiveId?: string): Dail
   if (!round) return round;
 
   let normalized = { ...round };
+  const isExplicitlyReopened = Boolean(
+    normalized.isReopened &&
+    normalized.status === 'en_progreso' &&
+    !normalized.completedAt &&
+    !normalized.technicianSignature
+  );
 
   // Si la ronda pertenece al historial oficial canónico, proteger su fecha, turno y técnico/firma frente a cualquier caché local desactualizado
   const canonicalHist = normalized.id ? CANONICAL_HISTORICAL_ROUNDS_MAP.get(normalized.id) : undefined;
-  if (canonicalHist) {
+  if (canonicalHist && !isExplicitlyReopened) {
     const localSig = (normalized.technicianSignature || '').trim();
     const isLocalSigSpecificOther =
       Boolean(localSig) &&
@@ -1535,7 +1553,7 @@ const normalizeRoundRecord = (round: DailyRound, currentActiveId?: string): Dail
       : (canonicalHist.technicianSignature || canonicalHist.technicianName);
 
     const hasAllCheckpoints = Array.isArray(normalized.checkpoints) &&
-      normalized.checkpoints.length >= (canonicalHist.checkpoints?.length || 22) &&
+      normalized.checkpoints.length >= (canonicalHist.checkpoints?.length || 1) &&
       normalized.checkpoints.every(c => c && isCheckpointComplete(c));
 
     normalized = {
@@ -1676,11 +1694,13 @@ const normalizeRoundRecord = (round: DailyRound, currentActiveId?: string): Dail
   }
 
   if (
-    normalized.id === 'rnd-1790476525419' ||
-    normalized.id === 'rnd-1791201572448' ||
-    normalized.id === 'rnd-1791335515490' ||
-    normalized.id === 'rnd-1792630031894' ||
-    normalized.id === 'rnd-1792550582453'
+    !isExplicitlyReopened && (
+      normalized.id === 'rnd-1790476525419' ||
+      normalized.id === 'rnd-1791201572448' ||
+      normalized.id === 'rnd-1791335515490' ||
+      normalized.id === 'rnd-1792630031894' ||
+      normalized.id === 'rnd-1792550582453'
+    )
   ) {
     const isAdrian21 = normalized.id === 'rnd-1792630031894';
     const isAdrian20 = normalized.id === 'rnd-1792550582453';
@@ -1708,9 +1728,24 @@ const normalizeRoundRecord = (round: DailyRound, currentActiveId?: string): Dail
   const todayStr = getLocalDateString();
   const roundDate = (normalized.date || '').replace(/\//g, '-').trim();
 
-  // Si la ronda ya fue completada y firmada oficialmente (o es histórica canónica):
-  // REGLA CRÍTICA INELUDIBLE: Una ronda 'en_progreso' NUNCA es 'isAlreadyCompleted', aunque tenga el 100% de puntos llenos.
-  // Debe esperar siempre a que el técnico revise, firme y haga clic en el botón de finalizar.
+  // REGLA CRÍTICA INELUDIBLE:
+  // 1) Una ronda reabierta explícitamente por un administrador (isReopened && status === 'en_progreso')
+  //    NUNCA se autocierra por fecha anterior, por 100% de puntos llenos ni por ausencia de firma.
+  // 2) Una ronda 'en_progreso' NUNCA pasa a 'completada' automáticamente aunque alcance el 100%.
+  if (isExplicitlyReopened) {
+    const chksReop = normalized.checkpoints || [];
+    const filledReop = chksReop.filter(c => isCheckpointComplete(c)).length;
+    const calcPctReop = chksReop.length > 0 ? Math.round((filledReop / chksReop.length) * 100) : 0;
+    return {
+      ...normalized,
+      status: 'en_progreso',
+      isReopened: true,
+      completedAt: undefined,
+      technicianSignature: undefined,
+      compliancePercentage: calcPctReop
+    };
+  }
+
   const isAlreadyCompleted = normalized.status !== 'en_progreso' && (
     (normalized.status === 'completada' && Boolean(normalized.completedAt && normalized.technicianSignature)) ||
     isCanonicalHistorical ||
@@ -1734,13 +1769,12 @@ const normalizeRoundRecord = (round: DailyRound, currentActiveId?: string): Dail
   const isNightShiftRecent = normalized.shift === 'noche' && (!ts || isNaN(ts) || (Date.now() - ts) <= 14 * 60 * 60 * 1000);
   const isCurrentActive = Boolean(currentActiveId && normalized.id === currentActiveId);
 
-  if (normalized.status === 'en_progreso' && (isCurrentActive || isNightShiftRecent || (!roundDate || roundDate === todayStr))) {
+  if (normalized.status === 'en_progreso' && (isCurrentActive || isNightShiftRecent || !roundDate || roundDate === todayStr || Boolean(normalized.isReopened))) {
     return normalized;
   }
 
-  // Si la ronda pertenece a una fecha anterior (ayer o antes y fuera de turno activo) y no es la activa:
-  // Se asegura de inmediato su estado cerrado oficial al 100% para que quede archivada en el historial y NUNCA figure en curso ni pendiente
-  if (roundDate && roundDate < todayStr && !isCanonicalHistorical && !isCurrentActive) {
+  // Si la ronda pertenece a una fecha anterior (ayer o antes y fuera de turno activo) y no es la activa ni reabierta:
+  if (roundDate && roundDate < todayStr && !isCanonicalHistorical && !isCurrentActive && !normalized.isReopened) {
     return {
       ...normalized,
       status: 'completada',
@@ -1755,7 +1789,7 @@ const normalizeRoundRecord = (round: DailyRound, currentActiveId?: string): Dail
   // All points must be strictly filled (no missing points allowed for 100%)
   const isAllPointsFilled = chks.length > 0 && filledCount >= chks.length;
 
-  if (isAllPointsFilled || isCanonicalHistorical) {
+  if (normalized.status !== 'en_progreso' && !normalized.isReopened && (isAllPointsFilled || isCanonicalHistorical)) {
     return {
       ...normalized,
       status: 'completada',
@@ -1766,7 +1800,7 @@ const normalizeRoundRecord = (round: DailyRound, currentActiveId?: string): Dail
   }
 
   const calcPct = chks.length > 0 ? Math.round((filledCount / chks.length) * 100) : 0;
-  return { ...normalized, status: 'incompleta', compliancePercentage: calcPct };
+  return { ...normalized, status: normalized.status === 'en_progreso' ? 'en_progreso' : 'incompleta', compliancePercentage: calcPct };
 };
 
   const isPhotoValidShared = (url?: string | null): boolean =>
@@ -1816,11 +1850,17 @@ const normalizeRoundRecord = (round: DailyRound, currentActiveId?: string): Dail
       const sc = findMatchingSec(pc);
       const hasPriPhoto = isPhotoValidShared(pc.photoUrl);
       const hasSecPhoto = sc ? isPhotoValidShared(sc.photoUrl) : false;
-      const finalPhotoUrl = hasPriPhoto ? pc.photoUrl : (hasSecPhoto ? sc!.photoUrl : (pc.photoUrl || sc?.photoUrl));
 
       const priPhotos = Array.isArray(pc.photos) ? pc.photos.filter(isPhotoValidShared) : (hasPriPhoto ? [pc.photoUrl!] : []);
       const secPhotos = sc && Array.isArray(sc.photos) ? sc.photos.filter(isPhotoValidShared) : (hasSecPhoto ? [sc!.photoUrl!] : []);
-      const mergedPhotos = Array.from(new Set([...priPhotos, ...secPhotos]));
+      const mergedChkPhotos = mergePhotosWithClientIds(
+        [
+          { photos: hasPriPhoto ? [pc.photoUrl!, ...priPhotos] : priPhotos, photoClientIds: pc.photoClientIds },
+          ...(sc ? [{ photos: hasSecPhoto ? [sc.photoUrl!, ...secPhotos] : secPhotos, photoClientIds: sc.photoClientIds }] : [])
+        ]
+      );
+      const mergedPhotos = mergedChkPhotos.photos;
+      const finalPhotoUrl = mergedPhotos[mergedPhotos.length - 1] || (hasPriPhoto ? pc.photoUrl : (hasSecPhoto ? sc!.photoUrl : (pc.photoUrl || sc?.photoUrl)));
 
       const mergedFields = pc.measurementFields?.map((pf, fIdx) => {
         const sf = sc?.measurementFields?.[fIdx] || sc?.measurementFields?.find(f => f && (f.id === pf.id || f.name === pf.name));
@@ -1828,14 +1868,20 @@ const normalizeRoundRecord = (round: DailyRound, currentActiveId?: string): Dail
         const hasSfPhoto = sf ? isPhotoValidShared(sf.photoUrl) : false;
         const priFPhotos = Array.isArray(pf.photos) ? pf.photos.filter(isPhotoValidShared) : (hasPfPhoto ? [pf.photoUrl!] : []);
         const secFPhotos = sf && Array.isArray(sf.photos) ? sf.photos.filter(isPhotoValidShared) : (hasSfPhoto ? [sf!.photoUrl!] : []);
-        const mergedFPhotos = Array.from(new Set([...priFPhotos, ...secFPhotos]));
+        const mergedFieldPhotos = mergePhotosWithClientIds(
+          [
+            { photos: hasPfPhoto ? [pf.photoUrl!, ...priFPhotos] : priFPhotos, photoClientIds: pf.photoClientIds },
+            ...(sf ? [{ photos: hasSfPhoto ? [sf.photoUrl!, ...secFPhotos] : secFPhotos, photoClientIds: sf.photoClientIds }] : [])
+          ]
+        );
         const hasPfVal = pf.value !== undefined && pf.value !== null && String(pf.value).trim() !== '';
         const hasSfVal = sf && sf.value !== undefined && sf.value !== null && String(sf.value).trim() !== '';
         return {
           ...pf,
           value: hasPfVal ? pf.value : (hasSfVal ? sf!.value : pf.value),
-          photoUrl: hasPfPhoto ? pf.photoUrl : (hasSfPhoto ? sf!.photoUrl : pf.photoUrl),
-          photos: mergedFPhotos.length > 0 ? mergedFPhotos : undefined
+          photoUrl: mergedFieldPhotos.photos[mergedFieldPhotos.photos.length - 1] || (hasPfPhoto ? pf.photoUrl : (hasSfPhoto ? sf!.photoUrl : pf.photoUrl)),
+          photos: mergedFieldPhotos.photos.length > 0 ? mergedFieldPhotos.photos : undefined,
+          photoClientIds: mergedFieldPhotos.photoClientIds
         };
       }) || sc?.measurementFields;
 
@@ -1858,8 +1904,9 @@ const normalizeRoundRecord = (round: DailyRound, currentActiveId?: string): Dail
         currentValue: finalVal !== undefined ? finalVal : '',
         statusValue: finalStatus,
         notes: finalNotes,
-        photoUrl: finalPhotoUrl || mergedPhotos[mergedPhotos.length - 1],
+        photoUrl: finalPhotoUrl,
         photos: mergedPhotos.length > 0 ? mergedPhotos : undefined,
+        photoClientIds: mergedChkPhotos.photoClientIds,
         measurementFields: mergedFields
       };
     });
@@ -1924,11 +1971,15 @@ const mergeRoundLists = (
       const sc = findMatchingSec(pc);
       const hasPriPhoto = isPhotoValid(pc.photoUrl);
       const hasSecPhoto = sc ? isPhotoValid(sc.photoUrl) : false;
-      const finalPhotoUrl = hasPriPhoto ? pc.photoUrl : (hasSecPhoto ? sc!.photoUrl : (pc.photoUrl || sc?.photoUrl));
 
       const priPhotos = Array.isArray(pc.photos) ? pc.photos.filter(isPhotoValid) : (hasPriPhoto ? [pc.photoUrl!] : []);
       const secPhotos = sc && Array.isArray(sc.photos) ? sc.photos.filter(isPhotoValid) : (hasSecPhoto ? [sc!.photoUrl!] : []);
-      const mergedPhotos = Array.from(new Set([...priPhotos, ...secPhotos]));
+      const mergedChkPhotos = mergePhotosWithClientIds([
+        { photos: hasPriPhoto ? [pc.photoUrl!, ...priPhotos] : priPhotos, photoClientIds: pc.photoClientIds },
+        ...(sc ? [{ photos: hasSecPhoto ? [sc.photoUrl!, ...secPhotos] : secPhotos, photoClientIds: sc.photoClientIds }] : [])
+      ]);
+      const mergedPhotos = mergedChkPhotos.photos;
+      const finalPhotoUrl = mergedPhotos[mergedPhotos.length - 1] || (hasPriPhoto ? pc.photoUrl : (hasSecPhoto ? sc!.photoUrl : (pc.photoUrl || sc?.photoUrl)));
 
       const mergedFields = pc.measurementFields?.map((pf, fIdx) => {
         const sf = sc?.measurementFields?.[fIdx] || sc?.measurementFields?.find(f => f && (f.id === pf.id || f.name === pf.name));
@@ -1936,14 +1987,18 @@ const mergeRoundLists = (
         const hasSfPhoto = sf ? isPhotoValid(sf.photoUrl) : false;
         const priFPhotos = Array.isArray(pf.photos) ? pf.photos.filter(isPhotoValid) : (hasPfPhoto ? [pf.photoUrl!] : []);
         const secFPhotos = sf && Array.isArray(sf.photos) ? sf.photos.filter(isPhotoValid) : (hasSfPhoto ? [sf!.photoUrl!] : []);
-        const mergedFPhotos = Array.from(new Set([...priFPhotos, ...secFPhotos]));
+        const mergedFieldPhotos = mergePhotosWithClientIds([
+          { photos: hasPfPhoto ? [pf.photoUrl!, ...priFPhotos] : priFPhotos, photoClientIds: pf.photoClientIds },
+          ...(sf ? [{ photos: hasSfPhoto ? [sf.photoUrl!, ...secFPhotos] : secFPhotos, photoClientIds: sf.photoClientIds }] : [])
+        ]);
         const hasPfVal = pf.value !== undefined && pf.value !== null && String(pf.value).trim() !== '';
         const hasSfVal = sf && sf.value !== undefined && sf.value !== null && String(sf.value).trim() !== '';
         return {
           ...pf,
           value: hasPfVal ? pf.value : (hasSfVal ? sf!.value : pf.value),
-          photoUrl: hasPfPhoto ? pf.photoUrl : (hasSfPhoto ? sf!.photoUrl : pf.photoUrl),
-          photos: mergedFPhotos.length > 0 ? mergedFPhotos : undefined
+          photoUrl: mergedFieldPhotos.photos[mergedFieldPhotos.photos.length - 1] || (hasPfPhoto ? pf.photoUrl : (hasSfPhoto ? sf!.photoUrl : pf.photoUrl)),
+          photos: mergedFieldPhotos.photos.length > 0 ? mergedFieldPhotos.photos : undefined,
+          photoClientIds: mergedFieldPhotos.photoClientIds
         };
       }) || sc?.measurementFields;
 
@@ -1960,8 +2015,9 @@ const mergeRoundLists = (
         photoRequired: pc.photoRequired ?? sc?.photoRequired,
         currentValue: finalVal,
         statusValue: finalStatus,
-        photoUrl: finalPhotoUrl || mergedPhotos[mergedPhotos.length - 1],
+        photoUrl: finalPhotoUrl,
         photos: mergedPhotos.length > 0 ? mergedPhotos : undefined,
+        photoClientIds: mergedChkPhotos.photoClientIds,
         measurementFields: mergedFields
       };
     });
@@ -1979,30 +2035,45 @@ const mergeRoundLists = (
       const p = priCustom[k];
       const s = secCustom[k];
       if (!p && !s) return;
-      const mergedCPhotos = mergeUniquePhotos(p?.photos, p?.photoUrl ? [p.photoUrl] : [], s?.photos, s?.photoUrl ? [s.photoUrl] : []);
-      const mainPhoto = isPhotoValid(p?.photoUrl)
-        ? p.photoUrl
-        : (isPhotoValid(s?.photoUrl) ? s.photoUrl : (mergedCPhotos[mergedCPhotos.length - 1] || p?.photoUrl || s?.photoUrl));
+      const mergedCM = mergePhotosWithClientIds([
+        { photos: [...(Array.isArray(p?.photos) ? p.photos : []), ...(p?.photoUrl ? [p.photoUrl] : [])], photoClientIds: p?.photoClientIds },
+        { photos: [...(Array.isArray(s?.photos) ? s.photos : []), ...(s?.photoUrl ? [s.photoUrl] : [])], photoClientIds: s?.photoClientIds }
+      ]);
+      const mainPhoto = mergedCM.photos[mergedCM.photos.length - 1] || (isPhotoValid(p?.photoUrl) ? p.photoUrl : (isPhotoValid(s?.photoUrl) ? s.photoUrl : undefined));
       mergedCustom[k] = {
         ...(s || {}),
         ...(p || {}),
         photoUrl: mainPhoto,
-        photos: mergedCPhotos.length > 0 ? mergedCPhotos : undefined
+        photos: mergedCM.photos.length > 0 ? mergedCM.photos : undefined,
+        photoClientIds: mergedCM.photoClientIds
       };
     });
+
+    const mergedW = mergePhotosWithClientIds([
+      { photos: [...(Array.isArray(primaryMeters?.waterMeterPhotos) ? primaryMeters.waterMeterPhotos : []), ...(primaryMeters?.waterMeterPhotoUrl ? [primaryMeters.waterMeterPhotoUrl] : [])], photoClientIds: primaryMeters?.waterPhotoClientIds },
+      { photos: [...(Array.isArray(secondaryMeters?.waterMeterPhotos) ? secondaryMeters.waterMeterPhotos : []), ...(secondaryMeters?.waterMeterPhotoUrl ? [secondaryMeters.waterMeterPhotoUrl] : [])], photoClientIds: secondaryMeters?.waterPhotoClientIds }
+    ]);
+    const mergedE = mergePhotosWithClientIds([
+      { photos: [...(Array.isArray(primaryMeters?.electricMeterPhotos) ? primaryMeters.electricMeterPhotos : []), ...(primaryMeters?.electricMeterPhotoUrl ? [primaryMeters.electricMeterPhotoUrl] : [])], photoClientIds: primaryMeters?.electricPhotoClientIds },
+      { photos: [...(Array.isArray(secondaryMeters?.electricMeterPhotos) ? secondaryMeters.electricMeterPhotos : []), ...(secondaryMeters?.electricMeterPhotoUrl ? [secondaryMeters.electricMeterPhotoUrl] : [])], photoClientIds: secondaryMeters?.electricPhotoClientIds }
+    ]);
+    const mergedG = mergePhotosWithClientIds([
+      { photos: [...(Array.isArray(primaryMeters?.gasMeterPhotos) ? primaryMeters.gasMeterPhotos : []), ...(primaryMeters?.gasMeterPhotoUrl ? [primaryMeters.gasMeterPhotoUrl] : [])], photoClientIds: primaryMeters?.gasPhotoClientIds },
+      { photos: [...(Array.isArray(secondaryMeters?.gasMeterPhotos) ? secondaryMeters.gasMeterPhotos : []), ...(secondaryMeters?.gasMeterPhotoUrl ? [secondaryMeters.gasMeterPhotoUrl] : [])], photoClientIds: secondaryMeters?.gasPhotoClientIds }
+    ]);
 
     return {
       ...(secondaryMeters || {}),
       ...(primaryMeters || {}),
-      waterMeterPhotoUrl: isPhotoValid(primaryMeters?.waterMeterPhotoUrl)
-        ? primaryMeters.waterMeterPhotoUrl
-        : (isPhotoValid(secondaryMeters?.waterMeterPhotoUrl) ? secondaryMeters.waterMeterPhotoUrl : primaryMeters?.waterMeterPhotoUrl),
-      electricMeterPhotoUrl: isPhotoValid(primaryMeters?.electricMeterPhotoUrl)
-        ? primaryMeters.electricMeterPhotoUrl
-        : (isPhotoValid(secondaryMeters?.electricMeterPhotoUrl) ? secondaryMeters.electricMeterPhotoUrl : primaryMeters?.electricMeterPhotoUrl),
-      gasMeterPhotoUrl: isPhotoValid(primaryMeters?.gasMeterPhotoUrl)
-        ? primaryMeters.gasMeterPhotoUrl
-        : (isPhotoValid(secondaryMeters?.gasMeterPhotoUrl) ? secondaryMeters.gasMeterPhotoUrl : primaryMeters?.gasMeterPhotoUrl),
+      waterMeterPhotoUrl: mergedW.photos[mergedW.photos.length - 1] || (isPhotoValid(primaryMeters?.waterMeterPhotoUrl) ? primaryMeters.waterMeterPhotoUrl : secondaryMeters?.waterMeterPhotoUrl),
+      waterMeterPhotos: mergedW.photos.length > 0 ? mergedW.photos : undefined,
+      waterPhotoClientIds: mergedW.photoClientIds,
+      electricMeterPhotoUrl: mergedE.photos[mergedE.photos.length - 1] || (isPhotoValid(primaryMeters?.electricMeterPhotoUrl) ? primaryMeters.electricMeterPhotoUrl : secondaryMeters?.electricMeterPhotoUrl),
+      electricMeterPhotos: mergedE.photos.length > 0 ? mergedE.photos : undefined,
+      electricPhotoClientIds: mergedE.photoClientIds,
+      gasMeterPhotoUrl: mergedG.photos[mergedG.photos.length - 1] || (isPhotoValid(primaryMeters?.gasMeterPhotoUrl) ? primaryMeters.gasMeterPhotoUrl : secondaryMeters?.gasMeterPhotoUrl),
+      gasMeterPhotos: mergedG.photos.length > 0 ? mergedG.photos : undefined,
+      gasPhotoClientIds: mergedG.photoClientIds,
       customMeters: Object.keys(mergedCustom).length > 0 ? mergedCustom : (primaryMeters?.customMeters || secondaryMeters?.customMeters)
     };
   };
@@ -2022,11 +2093,15 @@ const mergeRoundLists = (
       const sa = secMap.get(pa.id) || secMap.get(pa.title) || (pa.title ? secMap.get(pa.title.toLowerCase().trim()) : undefined);
       const hasPriPhoto = isPhotoValid(pa.photoUrl);
       const hasSecPhoto = sa ? isPhotoValid(sa.photoUrl) : false;
-      const mergedAPhotos = mergeUniquePhotos(pa.photos, hasPriPhoto ? [pa.photoUrl] : [], sa?.photos, hasSecPhoto ? [sa.photoUrl] : []);
+      const mergedA = mergePhotosWithClientIds([
+        { photos: [...(Array.isArray(pa.photos) ? pa.photos : []), ...(hasPriPhoto ? [pa.photoUrl] : [])], photoClientIds: pa.photoClientIds },
+        ...(sa ? [{ photos: [...(Array.isArray(sa.photos) ? sa.photos : []), ...(hasSecPhoto ? [sa.photoUrl] : [])], photoClientIds: sa.photoClientIds }] : [])
+      ]);
       return {
         ...pa,
-        photoUrl: hasPriPhoto ? pa.photoUrl : (hasSecPhoto ? sa.photoUrl : (mergedAPhotos[mergedAPhotos.length - 1] || pa.photoUrl || sa?.photoUrl)),
-        photos: mergedAPhotos.length > 0 ? mergedAPhotos : undefined
+        photoUrl: mergedA.photos[mergedA.photos.length - 1] || (hasPriPhoto ? pa.photoUrl : (hasSecPhoto ? sa.photoUrl : (pa.photoUrl || sa?.photoUrl))),
+        photos: mergedA.photos.length > 0 ? mergedA.photos : undefined,
+        photoClientIds: mergedA.photoClientIds
       };
     });
   };
@@ -2041,16 +2116,39 @@ const mergeRoundLists = (
         map.set(r.id, r);
       } else {
         let winner: DailyRound;
-        const isRCompleted = r.status === 'completada' || Boolean(r.completedAt && r.technicianSignature);
-        const isExistingCompleted = existing.status === 'completada' || Boolean(existing.completedAt && existing.technicianSignature);
+        const isRReopenedActive = Boolean(r.isReopened && r.status === 'en_progreso' && !r.completedAt && !r.technicianSignature);
+        const isExistingReopenedActive = Boolean(existing.isReopened && existing.status === 'en_progreso' && !existing.completedAt && !existing.technicianSignature);
+        const isRCompleted = !isRReopenedActive && (r.status === 'completada' || Boolean(r.completedAt && r.technicianSignature));
+        const isExistingCompleted = !isExistingReopenedActive && (existing.status === 'completada' || Boolean(existing.completedAt && existing.technicianSignature));
 
-        // REGLA FUNDAMENTAL DE CIERRE: Si una versión ya está completada/cerrada por el usuario o en la nube, NUNCA puede ser sobrepasada por una versión 'en_progreso'
+        // REGLA DE REAPERTURA PERSISTENTE vs CIERRE:
+        // Si una versión fue reabierta explícitamente por el administrador (isReopened && en_progreso) con reopenedAt >= completedAt del otro extremo,
+        // esa reapertura gana sobre copias viejas 'completada'. Si el técnico volvió a cerrar después (completedAt > reopenedAt), el cierre nuevo gana.
         if (isRCompleted && !isExistingCompleted) {
-          winner = { ...r, status: 'completada', compliancePercentage: 100 };
+          if (isExistingReopenedActive) {
+            const existingReopenTs = new Date(existing.reopenedAt || existing.lastUpdated || 0).getTime() || 0;
+            const remoteCloseTs = new Date(r.completedAt || r.lastUpdated || 0).getTime() || 0;
+            if (existingReopenTs >= remoteCloseTs || existing.id === currentActiveId) {
+              winner = { ...existing, status: 'en_progreso', isReopened: true, completedAt: undefined, technicianSignature: undefined };
+            } else {
+              winner = { ...r, status: 'completada', compliancePercentage: 100, isReopened: false };
+            }
+          } else {
+            winner = { ...r, status: 'completada', compliancePercentage: 100 };
+          }
         } else if (isExistingCompleted && !isRCompleted) {
-          winner = { ...existing, status: 'completada', compliancePercentage: 100 };
+          if (isRReopenedActive) {
+            const remoteReopenTs = new Date(r.reopenedAt || r.lastUpdated || 0).getTime() || 0;
+            const existingCloseTs = new Date(existing.completedAt || existing.lastUpdated || 0).getTime() || 0;
+            if (remoteReopenTs >= existingCloseTs) {
+              winner = { ...r, status: 'en_progreso', isReopened: true, completedAt: undefined, technicianSignature: undefined };
+            } else {
+              winner = { ...existing, status: 'completada', compliancePercentage: 100, isReopened: false };
+            }
+          } else {
+            winner = { ...existing, status: 'completada', compliancePercentage: 100 };
+          }
         } else if (isExistingCompleted && isRCompleted) {
-          // Ambas versiones están completadas: preferir la que tenga más puntos cargados, o la más reciente si tienen igual cantidad
           const localFilled = (existing.checkpoints || []).filter(c => c && isCheckpointComplete(c)).length;
           const remoteFilled = (r.checkpoints || []).filter(c => c && isCheckpointComplete(c)).length;
           if (remoteFilled > localFilled) {
@@ -2074,13 +2172,9 @@ const mergeRoundLists = (
           } else if (existing.id === currentActiveId && existing.status === 'en_progreso') {
             const localFilled = (existing.checkpoints || []).filter(c => c && (c.statusValue || c.currentValue !== undefined)).length;
             const remoteFilled = (r.checkpoints || []).filter(c => c && (c.statusValue || c.currentValue !== undefined)).length;
-            if (localFilled >= remoteFilled) {
-              winner = existing;
-            } else {
-              winner = r;
-            }
+            winner = localFilled >= remoteFilled ? existing : r;
           } else {
-            winner = r;
+            winner = cloudTime >= localTime ? r : existing;
           }
         }
 
@@ -2090,16 +2184,22 @@ const mergeRoundLists = (
         const mergedMeterReadings = mergeMeterPhotos(winner.meterReadings, loser.meterReadings);
         const mergedAnomalies = mergeAnomaliesWithPhotos(winner.anomalies || [], loser.anomalies || []);
 
-        const mergedPhotosRoot = mergeUniquePhotos(winner.photos, loser.photos);
+        const mergedRoot = mergePhotosWithClientIds([
+          { photos: winner.photos, photoClientIds: winner.photoClientIds },
+          { photos: loser.photos, photoClientIds: loser.photoClientIds }
+        ]);
 
+        const winnerIsReopened = Boolean(winner.isReopened && winner.status === 'en_progreso');
         const prelimCandidate = normalizeRoundRecord({
           ...winner,
+          ...(winnerIsReopened ? { status: 'en_progreso' as const, isReopened: true, reopenedAt: winner.reopenedAt, completedAt: undefined, technicianSignature: undefined } : {}),
           checkpoints: mergedCheckpoints,
           meterReadings: mergedMeterReadings,
           anomalies: mergedAnomalies,
           anomaliesCount: mergedAnomalies.length,
-          photos: mergedPhotosRoot.length > 0 ? mergedPhotosRoot : undefined
-        });
+          photos: mergedRoot.photos.length > 0 ? mergedRoot.photos : undefined,
+          photoClientIds: mergedRoot.photoClientIds
+        }, currentActiveId);
         const mergedPhotoUrlsCount = collectRoundPhotoUrls(prelimCandidate).length;
         const maxPhotoCount = Math.max(winner.photoCount || 0, loser.photoCount || 0, mergedPhotoUrlsCount);
         const keepDeferred = Boolean(
@@ -2155,7 +2255,7 @@ const getRoundSyncFingerprint = (r: DailyRound): string => {
 
   const photosCount = collectRoundPhotoUrls(r).length;
   // Excluir timestamps volátiles (lastHeartbeat/lastUpdated) para evitar re-renders y espabileo cuando las lecturas y fotos no han cambiado
-  return `${r.id}|${r.status}|${r.compliancePercentage}|${r.date}|${r.time}|${r.shift}|${r.technicianName}|${r.technicianSignature || ''}|${r.completedAt || ''}|${r.generalNotes || ''}|${r.anomalies?.length || 0}|${r.checkpoints?.length || 0}|${photosCount}|${r.photosDeferred ? '1' : '0'}|${r.photoCount ?? 0}|${chkSig}`;
+  return `${r.id}|${r.status}|${r.isReopened ? (r.reopenedAt || '1') : '0'}|${r.compliancePercentage}|${r.date}|${r.time}|${r.shift}|${r.technicianName}|${r.technicianSignature || ''}|${r.completedAt || ''}|${r.generalNotes || ''}|${r.anomalies?.length || 0}|${r.checkpoints?.length || 0}|${photosCount}|${r.photosDeferred ? '1' : '0'}|${r.photoCount ?? 0}|${chkSig}`;
 };
 
 const areRoundsEqual = (a: DailyRound[], b: DailyRound[]): boolean => {
@@ -2938,7 +3038,19 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [requests, setRequests] = useState<HotelRequest[]>([]);
   const [tasks, setTasks] = useState<MaintenanceTask[]>([]);
-  const [schedules, setSchedules] = useState<TechnicianSchedule[]>([]);
+  const [schedules, setSchedules] = useState<TechnicianSchedule[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.SCHEDULES);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const delIds = getDeletedScheduleIds();
+          return parsed.filter((s: any) => s && s.id && !delIds.has(s.id) && !isLegacyMockSchedule(s));
+        }
+      }
+    } catch {}
+    return [];
+  });
   const [shiftSwapRequests, setShiftSwapRequests] = useState<ShiftSwapRequest[]>([]);
   const [meters, setMeters] = useState<MeterDefinition[]>([]);
   const metersRef = useRef<MeterDefinition[]>(meters);
@@ -3267,6 +3379,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     notes: '',
     photoUrl: undefined,
     photos: undefined,
+    photoClientIds: undefined,
     anomalyId: undefined,
     isAlarmActive: false,
     alarmReason: undefined
@@ -3278,6 +3391,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       statusValue: undefined,
       photoUrl: undefined,
       photos: undefined,
+      photoClientIds: undefined,
       lastNonZeroValue: f.minValue ?? 0
     }));
   }
@@ -3296,49 +3410,20 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     deletedIds?: string[] | null,
     clearedByUser?: boolean
   ): RoundCheckpoint[] => {
-    const baseline = getCanonicalBaselineCheckpoints();
     if (clearedByUser && (!Array.isArray(items) || items.length === 0)) {
       return [];
     }
+    if (Array.isArray(items) && items.length > 0) {
+      // 100% dinámico: respetar exactamente los puntos definidos por el administrador en PostgreSQL sin re-inyectar puntos eliminados
+      return items.filter(c => c && typeof c === 'object').map(sanitizeCheckpointTemplate);
+    }
+    const baseline = getCanonicalBaselineCheckpoints();
     const deletedSet = new Set<string>(
       (Array.isArray(deletedIds) ? deletedIds : getDeletedTemplateCheckpointIds())
         .map(x => String(x || '').trim())
         .filter(Boolean)
     );
-
-    if (!Array.isArray(items) || items.length === 0) {
-      return baseline.filter(b => b && !deletedSet.has(String(b.id || '')));
-    }
-
-    const normalizedItems = items.filter(c => c && typeof c === 'object').map(sanitizeCheckpointTemplate);
-    const usedItemIndices = new Set<number>();
-    const missingFromBaseline: RoundCheckpoint[] = [];
-
-    for (const baseChk of baseline) {
-      if (!baseChk || !baseChk.id || deletedSet.has(String(baseChk.id))) continue;
-
-      let matchIdx = normalizedItems.findIndex((it, idx) => !usedItemIndices.has(idx) && it.id === baseChk.id);
-      if (matchIdx < 0) {
-        const bTitle = String(baseChk.title || '').trim().toLowerCase();
-        const bArea = String(baseChk.area || '').trim().toLowerCase();
-        matchIdx = normalizedItems.findIndex(
-          (it, idx) =>
-            !usedItemIndices.has(idx) &&
-            String(it.title || '').trim().toLowerCase() === bTitle &&
-            String(it.area || '').trim().toLowerCase() === bArea
-        );
-      }
-
-      if (matchIdx >= 0) {
-        usedItemIndices.add(matchIdx);
-      } else {
-        missingFromBaseline.push(baseChk);
-      }
-    }
-
-    return missingFromBaseline.length > 0
-      ? [...normalizedItems, ...missingFromBaseline]
-      : normalizedItems;
+    return baseline.filter(b => b && !deletedSet.has(String(b.id || '')));
   };
 
   const [roundTemplate, setRoundTemplate] = useState<RoundCheckpoint[]>(() => {
@@ -3700,6 +3785,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
                 ampState: existingField?.ampState || (existingField?.value === 0 ? 'Apagado' : (tplF.ampState || 'Encendido')),
                 photoUrl: existingField?.photoUrl,
                 photos: existingField?.photos,
+                photoClientIds: existingField?.photoClientIds,
                 lastNonZeroValue: existingField?.lastNonZeroValue
               };
             })
@@ -3715,6 +3801,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           notes: existing.notes !== undefined ? existing.notes : '',
           photoUrl: existing.photoUrl,
           photos: existing.photos,
+          photoClientIds: existing.photoClientIds,
           measurementFields: mergedFields,
           lastNonZeroValue: existing.lastNonZeroValue
         };
@@ -5529,6 +5616,19 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }
     }).catch(() => {});
 
+    idbGet<TechnicianSchedule[]>(STORAGE_KEYS.SCHEDULES).then(idbScheds => {
+      if (isInitialFetchDone.current || (schedulesRef.current && schedulesRef.current.length > 0)) return;
+      if (Array.isArray(idbScheds) && idbScheds.length > 0) {
+        const deletedIds = getDeletedScheduleIds();
+        const filtered = idbScheds.filter(s => s && s.id && !deletedIds.has(s.id) && !isLegacyMockSchedule(s));
+        if (filtered.length > 0) {
+          schedulesRef.current = filtered;
+          setSchedules(filtered);
+          safeSetItem(STORAGE_KEYS.SCHEDULES, JSON.stringify(filtered));
+        }
+      }
+    }).catch(() => {});
+
     idbGet<BitacoraEntry[]>(STORAGE_KEYS.BITACORA).then(idbBit => {
       if (isInitialFetchDone.current) return;
       if (idbBit && Array.isArray(idbBit) && idbBit.length > 0) {
@@ -5553,6 +5653,21 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const hasPendingLocalChanges = useRef(false);
   const lastCollectionMutationAtRef = useRef<Record<string, number>>({});
   const bgPhotoSyncingRoundIdsRef = useRef<Set<string>>(new Set());
+  const reopenInFlightRoundIdsRef = useRef<Set<string>>(new Set());
+  const removedRoundPhotoKeysRef = useRef<Map<string, Set<string>>>(new Map());
+  const recordRemovedPhotoKeys = (roundId: string, keys: Array<string | undefined | null>) => {
+    if (!roundId) return;
+    let set = removedRoundPhotoKeysRef.current.get(roundId);
+    if (!set) {
+      set = new Set<string>();
+      removedRoundPhotoKeysRef.current.set(roundId, set);
+    }
+    for (const k of keys) {
+      if (typeof k === 'string' && k.trim()) {
+        set.add(k.trim());
+      }
+    }
+  };
   const markCollectionMutation = (collection: string) => {
     lastCollectionMutationAtRef.current[collection] = Date.now();
   };
@@ -5750,8 +5865,21 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             activeRoundRef.current.status === 'en_progreso' &&
             !activeRoundRef.current.completedAt;
           const serverMatch = cleanRounds.find((r: any) => r && r.id === activeId);
+          const localReopenTs = activeRoundRef.current.isReopened
+            ? (new Date(activeRoundRef.current.reopenedAt || activeRoundRef.current.lastUpdated || 0).getTime() || 0)
+            : 0;
+          const serverCompletedTs = serverMatch
+            ? (new Date(serverMatch.completedAt || serverMatch.lastUpdated || 0).getTime() || 0)
+            : 0;
+          const isActiveReopenedNewer = Boolean(
+            activeRoundRef.current.isReopened &&
+            activeRoundRef.current.status === 'en_progreso' &&
+            (reopenInFlightRoundIdsRef.current.has(activeId) || localReopenTs >= serverCompletedTs)
+          );
           const isCompletedOnServer = Boolean(
-            serverMatch && (serverMatch.status === 'completada' || (serverMatch.completedAt && serverMatch.technicianSignature))
+            !isActiveReopenedNewer &&
+            serverMatch &&
+            (serverMatch.status === 'completada' || (serverMatch.completedAt && serverMatch.technicianSignature))
           );
 
           if (isDeletedOnServer || isCompletedOnServer) {
@@ -6285,15 +6413,33 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             }
 
             const incomingRound = payload.round as DailyRound;
-            const isIncomingCompleted = incomingRound.status === 'completada' || Boolean(incomingRound.completedAt && incomingRound.technicianSignature);
+            const isIncomingReopenedActive = Boolean(
+              incomingRound.isReopened &&
+              incomingRound.status === 'en_progreso' &&
+              !incomingRound.completedAt &&
+              !incomingRound.technicianSignature
+            );
+            const isIncomingCompleted = !isIncomingReopenedActive && (
+              incomingRound.status === 'completada' ||
+              Boolean(incomingRound.completedAt && incomingRound.technicianSignature)
+            );
 
             if (getDeletedRoundIds().has(incomingRound.id) || isRecentlyLocallyDeleted(incomingRound.id)) {
               return;
             }
 
-            if (isIncomingCompleted) {
-              completedRoundIdsRef.current.add(incomingRound.id);
-              unmarkDeletedRoundId(incomingRound.id);
+            if (isIncomingReopenedActive) {
+              completedRoundIdsRef.current.delete(incomingRound.id);
+            } else if (isIncomingCompleted) {
+              const localActive = activeRoundRef.current;
+              const localReopenTs = (localActive?.id === incomingRound.id && localActive?.isReopened)
+                ? (new Date(localActive.reopenedAt || localActive.lastUpdated || 0).getTime() || 0)
+                : 0;
+              const incCloseTs = new Date(incomingRound.completedAt || incomingRound.lastUpdated || 0).getTime() || 0;
+              if (!(localActive?.id === incomingRound.id && localActive?.isReopened && (reopenInFlightRoundIdsRef.current.has(incomingRound.id) || localReopenTs >= incCloseTs))) {
+                completedRoundIdsRef.current.add(incomingRound.id);
+                unmarkDeletedRoundId(incomingRound.id);
+              }
             }
             const currentActiveId = activeRoundRef.current?.id;
             const deletedIds = getDeletedRoundIds();
@@ -6302,7 +6448,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
               roundsRef.current = merged;
               setRounds(merged);
               idbSet(STORAGE_KEYS.ROUNDS, merged).catch(() => {});
-              if (isIncomingCompleted) {
+              if (isIncomingCompleted || isIncomingReopenedActive) {
                 safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(merged));
               }
             }
@@ -6312,7 +6458,18 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
               activeRoundRef.current?.id === incomingRound.id
             );
 
-            if (isIncomingCompleted && isMatchingActive) {
+            const localActiveReopenTs = (isMatchingActive && activeRoundRef.current?.isReopened)
+              ? (new Date(activeRoundRef.current.reopenedAt || activeRoundRef.current.lastUpdated || 0).getTime() || 0)
+              : 0;
+            const incomingClosedTs = new Date(incomingRound.completedAt || incomingRound.lastUpdated || 0).getTime() || 0;
+            const skipClearActiveBecauseReopened = Boolean(
+              isMatchingActive &&
+              activeRoundRef.current?.isReopened &&
+              activeRoundRef.current?.status === 'en_progreso' &&
+              (reopenInFlightRoundIdsRef.current.has(incomingRound.id) || localActiveReopenTs >= incomingClosedTs)
+            );
+
+            if (isIncomingCompleted && isMatchingActive && !skipClearActiveBecauseReopened) {
               activeRoundRef.current = null;
               setActiveRound(null);
               localStorage.removeItem(STORAGE_KEYS.ACTIVE_ROUND);
@@ -9800,6 +9957,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     userId: round.userId,
     userEmail: round.userEmail,
     status: round.status,
+    isReopened: round.isReopened,
+    reopenedAt: round.reopenedAt,
     compliancePercentage: round.compliancePercentage,
     lastUpdated: round.lastUpdated,
     lastHeartbeat: round.lastHeartbeat
@@ -9853,7 +10012,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     if (syncedSet.has(hash)) return;
 
     const metaLite = getRoundMetaLite(round);
-    uploadSingleRoundChunk(round.id, { roundMeta: metaLite, checkpoint: chk, skipBroadcast: true }, 20000, 1).then(ok => {
+    const removedPhotoKeys = Array.from(removedRoundPhotoKeysRef.current.get(round.id) || []);
+    uploadSingleRoundChunk(round.id, { roundMeta: metaLite, checkpoint: chk, removedPhotoKeys, skipBroadcast: true }, 20000, 1).then(ok => {
       if (ok) {
         syncedSet?.add(hash);
       }
@@ -9861,13 +10021,19 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   };
 
   const buildLightweightRoundPayload = (round: DailyRound, stripSyncedPhotos: boolean): any => {
-    if (!stripSyncedPhotos) return round;
+    const removedPhotoKeys = Array.from(removedRoundPhotoKeysRef.current.get(round.id) || []);
+    if (!stripSyncedPhotos) {
+      return removedPhotoKeys.length > 0 ? { ...round, removedPhotoKeys } : round;
+    }
     const syncedSet = syncedRoundChunksRef.current.get(round.id);
-    if (!syncedSet || syncedSet.size === 0) return round;
+    if (!syncedSet || syncedSet.size === 0) {
+      return removedPhotoKeys.length > 0 ? { ...round, removedPhotoKeys } : round;
+    }
 
     return {
       ...round,
       preserveServerPhotos: true,
+      ...(removedPhotoKeys.length > 0 ? { removedPhotoKeys } : {}),
       checkpoints: (round.checkpoints || []).map(chk => {
         if (!chk) return chk;
         const hash = getCheckpointPhotoHash(chk);
@@ -9897,7 +10063,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     ) {
       return;
     }
-    if ((roundsRef.current || []).some(r => r.id === round.id && r.status === 'completada')) {
+    if (!round.isReopened && (roundsRef.current || []).some(r => r.id === round.id && r.status === 'completada')) {
       return;
     }
 
@@ -9921,7 +10087,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         getDeletedRoundIds().has(roundToSync.id) ||
         isRecentlyLocallyDeleted(roundToSync.id)
       ) return;
-      if ((roundsRef.current || []).some(r => r.id === roundToSync.id && r.status === 'completada')) return;
+      if (!roundToSync.isReopened && (roundsRef.current || []).some(r => r.id === roundToSync.id && r.status === 'completada')) return;
 
       let syncedSet = syncedRoundChunksRef.current.get(roundToSync.id);
       if (!syncedSet) {
@@ -9929,8 +10095,9 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         syncedRoundChunksRef.current.set(roundToSync.id, syncedSet);
       }
 
-      // Subir en paralelo acotado (de a 3 paquetes livianos ~60 KB) las fotos aún no confirmadas
+      // Subir en paralelo acotado (de a 3 paquetes livianos) las fotos aún no confirmadas
       const metaLite = getRoundMetaLite(roundToSync);
+      const removedPhotoKeys = Array.from(removedRoundPhotoKeysRef.current.get(roundToSync.id) || []);
       const pendingPhotoChunks = (roundToSync.checkpoints || []).filter(chk => {
         if (!chk) return false;
         const hasChkPhoto = Boolean(chk.photoUrl || (chk.photos && chk.photos.length > 0) || (chk.measurementFields || []).some(f => f.photoUrl || (f.photos && f.photos.length > 0)));
@@ -9943,7 +10110,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         await Promise.all(
           batch.map(async (chk) => {
             const hash = getCheckpointPhotoHash(chk);
-            const ok = await uploadSingleRoundChunk(roundToSync.id, { roundMeta: metaLite, checkpoint: chk, skipBroadcast: true }, 18000, 1);
+            const ok = await uploadSingleRoundChunk(roundToSync.id, { roundMeta: metaLite, checkpoint: chk, removedPhotoKeys, skipBroadcast: true }, 18000, 1);
             if (ok) syncedSet!.add(hash);
           })
         );
@@ -9987,16 +10154,57 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     if (setRoundsDebounceTimer.current) clearTimeout(setRoundsDebounceTimer.current);
     setRoundsDebounceTimer.current = setTimeout(() => {
       setRounds(roundsRef.current || updatedList);
-    }, immediate ? 400 : 2500);
+    }, immediate ? 250 : 1200);
   };
 
   const activeRoundStorageTimer = useRef<any>(null);
+  const activeRoundPendingFlushRef = useRef<DailyRound | null>(null);
+  const flushActiveRoundStorageNow = useCallback((roundOverride?: DailyRound | null) => {
+    if (activeRoundStorageTimer.current) {
+      clearTimeout(activeRoundStorageTimer.current);
+      activeRoundStorageTimer.current = null;
+    }
+    const target = roundOverride || activeRoundPendingFlushRef.current || activeRoundRef.current;
+    activeRoundPendingFlushRef.current = null;
+    if (!target) return;
+    try {
+      const serialized = JSON.stringify(target);
+      safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, serialized);
+      safeSetItem('active_round_draft_backup', serialized);
+      idbSet(STORAGE_KEYS.ACTIVE_ROUND, target).catch(() => {});
+    } catch {}
+  }, []);
+
   const queueSaveActiveRoundStorage = (round: DailyRound, immediate: boolean) => {
-    // Persistencia síncrona e inmediata al 100%: Cualquier cambio se guarda al instante para que entrar al ascensor o bloquear pantalla jamás pierda un dato
-    safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(round));
-    safeSetItem('active_round_draft_backup', JSON.stringify(round));
-    idbSet(STORAGE_KEYS.ACTIVE_ROUND, round).catch(() => {});
+    activeRoundPendingFlushRef.current = round;
+    if (immediate) {
+      flushActiveRoundStorageNow(round);
+      return;
+    }
+    if (activeRoundStorageTimer.current) {
+      clearTimeout(activeRoundStorageTimer.current);
+    }
+    activeRoundStorageTimer.current = setTimeout(() => {
+      flushActiveRoundStorageNow();
+    }, 280);
   };
+
+  useEffect(() => {
+    const handleVisibilityOrHide = () => {
+      if (document.visibilityState === 'hidden') {
+        flushActiveRoundStorageNow();
+      }
+    };
+    const handlePageHide = () => {
+      flushActiveRoundStorageNow();
+    };
+    document.addEventListener('visibilitychange', handleVisibilityOrHide);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityOrHide);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [flushActiveRoundStorageNow]);
 
   const startNewRound = (shift: RoundShift, technicianName: string, customDate?: string): DailyRound | null => {
     if (currentUser && !isSectionAllowed('rondas')) {
@@ -10137,7 +10345,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     immediate: boolean = false,
     photoUrl?: string,
     photosOverride?: string[],
-    photoAction: 'append' | 'remove' | 'replace' = 'append'
+    photoAction: 'append' | 'remove' | 'replace' = 'append',
+    photoClientIdsOverride?: Record<string, string>
   ) => {
     if (!activeRoundRef.current && !activeRound) return;
     setActiveRound(prev => {
@@ -10185,32 +10394,51 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             ? chk.buttonActions
             : tplItem?.buttonActions;
 
-          const existingPhotos = mergeUniquePhotos(chk.photos, chk.photoUrl ? [chk.photoUrl] : []);
-          let finalPhotos = existingPhotos;
+          const existingSeed = mergePhotosWithClientIds([
+            { photos: [...(Array.isArray(chk.photos) ? chk.photos : []), ...(chk.photoUrl ? [chk.photoUrl] : [])], photoClientIds: chk.photoClientIds }
+          ]);
+          let finalPhotos = existingSeed.photos;
+          let finalClientIds: Record<string, string> | undefined = existingSeed.photoClientIds;
           let finalPhotoUrl = chk.photoUrl;
 
-          if (photosOverride !== undefined) {
+          if (photosOverride !== undefined || photoUrl !== undefined) {
+            const incomingList = photosOverride !== undefined
+              ? photosOverride
+              : (photoUrl ? [photoUrl] : []);
+            const incomingIds: Record<string, string> = { ...(photoClientIdsOverride || {}) };
+            for (const u of incomingList) {
+              if (u && !incomingIds[u]) {
+                incomingIds[u] = finalClientIds?.[u] || generateClientPhotoId();
+              }
+            }
+
             if (photoAction === 'remove') {
-              const removeSet = new Set(photosOverride);
-              finalPhotos = existingPhotos.filter(p => !removeSet.has(p));
+              const removeIdentities = new Set(incomingList.map(u => normalizeRoundPhotoIdentity(u)));
+              const removeCids = new Set(
+                incomingList.map(u => finalClientIds?.[u] || incomingIds[u]).filter(Boolean)
+              );
+              recordRemovedPhotoKeys(prev.id, [...incomingList, ...Array.from(removeIdentities), ...Array.from(removeCids)]);
+              const kept = finalPhotos.filter(p => {
+                const cid = finalClientIds?.[p];
+                return !incomingList.includes(p) && !removeIdentities.has(normalizeRoundPhotoIdentity(p)) && !(cid && removeCids.has(cid));
+              });
+              const rebuilt = mergePhotosWithClientIds([{ photos: kept, photoClientIds: finalClientIds }]);
+              finalPhotos = rebuilt.photos;
+              finalClientIds = rebuilt.photoClientIds;
               finalPhotoUrl = finalPhotos[finalPhotos.length - 1] || undefined;
             } else if (photoAction === 'replace') {
-              finalPhotos = mergeUniquePhotos(photosOverride);
+              const rebuilt = mergePhotosWithClientIds([{ photos: incomingList, photoClientIds: incomingIds }]);
+              finalPhotos = rebuilt.photos;
+              finalClientIds = rebuilt.photoClientIds;
               finalPhotoUrl = finalPhotos[finalPhotos.length - 1] || undefined;
             } else {
-              finalPhotos = mergeUniquePhotos(existingPhotos, photosOverride);
+              const rebuilt = mergePhotosWithClientIds([
+                { photos: finalPhotos, photoClientIds: finalClientIds },
+                { photos: incomingList, photoClientIds: incomingIds }
+              ]);
+              finalPhotos = rebuilt.photos;
+              finalClientIds = rebuilt.photoClientIds;
               finalPhotoUrl = finalPhotos[finalPhotos.length - 1] || finalPhotoUrl;
-            }
-          } else if (photoUrl !== undefined) {
-            if (photoAction === 'remove' && photoUrl) {
-              finalPhotos = existingPhotos.filter(p => p !== photoUrl);
-              finalPhotoUrl = finalPhotos[finalPhotos.length - 1] || undefined;
-            } else if (photoAction === 'replace') {
-              finalPhotos = photoUrl ? mergeUniquePhotos([photoUrl]) : [];
-              finalPhotoUrl = photoUrl || undefined;
-            } else if (photoUrl) {
-              finalPhotos = mergeUniquePhotos(existingPhotos, [photoUrl]);
-              finalPhotoUrl = photoUrl;
             }
           }
 
@@ -10225,7 +10453,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             ampState: finalAmpState,
             lastNonZeroValue: finalLastNonZero,
             photoUrl: finalPhotoUrl,
-            photos: finalPhotos.length > 0 ? finalPhotos : undefined
+            photos: finalPhotos.length > 0 ? finalPhotos : undefined,
+            photoClientIds: finalClientIds
           };
         }
         return chk;
@@ -10243,7 +10472,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         lastHeartbeat: nowIso
       };
       activeRoundRef.current = updated;
-      queueSaveActiveRoundStorage(updated, true);
+      queueSaveActiveRoundStorage(updated, immediate);
 
       const updatedList = (roundsRef.current || []).map(r => r.id === updated.id ? updated : r);
       if (!updatedList.some(r => r.id === updated.id)) {
@@ -10268,7 +10497,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     immediate: boolean = false,
     photoUrl?: string,
     photosOverride?: string[],
-    photoAction: 'append' | 'remove' | 'replace' = 'append'
+    photoAction: 'append' | 'remove' | 'replace' = 'append',
+    photoClientIdsOverride?: Record<string, string>
   ) => {
     if (!activeRoundRef.current && !activeRound) return;
     setActiveRound(prev => {
@@ -10294,32 +10524,51 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
               ? currentField.lastNonZeroValue
               : (typeof currentField.value === 'number' && currentField.value !== 0 ? currentField.value : (currentField.minValue ?? 0));
 
-            const existingFieldPhotos = mergeUniquePhotos(currentField.photos, currentField.photoUrl ? [currentField.photoUrl] : []);
-            let finalFieldPhotos = existingFieldPhotos;
+            const existingFieldSeed = mergePhotosWithClientIds([
+              { photos: [...(Array.isArray(currentField.photos) ? currentField.photos : []), ...(currentField.photoUrl ? [currentField.photoUrl] : [])], photoClientIds: currentField.photoClientIds }
+            ]);
+            let finalFieldPhotos = existingFieldSeed.photos;
+            let finalFieldClientIds: Record<string, string> | undefined = existingFieldSeed.photoClientIds;
             let finalFieldPhotoUrl = currentField.photoUrl;
 
-            if (photosOverride !== undefined) {
+            if (photosOverride !== undefined || photoUrl !== undefined) {
+              const incomingList = photosOverride !== undefined
+                ? photosOverride
+                : (photoUrl ? [photoUrl] : []);
+              const incomingIds: Record<string, string> = { ...(photoClientIdsOverride || {}) };
+              for (const u of incomingList) {
+                if (u && !incomingIds[u]) {
+                  incomingIds[u] = finalFieldClientIds?.[u] || generateClientPhotoId();
+                }
+              }
+
               if (photoAction === 'remove') {
-                const removeSet = new Set(photosOverride);
-                finalFieldPhotos = existingFieldPhotos.filter(p => !removeSet.has(p));
+                const removeIdentities = new Set(incomingList.map(u => normalizeRoundPhotoIdentity(u)));
+                const removeCids = new Set(
+                  incomingList.map(u => finalFieldClientIds?.[u] || incomingIds[u]).filter(Boolean)
+                );
+                recordRemovedPhotoKeys(prev.id, [...incomingList, ...Array.from(removeIdentities), ...Array.from(removeCids)]);
+                const kept = finalFieldPhotos.filter(p => {
+                  const cid = finalFieldClientIds?.[p];
+                  return !incomingList.includes(p) && !removeIdentities.has(normalizeRoundPhotoIdentity(p)) && !(cid && removeCids.has(cid));
+                });
+                const rebuilt = mergePhotosWithClientIds([{ photos: kept, photoClientIds: finalFieldClientIds }]);
+                finalFieldPhotos = rebuilt.photos;
+                finalFieldClientIds = rebuilt.photoClientIds;
                 finalFieldPhotoUrl = finalFieldPhotos[finalFieldPhotos.length - 1] || undefined;
               } else if (photoAction === 'replace') {
-                finalFieldPhotos = mergeUniquePhotos(photosOverride);
+                const rebuilt = mergePhotosWithClientIds([{ photos: incomingList, photoClientIds: incomingIds }]);
+                finalFieldPhotos = rebuilt.photos;
+                finalFieldClientIds = rebuilt.photoClientIds;
                 finalFieldPhotoUrl = finalFieldPhotos[finalFieldPhotos.length - 1] || undefined;
               } else {
-                finalFieldPhotos = mergeUniquePhotos(existingFieldPhotos, photosOverride);
+                const rebuilt = mergePhotosWithClientIds([
+                  { photos: finalFieldPhotos, photoClientIds: finalFieldClientIds },
+                  { photos: incomingList, photoClientIds: incomingIds }
+                ]);
+                finalFieldPhotos = rebuilt.photos;
+                finalFieldClientIds = rebuilt.photoClientIds;
                 finalFieldPhotoUrl = finalFieldPhotos[finalFieldPhotos.length - 1] || finalFieldPhotoUrl;
-              }
-            } else if (photoUrl !== undefined) {
-              if (photoAction === 'remove' && photoUrl) {
-                finalFieldPhotos = existingFieldPhotos.filter(p => p !== photoUrl);
-                finalFieldPhotoUrl = finalFieldPhotos[finalFieldPhotos.length - 1] || undefined;
-              } else if (photoAction === 'replace') {
-                finalFieldPhotos = photoUrl ? mergeUniquePhotos([photoUrl]) : [];
-                finalFieldPhotoUrl = photoUrl || undefined;
-              } else if (photoUrl) {
-                finalFieldPhotos = mergeUniquePhotos(existingFieldPhotos, [photoUrl]);
-                finalFieldPhotoUrl = photoUrl;
               }
             }
 
@@ -10330,7 +10579,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
               statusValue: resolvedStatus,
               lastNonZeroValue: !isNaN(parsedNum) && parsedNum !== 0 ? parsedNum : prevNonZeroNum,
               photoUrl: finalFieldPhotoUrl,
-              photos: finalFieldPhotos.length > 0 ? finalFieldPhotos : undefined
+              photos: finalFieldPhotos.length > 0 ? finalFieldPhotos : undefined,
+              photoClientIds: finalFieldClientIds
             };
           }
           return {
@@ -10355,7 +10605,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         lastHeartbeat: nowIso
       };
       activeRoundRef.current = updated;
-      queueSaveActiveRoundStorage(updated, true);
+      queueSaveActiveRoundStorage(updated, immediate);
 
       const updatedList = (roundsRef.current || []).map(r => r.id === updated.id ? updated : r);
       if (!updatedList.some(r => r.id === updated.id)) {
@@ -10409,38 +10659,57 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setActiveRound(prev => {
       if (!prev) return null;
       const mr: any = { ...(prev.meterReadings || {}) };
+      const filterOutPhoto = (photos: any, photoUrl: any, cidMap: Record<string, string> | undefined) => {
+        const seed = mergePhotosWithClientIds([
+          { photos: [...(Array.isArray(photos) ? photos : []), ...(photoUrl ? [photoUrl] : [])], photoClientIds: cidMap }
+        ]);
+        const targetId = normalizeRoundPhotoIdentity(target.photoUrl);
+        const targetCid = seed.photoClientIds?.[target.photoUrl];
+        recordRemovedPhotoKeys(prev.id, [target.photoUrl, targetId, targetCid]);
+        const kept = seed.photos.filter(p => {
+          const cid = seed.photoClientIds?.[p];
+          return p !== target.photoUrl && normalizeRoundPhotoIdentity(p) !== targetId && !(targetCid && cid === targetCid);
+        });
+        return mergePhotosWithClientIds([{ photos: kept, photoClientIds: seed.photoClientIds }]);
+      };
+
       if (target.targetType === 'generalWater') {
-        const list = mergeUniquePhotos(mr.waterMeterPhotos, mr.waterMeterPhotoUrl ? [mr.waterMeterPhotoUrl] : []).filter(p => p !== target.photoUrl);
-        mr.waterMeterPhotos = list.length > 0 ? list : undefined;
-        mr.waterMeterPhotoUrl = list[list.length - 1] || undefined;
+        const res = filterOutPhoto(mr.waterMeterPhotos, mr.waterMeterPhotoUrl, mr.waterPhotoClientIds);
+        mr.waterMeterPhotos = res.photos.length > 0 ? res.photos : undefined;
+        mr.waterMeterPhotoUrl = res.photos[res.photos.length - 1] || undefined;
+        mr.waterPhotoClientIds = res.photoClientIds;
       } else if (target.targetType === 'generalElectric') {
-        const list = mergeUniquePhotos(mr.electricMeterPhotos, mr.electricMeterPhotoUrl ? [mr.electricMeterPhotoUrl] : []).filter(p => p !== target.photoUrl);
-        mr.electricMeterPhotos = list.length > 0 ? list : undefined;
-        mr.electricMeterPhotoUrl = list[list.length - 1] || undefined;
+        const res = filterOutPhoto(mr.electricMeterPhotos, mr.electricMeterPhotoUrl, mr.electricPhotoClientIds);
+        mr.electricMeterPhotos = res.photos.length > 0 ? res.photos : undefined;
+        mr.electricMeterPhotoUrl = res.photos[res.photos.length - 1] || undefined;
+        mr.electricPhotoClientIds = res.photoClientIds;
       } else if (target.targetType === 'generalGas') {
-        const list = mergeUniquePhotos(mr.gasMeterPhotos, mr.gasMeterPhotoUrl ? [mr.gasMeterPhotoUrl] : []).filter(p => p !== target.photoUrl);
-        mr.gasMeterPhotos = list.length > 0 ? list : undefined;
-        mr.gasMeterPhotoUrl = list[list.length - 1] || undefined;
+        const res = filterOutPhoto(mr.gasMeterPhotos, mr.gasMeterPhotoUrl, mr.gasPhotoClientIds);
+        mr.gasMeterPhotos = res.photos.length > 0 ? res.photos : undefined;
+        mr.gasMeterPhotoUrl = res.photos[res.photos.length - 1] || undefined;
+        mr.gasPhotoClientIds = res.photoClientIds;
       } else if (target.targetType === 'customMeter' && target.customMeterId && mr.customMeters?.[target.customMeterId]) {
         const cm = mr.customMeters[target.customMeterId];
-        const list = mergeUniquePhotos(cm.photos, cm.photoUrl ? [cm.photoUrl] : []).filter(p => p !== target.photoUrl);
+        const res = filterOutPhoto(cm.photos, cm.photoUrl, cm.photoClientIds);
         mr.customMeters = {
           ...mr.customMeters,
           [target.customMeterId]: {
             ...cm,
-            photoUrl: list[list.length - 1] || undefined,
-            photos: list.length > 0 ? list : undefined
+            photoUrl: res.photos[res.photos.length - 1] || undefined,
+            photos: res.photos.length > 0 ? res.photos : undefined,
+            photoClientIds: res.photoClientIds
           }
         };
       }
       const updatedAnomalies = target.targetType === 'anomaly' && target.anomalyId
         ? (prev.anomalies || []).map(a => {
             if (a.id !== target.anomalyId) return a;
-            const list = mergeUniquePhotos(a.photos, a.photoUrl ? [a.photoUrl] : []).filter(p => p !== target.photoUrl);
+            const res = filterOutPhoto(a.photos, a.photoUrl, a.photoClientIds);
             return {
               ...a,
-              photoUrl: list[list.length - 1] || undefined,
-              photos: list.length > 0 ? list : undefined
+              photoUrl: res.photos[res.photos.length - 1] || undefined,
+              photos: res.photos.length > 0 ? res.photos : undefined,
+              photoClientIds: res.photoClientIds
             };
           })
         : prev.anomalies;
@@ -10470,19 +10739,31 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       const nextReadings: any = { ...readings };
 
       if (readings.waterMeterPhotoUrl || Array.isArray((readings as any).waterMeterPhotos)) {
-        const mergedW = mergeUniquePhotos(prevMeters.waterMeterPhotos, prevMeters.waterMeterPhotoUrl ? [prevMeters.waterMeterPhotoUrl] : [], (readings as any).waterMeterPhotos, readings.waterMeterPhotoUrl ? [readings.waterMeterPhotoUrl] : []);
-        nextReadings.waterMeterPhotos = mergedW.length > 0 ? mergedW : undefined;
-        nextReadings.waterMeterPhotoUrl = readings.waterMeterPhotoUrl || mergedW[mergedW.length - 1];
+        const mergedW = mergePhotosWithClientIds([
+          { photos: [...(Array.isArray(prevMeters.waterMeterPhotos) ? prevMeters.waterMeterPhotos : []), ...(prevMeters.waterMeterPhotoUrl ? [prevMeters.waterMeterPhotoUrl] : [])], photoClientIds: prevMeters.waterPhotoClientIds },
+          { photos: [...(Array.isArray((readings as any).waterMeterPhotos) ? (readings as any).waterMeterPhotos : []), ...(readings.waterMeterPhotoUrl ? [readings.waterMeterPhotoUrl] : [])], photoClientIds: (readings as any).waterPhotoClientIds }
+        ]);
+        nextReadings.waterMeterPhotos = mergedW.photos.length > 0 ? mergedW.photos : undefined;
+        nextReadings.waterMeterPhotoUrl = mergedW.photos[mergedW.photos.length - 1] || readings.waterMeterPhotoUrl;
+        nextReadings.waterPhotoClientIds = mergedW.photoClientIds;
       }
       if (readings.electricMeterPhotoUrl || Array.isArray((readings as any).electricMeterPhotos)) {
-        const mergedE = mergeUniquePhotos(prevMeters.electricMeterPhotos, prevMeters.electricMeterPhotoUrl ? [prevMeters.electricMeterPhotoUrl] : [], (readings as any).electricMeterPhotos, readings.electricMeterPhotoUrl ? [readings.electricMeterPhotoUrl] : []);
-        nextReadings.electricMeterPhotos = mergedE.length > 0 ? mergedE : undefined;
-        nextReadings.electricMeterPhotoUrl = readings.electricMeterPhotoUrl || mergedE[mergedE.length - 1];
+        const mergedE = mergePhotosWithClientIds([
+          { photos: [...(Array.isArray(prevMeters.electricMeterPhotos) ? prevMeters.electricMeterPhotos : []), ...(prevMeters.electricMeterPhotoUrl ? [prevMeters.electricMeterPhotoUrl] : [])], photoClientIds: prevMeters.electricPhotoClientIds },
+          { photos: [...(Array.isArray((readings as any).electricMeterPhotos) ? (readings as any).electricMeterPhotos : []), ...(readings.electricMeterPhotoUrl ? [readings.electricMeterPhotoUrl] : [])], photoClientIds: (readings as any).electricPhotoClientIds }
+        ]);
+        nextReadings.electricMeterPhotos = mergedE.photos.length > 0 ? mergedE.photos : undefined;
+        nextReadings.electricMeterPhotoUrl = mergedE.photos[mergedE.photos.length - 1] || readings.electricMeterPhotoUrl;
+        nextReadings.electricPhotoClientIds = mergedE.photoClientIds;
       }
       if (readings.gasMeterPhotoUrl || Array.isArray((readings as any).gasMeterPhotos)) {
-        const mergedG = mergeUniquePhotos(prevMeters.gasMeterPhotos, prevMeters.gasMeterPhotoUrl ? [prevMeters.gasMeterPhotoUrl] : [], (readings as any).gasMeterPhotos, readings.gasMeterPhotoUrl ? [readings.gasMeterPhotoUrl] : []);
-        nextReadings.gasMeterPhotos = mergedG.length > 0 ? mergedG : undefined;
-        nextReadings.gasMeterPhotoUrl = readings.gasMeterPhotoUrl || mergedG[mergedG.length - 1];
+        const mergedG = mergePhotosWithClientIds([
+          { photos: [...(Array.isArray(prevMeters.gasMeterPhotos) ? prevMeters.gasMeterPhotos : []), ...(prevMeters.gasMeterPhotoUrl ? [prevMeters.gasMeterPhotoUrl] : [])], photoClientIds: prevMeters.gasPhotoClientIds },
+          { photos: [...(Array.isArray((readings as any).gasMeterPhotos) ? (readings as any).gasMeterPhotos : []), ...(readings.gasMeterPhotoUrl ? [readings.gasMeterPhotoUrl] : [])], photoClientIds: (readings as any).gasPhotoClientIds }
+        ]);
+        nextReadings.gasMeterPhotos = mergedG.photos.length > 0 ? mergedG.photos : undefined;
+        nextReadings.gasMeterPhotoUrl = mergedG.photos[mergedG.photos.length - 1] || readings.gasMeterPhotoUrl;
+        nextReadings.gasPhotoClientIds = mergedG.photoClientIds;
       }
 
       const nowIso = new Date().toISOString();
@@ -10497,14 +10778,22 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         lastHeartbeat: nowIso
       };
       activeRoundRef.current = updated;
-      queueSaveActiveRoundStorage(updated, true);
+      const hasPhotoUpdate = Boolean(
+        readings.waterMeterPhotoUrl ||
+        readings.electricMeterPhotoUrl ||
+        readings.gasMeterPhotoUrl ||
+        (readings as any).waterMeterPhotos ||
+        (readings as any).electricMeterPhotos ||
+        (readings as any).gasMeterPhotos ||
+        readings.customMeters
+      );
+      queueSaveActiveRoundStorage(updated, hasPhotoUpdate);
       const updatedList = (roundsRef.current || []).map(r => r.id === updated.id ? updated : r);
       if (!updatedList.some(r => r.id === updated.id)) {
         updatedList.unshift(updated);
       }
-      roundsRef.current = updatedList;
-      setRounds(updatedList);
-      syncActiveRoundToCloud(updated);
+      queueUpdateRounds(updatedList, hasPhotoUpdate);
+      syncActiveRoundToCloud(updated, hasPhotoUpdate);
       return updated;
     });
   };
@@ -10566,13 +10855,17 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     if (!activeRoundRef.current && !activeRound) return;
     const timestamp = getLocalDateTimeString();
     const sharedId = `inc-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
-    const cleanPhotos = mergeUniquePhotos(anomaly.photos, anomaly.photoUrl ? [anomaly.photoUrl] : []);
-    const primaryPhoto = anomaly.photoUrl || cleanPhotos[cleanPhotos.length - 1] || undefined;
+    const mergedAnom = mergePhotosWithClientIds([
+      { photos: [...(Array.isArray(anomaly.photos) ? anomaly.photos : []), ...(anomaly.photoUrl ? [anomaly.photoUrl] : [])], photoClientIds: anomaly.photoClientIds }
+    ]);
+    const cleanPhotos = mergedAnom.photos;
+    const primaryPhoto = cleanPhotos[cleanPhotos.length - 1] || anomaly.photoUrl || undefined;
     const newAnomaly: RoundAnomaly = {
       ...anomaly,
       id: sharedId,
       photoUrl: primaryPhoto,
       photos: cleanPhotos.length > 0 ? cleanPhotos : undefined,
+      photoClientIds: mergedAnom.photoClientIds,
       timestamp
     };
 
@@ -10624,6 +10917,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   ): Promise<DailyRound | undefined> => {
     const currentActive = activeRoundRef.current || activeRound;
     if (!currentActive) return undefined;
+    if (completingAtomicRoundIdsRef.current.has(currentActive.id)) {
+      return undefined;
+    }
+    flushActiveRoundStorageNow(currentActive);
 
     // 1. Validación estricta ineludible del 100% de puntos y fotografías obligatorias
     const currentTpl = roundTemplateRef.current?.length ? roundTemplateRef.current : roundTemplate;
@@ -10702,7 +10999,9 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           ? f.buttonActions
           : tplField?.buttonActions;
 
-        const fieldPhotos = mergeUniquePhotos(f.photos, f.photoUrl ? [f.photoUrl] : []);
+        const fieldPhotosMerged = mergePhotosWithClientIds([
+          { photos: [...(Array.isArray(f.photos) ? f.photos : []), ...(f.photoUrl ? [f.photoUrl] : [])], photoClientIds: f.photoClientIds }
+        ]);
 
         return {
           ...f,
@@ -10710,8 +11009,9 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           value: typeof f.value === 'string' && f.value.trim() !== '' && !isNaN(Number(f.value))
             ? Number(f.value)
             : f.value,
-          photoUrl: f.photoUrl || fieldPhotos[fieldPhotos.length - 1],
-          photos: fieldPhotos.length > 0 ? fieldPhotos : undefined
+          photoUrl: fieldPhotosMerged.photos[fieldPhotosMerged.photos.length - 1] || f.photoUrl,
+          photos: fieldPhotosMerged.photos.length > 0 ? fieldPhotosMerged.photos : undefined,
+          photoClientIds: fieldPhotosMerged.photoClientIds
         };
       });
 
@@ -10739,7 +11039,9 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         }
       }
 
-      const chkPhotos = mergeUniquePhotos(chk.photos, chk.photoUrl ? [chk.photoUrl] : []);
+      const chkPhotosMerged = mergePhotosWithClientIds([
+        { photos: [...(Array.isArray(chk.photos) ? chk.photos : []), ...(chk.photoUrl ? [chk.photoUrl] : [])], photoClientIds: chk.photoClientIds }
+      ]);
 
       return {
         ...chk,
@@ -10747,28 +11049,36 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         buttonActions: resolvedButtonActions,
         currentValue: parsedCurrentVal,
         measurementFields: mappedFields,
-        photoUrl: chk.photoUrl || chkPhotos[chkPhotos.length - 1],
-        photos: chkPhotos.length > 0 ? chkPhotos : undefined,
+        photoUrl: chkPhotosMerged.photos[chkPhotosMerged.photos.length - 1] || chk.photoUrl,
+        photos: chkPhotosMerged.photos.length > 0 ? chkPhotosMerged.photos : undefined,
+        photoClientIds: chkPhotosMerged.photoClientIds,
         isAlarmActive: chkHasAlarm,
         alarmReason: alarmCheck.reason || (chkHasAlarm ? 'Equipo detectado en estado de alarma o falla durante la ronda.' : undefined)
       };
     });
 
     const finalAnomalies = [...(currentActive.anomalies || []), ...autoAnomalies].map(a => {
-      const anomPhotos = mergeUniquePhotos(a.photos, a.photoUrl ? [a.photoUrl] : []);
+      const anomPhotosMerged = mergePhotosWithClientIds([
+        { photos: [...(Array.isArray(a.photos) ? a.photos : []), ...(a.photoUrl ? [a.photoUrl] : [])], photoClientIds: a.photoClientIds }
+      ]);
       return {
         ...a,
-        photoUrl: a.photoUrl || anomPhotos[anomPhotos.length - 1],
-        photos: anomPhotos.length > 0 ? anomPhotos : undefined
+        photoUrl: anomPhotosMerged.photos[anomPhotosMerged.photos.length - 1] || a.photoUrl,
+        photos: anomPhotosMerged.photos.length > 0 ? anomPhotosMerged.photos : undefined,
+        photoClientIds: anomPhotosMerged.photoClientIds
       };
     });
 
     const resolvedClosingTechName = (signature && signature.trim()) ? signature.trim() : currentActive.technicianName;
+    const prevRoundTs = new Date(currentActive.reopenedAt || currentActive.lastUpdated || 0).getTime() || 0;
+    const closeIso = new Date(Math.max(Date.now(), prevRoundTs + 1)).toISOString();
     const optimisticCompleted: DailyRound = {
       ...currentActive,
       technicianName: resolvedClosingTechName,
       checkpoints: sanitizedCheckpoints,
       status: 'completada',
+      isReopened: false,
+      reopenedAt: undefined,
       anomalies: finalAnomalies,
       anomaliesCount: finalAnomalies.length,
       meterReadings: {
@@ -10778,8 +11088,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       generalNotes: notes,
       technicianSignature: signature,
       compliancePercentage: 100,
-      completedAt: currentActive.completedAt || new Date().toISOString(),
-      lastUpdated: new Date().toISOString()
+      completedAt: closeIso,
+      lastUpdated: closeIso
     };
 
     // 2. OPTIMISTIC UI (0ms): Cerrar la ronda al instante en UI, respaldar en IndexedDB + Cola Offline y sincronizar en segundo plano
@@ -10829,23 +11139,28 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       roundsChannel.current?.postMessage({ type: 'round_completed', round: optimisticCompleted });
     } catch (e) {}
 
-    // 3. BACKGROUND SYNC WORKER: Compresión secuencial ligera (RAM estable) + envío atómico con reintentos
+    // 3. BACKGROUND SYNC WORKER: Compresión equilibrada (1280px, q=0.75, max 260KB) + envío atómico con idempotencia estricta
     void (async () => {
       beginDbSave();
       try {
         const compressedRound = await compressRoundPhotos(optimisticCompleted, {
-          maxDimension: 800,
-          quality: 0.65,
-          maxBytes: 120 * 1024
+          maxDimension: DEFAULT_CAPTURE_MAX_DIM,
+          quality: DEFAULT_CAPTURE_QUALITY,
+          maxBytes: DEFAULT_MAX_PHOTO_BYTES
         });
 
-        // Actualizar copia local + cola pendiente con versión comprimida ligera
+        // Actualizar copia local + cola pendiente con versión comprimida equilibrada
         queuePendingOfflineRound(compressedRound);
         const compressedList = mergeRoundLists([compressedRound], roundsRef.current || [], getDeletedRoundIds());
         roundsRef.current = compressedList;
         setRounds(compressedList);
         safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(compressedList));
         idbSet(STORAGE_KEYS.ROUNDS, compressedList).catch(() => {});
+
+        const removedPhotoKeys = Array.from(removedRoundPhotoKeysRef.current.get(compressedRound.id) || []);
+        const atomicBody = JSON.stringify(
+          removedPhotoKeys.length > 0 ? { ...compressedRound, removedPhotoKeys } : compressedRound
+        );
 
         const retryDelays = [1200, 2500];
         let authoritativeRound: DailyRound | null = null;
@@ -10867,7 +11182,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
                 'Content-Type': 'application/json',
                 'X-Client-Id': clientSessionId.current
               },
-              body: JSON.stringify(compressedRound),
+              body: atomicBody,
               signal: controller.signal
             });
             clearTimeout(timeoutId);
@@ -10905,6 +11220,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           return;
         }
 
+        removedRoundPhotoKeysRef.current.delete(authoritativeRound.id);
         removePendingOfflineRound(authoritativeRound.id);
         markRoundSynced(authoritativeRound.id);
         endDbSave(true);
@@ -11101,28 +11417,47 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     notify(isInProgress ? 'Ronda en curso descartada con éxito' : 'Ronda eliminada con éxito');
   };
 
-  const resumeRound = (round: DailyRound) => {
-    if (!round) return;
-    const nowIso = new Date().toISOString();
+  const resumeRound = async (round: DailyRound) => {
+    if (!round || !round.id) return;
+    if (reopenInFlightRoundIdsRef.current.has(round.id)) return;
+
+    reopenInFlightRoundIdsRef.current.add(round.id);
+    markCollectionMutation('rounds');
+    trackLocalCreation(round.id);
+    localActionIds.current.add(round.id);
+    setTimeout(() => { localActionIds.current.delete(round.id); }, 15000);
+
+    const prevTs = new Date(round.lastUpdated || round.completedAt || round.reopenedAt || 0).getTime() || 0;
+    const nowIso = new Date(Math.max(Date.now(), prevTs + 1)).toISOString();
+
     const reopenedRound: DailyRound = {
       ...round,
       status: 'en_progreso',
+      isReopened: true,
+      reopenedAt: nowIso,
       completedAt: undefined,
       technicianSignature: undefined,
       userId: round.userId,
       technicianName: round.technicianName,
-      lastUpdated: nowIso
+      lastUpdated: nowIso,
+      lastHeartbeat: nowIso
     };
-    const reconciled = reconcileActiveRoundWithTemplate(reopenedRound, roundTemplateRef.current || roundTemplate);
+    const activeTpl = roundTemplateRef.current?.length ? roundTemplateRef.current : roundTemplate;
+    const reconciled = reconcileActiveRoundWithTemplate(reopenedRound, activeTpl);
     reconciled.status = 'en_progreso';
+    reconciled.isReopened = true;
+    reconciled.reopenedAt = nowIso;
     reconciled.completedAt = undefined;
     reconciled.technicianSignature = undefined;
+    reconciled.lastUpdated = nowIso;
+    reconciled.lastHeartbeat = nowIso;
 
     completedRoundIdsRef.current.delete(reconciled.id);
     activeRoundRef.current = reconciled;
     setActiveRound(reconciled);
     safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(reconciled));
     safeSetItem('active_round_draft_backup', JSON.stringify(reconciled));
+    idbSet(STORAGE_KEYS.ACTIVE_ROUND, reconciled).catch(() => {});
 
     const updated = (roundsRef.current || []).map(r => r.id === reconciled.id ? reconciled : r);
     if (!updated.some(r => r.id === reconciled.id)) {
@@ -11131,6 +11466,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     roundsRef.current = updated;
     setRounds(updated);
     safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(updated));
+    idbSet(STORAGE_KEYS.ROUNDS, updated).catch(() => {});
 
     setSelectedTab('rondas');
 
@@ -11138,34 +11474,101 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       roundsChannel.current?.postMessage({ type: 'active_round_updated', round: reconciled });
     } catch (e) {}
 
-    fetch('/api/rounds', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Client-Id': clientSessionId.current
-      },
-      body: JSON.stringify(reconciled)
-    }).catch(() => {});
+    beginDbSave();
+    try {
+      const putPayload: any = {
+        ...reconciled,
+        status: 'en_progreso',
+        isReopened: true,
+        reopenedAt: nowIso,
+        completedAt: null,
+        technicianSignature: null,
+        lastUpdated: nowIso,
+        lastHeartbeat: nowIso
+      };
+      const res = await fetch(`/api/rounds/${encodeURIComponent(reconciled.id)}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': clientSessionId.current
+        },
+        body: JSON.stringify(putPayload)
+      });
 
-    // Set a lock in storage to protect this round across background operations
-    localStorage.setItem('active_round_resume_lock', reconciled.id);
-    setTimeout(() => localStorage.removeItem('active_round_resume_lock'), 10000);
+      if (!res.ok) {
+        throw new Error(`Reopen PUT failed (${res.status})`);
+      }
+
+      try {
+        const resPayload = await res.json();
+        if (resPayload?.round) {
+          const serverReopened: DailyRound = {
+            ...resPayload.round,
+            status: 'en_progreso',
+            isReopened: true,
+            reopenedAt: resPayload.round.reopenedAt || nowIso,
+            completedAt: undefined,
+            technicianSignature: undefined
+          };
+          const mergedAfterReopen = mergeRoundLists([serverReopened], roundsRef.current || [], getDeletedRoundIds(), serverReopened.id);
+          roundsRef.current = mergedAfterReopen;
+          setRounds(mergedAfterReopen);
+          safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(mergedAfterReopen));
+          idbSet(STORAGE_KEYS.ROUNDS, mergedAfterReopen).catch(() => {});
+          if (activeRoundRef.current?.id === serverReopened.id) {
+            const nextActive = mergedAfterReopen.find(r => r.id === serverReopened.id) || serverReopened;
+            activeRoundRef.current = nextActive;
+            setActiveRound(nextActive);
+            safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(nextActive));
+            safeSetItem('active_round_draft_backup', JSON.stringify(nextActive));
+            idbSet(STORAGE_KEYS.ACTIVE_ROUND, nextActive).catch(() => {});
+          }
+        }
+      } catch {}
+
+      markRoundSynced(reconciled.id);
+      removePendingOfflineRound(reconciled.id);
+      setIsCloudSynced(true);
+      endDbSave(true);
+    } catch (reopenErr) {
+      console.warn('Error persisting round reopen in PostgreSQL:', reopenErr);
+      markRoundUnsynced(reconciled.id);
+      queuePendingOfflineRound(reconciled);
+      hasPendingLocalChanges.current = true;
+      endDbSave(false);
+    } finally {
+      reopenInFlightRoundIdsRef.current.delete(reconciled.id);
+    }
 
     if (round.photosDeferred && (round.photoCount ?? 1) > 0) {
       void ensureRoundFullLoaded(round.id).then(fullRound => {
         if (fullRound && activeRoundRef.current?.id === fullRound.id) {
           const reReconciled = reconcileActiveRoundWithTemplate(
-            { ...fullRound, status: 'en_progreso', completedAt: undefined, technicianSignature: undefined, lastUpdated: new Date().toISOString() },
+            {
+              ...fullRound,
+              status: 'en_progreso',
+              isReopened: true,
+              reopenedAt: nowIso,
+              completedAt: undefined,
+              technicianSignature: undefined,
+              lastUpdated: new Date().toISOString()
+            },
             roundTemplateRef.current || roundTemplate
           );
+          reReconciled.status = 'en_progreso';
+          reReconciled.isReopened = true;
+          reReconciled.reopenedAt = nowIso;
+          reReconciled.completedAt = undefined;
+          reReconciled.technicianSignature = undefined;
           activeRoundRef.current = reReconciled;
           setActiveRound(reReconciled);
           safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(reReconciled));
+          idbSet(STORAGE_KEYS.ACTIVE_ROUND, reReconciled).catch(() => {});
         }
       });
     }
 
-    notify(`Ronda reanudada: Continúa completando los puntos pendientes.`);
+    notify('Ronda reabierta y guardada en PostgreSQL: continúa editando y finalízala manualmente cuando estés listo.');
   };
 
   const updateRound = async (roundId: string, data: Partial<DailyRound>) => {

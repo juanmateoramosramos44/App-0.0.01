@@ -396,6 +396,10 @@ const PrintableDocumentOverlay: React.FC<{ payload: PrintPayload | null }> = Rea
                           key={img.id || iIdx}
                           src={img.src}
                           alt={`Logo ${iIdx + 1}`}
+                          draggable={false}
+                          onContextMenu={(e) => e.preventDefault()}
+                          onDragStart={(e) => e.preventDefault()}
+                          className="select-none pointer-events-none"
                           style={{
                             maxWidth: `${Math.min(260, Math.max(48, img.width || 120))}px`,
                             maxHeight: `${Math.min(110, Math.max(32, img.height || 60))}px`,
@@ -3839,6 +3843,39 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                 ref={editorContainerRef}
                 onInputCapture={handleEditorInputCapture}
                 onBlurCapture={handleEditorBlurCapture}
+                onContextMenuCapture={(e) => {
+                  const target = e.target as HTMLElement | null;
+                  if (
+                    target &&
+                    (target.tagName === 'IMG' ||
+                      Boolean(target.closest('#luckysheet-image-showBoxs, .luckysheet-modal-dialog-image, #luckysheet-modal-dialog-activeImage')))
+                  ) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }
+                }}
+                onDragStartCapture={(e) => {
+                  const target = e.target as HTMLElement | null;
+                  if (
+                    target &&
+                    (target.tagName === 'IMG' ||
+                      Boolean(target.closest('#luckysheet-image-showBoxs, .luckysheet-modal-dialog-image, #luckysheet-modal-dialog-activeImage')))
+                  ) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }
+                }}
+                onMouseDownCapture={(e) => {
+                  const target = e.target as HTMLElement | null;
+                  if (
+                    target &&
+                    (target.tagName === 'IMG' ||
+                      Boolean(target.closest('#luckysheet-image-showBoxs, .luckysheet-modal-dialog-image, #luckysheet-modal-dialog-activeImage')))
+                  ) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }
+                }}
                 className={`w-full relative z-0 isolate overflow-hidden bg-white excel-precision-scroll ${
                   isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[460px]'
                 }`}

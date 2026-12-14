@@ -10,6 +10,7 @@ import {
   excelSerialToUtcDate,
   formatNumberWithExcelNumFmt,
   formatUtcDateValue,
+  formatUtcDateWithNumFmt,
   getExcelColLetter,
   isExcelDateNumFmt
 } from './excelEngine';
@@ -670,35 +671,44 @@ export function fortuneSheetsToUploadedSheets(
                 : inlineText !== undefined
                   ? inlineText
                   : '';
-          const cellDateFmt = cell.ct?.fa || prevSheet?.cellStyles?.[coord]?.numFmt;
+          const prevStyle = prevSheet?.cellStyles?.[coord];
+          const prevDisplay = prevSheet?.cellDisplayValues?.[coord];
+          const prevVal = prevSheet?.rows?.[r]?.[c];
+          const cellDateFmt = cell.ct?.fa && cell.ct.fa !== 'General' ? cell.ct.fa : prevStyle?.numFmt;
           const isNumericSerialDate =
             !isMergedSlave &&
             typeof rawCellVal === 'number' &&
-            rawCellVal >= 1 &&
+            rawCellVal >= 0 &&
             rawCellVal < 2958466 &&
             (cell.ct?.t === 'd' || isExcelDateNumFmt(cellDateFmt));
+          const utcFromSerial = isNumericSerialDate
+            ? excelSerialToUtcDate(rawCellVal as number)
+            : null;
+          const strictUtcDateDisplay =
+            !isMergedSlave && (rawCellVal as unknown) instanceof Date
+              ? formatUtcDateWithNumFmt(rawCellVal as unknown as Date, cellDateFmt || 'dd/mm/yyyy')
+              : utcFromSerial
+                ? formatUtcDateWithNumFmt(utcFromSerial, cellDateFmt || 'dd/mm/yyyy')
+                : undefined;
           const normalizedVal: string | number | boolean | null =
             isMergedSlave
               ? ''
               : (rawCellVal as unknown) instanceof Date
                 ? formatUtcDateValue(rawCellVal as unknown as Date)
-                : isNumericSerialDate
-                  ? (typeof cell.m === 'string' && cell.m.trim() && !/^\d+(\.\d+)?$/.test(cell.m.trim())
-                      ? cell.m.trim()
-                      : formatUtcDateValue(excelSerialToUtcDate(rawCellVal as number)))
+                : isNumericSerialDate && utcFromSerial
+                  ? (strictUtcDateDisplay || formatUtcDateValue(utcFromSerial))
                   : (rawCellVal as string | number | boolean | null);
           rowArr.push(normalizedVal);
 
-          const prevStyle = prevSheet?.cellStyles?.[coord];
-          const prevDisplay = prevSheet?.cellDisplayValues?.[coord];
-          const prevVal = prevSheet?.rows?.[r]?.[c];
           const effectiveFmt = cell.ct?.fa && cell.ct.fa !== 'General' ? cell.ct.fa : prevStyle?.numFmt;
           const computedNumericDisplay =
             !isMergedSlave && typeof normalizedVal === 'number' && effectiveFmt
               ? formatNumberWithExcelNumFmt(normalizedVal, effectiveFmt)
               : undefined;
           if (!isMergedSlave) {
-            if (computedNumericDisplay) {
+            if (strictUtcDateDisplay) {
+              cellDisplayValues[coord] = strictUtcDateDisplay;
+            } else if (computedNumericDisplay) {
               cellDisplayValues[coord] = computedNumericDisplay;
             } else if (typeof cell.m === 'string' && cell.m !== '' && (cell.m !== String(normalizedVal) || (cell.ct?.fa && cell.ct.fa !== 'General'))) {
               cellDisplayValues[coord] = cell.m;

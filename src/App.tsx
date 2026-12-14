@@ -8,6 +8,7 @@ import { syncPushSubscriptionWithServer } from './lib/notifications';
 
 // Vista inicial eager para FCP inmediato; vistas secundarias en lazy-loading para acelerar arranque
 import { DashboardOverview } from './components/dashboard/DashboardOverview';
+import { TechnicianSchedulesView } from './components/horarios/TechnicianSchedulesView';
 import { ReportIncidentModal } from './components/incidencias/ReportIncidentModal';
 import { NotificationPermissionBanner } from './components/notifications/NotificationPermissionBanner';
 import { PWAAutoPrompt } from './components/common/PWAAutoPrompt';
@@ -19,7 +20,6 @@ const RequestsView = lazy(() => import('./components/solicitudes/RequestsView').
 const TasksView = lazy(() => import('./components/tareas/TasksView').then(m => ({ default: m.TasksView })));
 const SettingsView = lazy(() => import('./components/configuracion/SettingsView').then(m => ({ default: m.SettingsView })));
 const UsersView = lazy(() => import('./components/usuarios/UsersView').then(m => ({ default: m.UsersView })));
-const TechnicianSchedulesView = lazy(() => import('./components/horarios/TechnicianSchedulesView').then(m => ({ default: m.TechnicianSchedulesView })));
 const MetersView = lazy(() => import('./components/contadores/MetersView').then(m => ({ default: m.MetersView })));
 const BitacoraTecnicaView = lazy(() => import('./components/bitacora/BitacoraTecnicaView').then(m => ({ default: m.BitacoraTecnicaView })));
 
@@ -45,7 +45,6 @@ const MODULE_PRELOADERS: Record<string, () => Promise<unknown>> = {
   incidencias: () => import('./components/incidencias/IncidentsLiveView'),
   solicitudes: () => import('./components/solicitudes/RequestsView'),
   tareas: () => import('./components/tareas/TasksView'),
-  horarios: () => import('./components/horarios/TechnicianSchedulesView'),
   usuarios: () => import('./components/usuarios/UsersView'),
   configuraciones: () => import('./components/configuracion/SettingsView')
 };
@@ -173,75 +172,91 @@ function AppContent() {
       {/* Main Content Area: módulos visitados permanecen montados en el DOM ocultos por CSS para transición instantánea */}
       <main id="app-main-container" className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
         <ErrorBoundary sectionTitle="este módulo">
-          <Suspense fallback={null}>
-            {(effectiveTab === 'dashboard' || visitedTabs['dashboard']) && isSectionAllowed('dashboard') && (
-              <div className={effectiveTab === 'dashboard' ? 'block' : 'hidden'}>
-                <DashboardOverview 
-                  onStartRound={handleStartRoundFromDashboard}
-                />
-              </div>
-            )}
+          {(effectiveTab === 'dashboard' || visitedTabs['dashboard']) && isSectionAllowed('dashboard') && (
+            <div className={effectiveTab === 'dashboard' ? 'block' : 'hidden'}>
+              <DashboardOverview
+                onStartRound={handleStartRoundFromDashboard}
+              />
+            </div>
+          )}
 
-            {(effectiveTab === 'rondas' || visitedTabs['rondas']) && isSectionAllowed('rondas') && (
-              <div className={effectiveTab === 'rondas' ? 'block' : 'hidden'}>
+          {(effectiveTab === 'horarios' || visitedTabs['horarios']) && isSectionAllowed('horarios') && (
+            <div className={effectiveTab === 'horarios' ? 'block' : 'hidden'}>
+              <TechnicianSchedulesView />
+            </div>
+          )}
+
+          {(effectiveTab === 'rondas' || visitedTabs['rondas']) && isSectionAllowed('rondas') && (
+            <div className={effectiveTab === 'rondas' ? 'block' : 'hidden'}>
+              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-slate-200 animate-pulse" />}>
                 <DailyRoundsView />
-              </div>
-            )}
+              </Suspense>
+            </div>
+          )}
 
-            {(effectiveTab === 'bitacora' || visitedTabs['bitacora']) && isSectionAllowed('bitacora') && (
-              <div className={effectiveTab === 'bitacora' ? 'block' : 'hidden'}>
+          {(effectiveTab === 'bitacora' || visitedTabs['bitacora']) && isSectionAllowed('bitacora') && (
+            <div className={effectiveTab === 'bitacora' ? 'block' : 'hidden'}>
+              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-slate-200 animate-pulse" />}>
                 <BitacoraTecnicaView />
-              </div>
-            )}
+              </Suspense>
+            </div>
+          )}
 
-            {(effectiveTab === 'contadores' || visitedTabs['contadores']) && isSectionAllowed('contadores') && (
-              <div className={effectiveTab === 'contadores' ? 'block' : 'hidden'}>
+          {(effectiveTab === 'contadores' || visitedTabs['contadores']) && isSectionAllowed('contadores') && (
+            <div className={effectiveTab === 'contadores' ? 'block' : 'hidden'}>
+              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-slate-200 animate-pulse" />}>
                 <MetersView />
-              </div>
-            )}
+              </Suspense>
+            </div>
+          )}
 
-            {(effectiveTab === 'hojas_vida' || visitedTabs['hojas_vida']) && isSectionAllowed('hojas_vida') && (
-              <div className={effectiveTab === 'hojas_vida' ? 'block' : 'hidden'}>
+          {(effectiveTab === 'hojas_vida' || visitedTabs['hojas_vida']) && isSectionAllowed('hojas_vida') && (
+            <div className={effectiveTab === 'hojas_vida' ? 'block' : 'hidden'}>
+              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-slate-200 animate-pulse" />}>
                 <EquipmentResumeView />
-              </div>
-            )}
+              </Suspense>
+            </div>
+          )}
 
-            {(effectiveTab === 'incidencias' || visitedTabs['incidencias']) && isSectionAllowed('incidencias') && (
-              <div className={effectiveTab === 'incidencias' ? 'block' : 'hidden'}>
+          {(effectiveTab === 'incidencias' || visitedTabs['incidencias']) && isSectionAllowed('incidencias') && (
+            <div className={effectiveTab === 'incidencias' ? 'block' : 'hidden'}>
+              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-slate-200 animate-pulse" />}>
                 <IncidentsLiveView />
-              </div>
-            )}
+              </Suspense>
+            </div>
+          )}
 
-            {(effectiveTab === 'solicitudes' || visitedTabs['solicitudes']) && isSectionAllowed('solicitudes') && (
-              <div className={effectiveTab === 'solicitudes' ? 'block' : 'hidden'}>
+          {(effectiveTab === 'solicitudes' || visitedTabs['solicitudes']) && isSectionAllowed('solicitudes') && (
+            <div className={effectiveTab === 'solicitudes' ? 'block' : 'hidden'}>
+              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-slate-200 animate-pulse" />}>
                 <RequestsView />
-              </div>
-            )}
+              </Suspense>
+            </div>
+          )}
 
-            {(effectiveTab === 'tareas' || visitedTabs['tareas']) && isSectionAllowed('tareas') && (
-              <div className={effectiveTab === 'tareas' ? 'block' : 'hidden'}>
+          {(effectiveTab === 'tareas' || visitedTabs['tareas']) && isSectionAllowed('tareas') && (
+            <div className={effectiveTab === 'tareas' ? 'block' : 'hidden'}>
+              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-slate-200 animate-pulse" />}>
                 <TasksView />
-              </div>
-            )}
+              </Suspense>
+            </div>
+          )}
 
-            {(effectiveTab === 'horarios' || visitedTabs['horarios']) && isSectionAllowed('horarios') && (
-              <div className={effectiveTab === 'horarios' ? 'block' : 'hidden'}>
-                <TechnicianSchedulesView />
-              </div>
-            )}
-
-            {(effectiveTab === 'usuarios' || visitedTabs['usuarios']) && isSectionAllowed('usuarios') && (
-              <div className={effectiveTab === 'usuarios' ? 'block' : 'hidden'}>
+          {(effectiveTab === 'usuarios' || visitedTabs['usuarios']) && isSectionAllowed('usuarios') && (
+            <div className={effectiveTab === 'usuarios' ? 'block' : 'hidden'}>
+              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-slate-200 animate-pulse" />}>
                 <UsersView />
-              </div>
-            )}
+              </Suspense>
+            </div>
+          )}
 
-            {(effectiveTab === 'configuraciones' || visitedTabs['configuraciones']) && isSectionAllowed('configuraciones') && (
-              <div className={effectiveTab === 'configuraciones' ? 'block' : 'hidden'}>
+          {(effectiveTab === 'configuraciones' || visitedTabs['configuraciones']) && isSectionAllowed('configuraciones') && (
+            <div className={effectiveTab === 'configuraciones' ? 'block' : 'hidden'}>
+              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-slate-200 animate-pulse" />}>
                 <SettingsView />
-              </div>
-            )}
-          </Suspense>
+              </Suspense>
+            </div>
+          )}
         </ErrorBoundary>
       </main>
 

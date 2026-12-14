@@ -30,6 +30,7 @@ export interface RoundMeasurementField {
   statusValue?: string;
   photoUrl?: string;
   photos?: string[];
+  photoClientIds?: Record<string, string>;
   photoMode?: 'none' | 'normal' | 'ai' | 'both';
   allowPhoto?: boolean;
 }
@@ -64,6 +65,7 @@ export interface RoundCheckpoint {
   alarmReason?: string;
   photoUrl?: string;
   photos?: string[];
+  photoClientIds?: Record<string, string>;
   photoMode?: 'none' | 'normal' | 'ai' | 'both';
   allowPhoto?: boolean;
   photoRequired?: boolean;
@@ -82,6 +84,7 @@ export interface RoundAnomaly {
   timestamp: string;
   photoUrl?: string;
   photos?: string[];
+  photoClientIds?: Record<string, string>;
   resolvedBy?: string;
   resolvedAt?: string;
   resolutionNotes?: string;
@@ -123,19 +126,28 @@ export interface DailyRound {
   technicianId?: string;
   userEmail?: string;
   status: 'completada' | 'en_progreso' | 'incompleta';
+  isReopened?: boolean;
+  reopenedAt?: string;
   checkpoints: RoundCheckpoint[];
   anomaliesCount: number;
   anomalies: RoundAnomaly[];
   photos?: string[];
+  photoClientIds?: Record<string, string>;
   meterReadings: {
     waterCubicMeters?: number;
     electricKwh?: number;
     gasCubicMeters?: number;
     waterMeterPhotoUrl?: string;
+    waterMeterPhotos?: string[];
+    waterPhotoClientIds?: Record<string, string>;
     electricMeterPhotoUrl?: string;
+    electricMeterPhotos?: string[];
+    electricPhotoClientIds?: Record<string, string>;
     gasMeterPhotoUrl?: string;
+    gasMeterPhotos?: string[];
+    gasPhotoClientIds?: Record<string, string>;
     customPhotos?: Record<string, string>;
-    customMeters?: Record<string, { id?: string; name: string; unit: string; value?: number | string; photoUrl?: string; photos?: string[] }>;
+    customMeters?: Record<string, { id?: string; name: string; unit: string; value?: number | string; photoUrl?: string; photos?: string[]; photoClientIds?: Record<string, string> }>;
     poolPh?: number;
     poolChlorinePpm?: number;
     hotWaterSupplyTempC?: number;

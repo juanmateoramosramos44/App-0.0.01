@@ -334,7 +334,7 @@ function sanitizeNumFmtForSsf(numFmt: string): string {
     .replace(/\[[^\]]*\]/g, (bracket) => (/^\[(h+|m+|s+)\]$/i.test(bracket) ? bracket : ''));
 }
 
-function formatUtcDateWithNumFmt(val: Date, numFmt?: string): string {
+export function formatUtcDateWithNumFmt(val: Date, numFmt?: string): string {
   const y = val.getUTCFullYear();
   const yy = String(y).slice(-2);
   const m = String(val.getUTCMonth() + 1).padStart(2, '0');
@@ -1254,8 +1254,9 @@ export async function parseExcelFileToUploadedDocument(
     rawBase64 = arrayBufferToBase64DataUrl(workingBuffer);
   } else if (ext === 'xls') {
     // Legacy binary BIFF8 .xls upgrade via SheetJS -> clean OpenXML .xlsx
+    // Strict UTC conversion: cellDates: false avoids local-timezone Date construction in TZ=America/Bogota
     const XLSX = await import('xlsx');
-    const wbLegacy = XLSX.read(buffer, { type: 'array', cellDates: true, cellNF: true, cellStyles: true });
+    const wbLegacy = XLSX.read(buffer, { type: 'array', cellDates: false, cellNF: true, cellStyles: true });
     const convertedWb = new ExcelJS.Workbook();
     const isLegacy1904 = Boolean((wbLegacy.Workbook as any)?.WBProps?.date1904);
     (convertedWb.properties as any).date1904 = isLegacy1904;
@@ -1273,12 +1274,20 @@ export async function parseExcelFileToUploadedDocument(
             if (!wsCell) continue;
             const targetCell = excelRow.getCell(c + 1);
             const zFmt = typeof wsCell.z === 'string' && wsCell.z !== 'General' ? wsCell.z : undefined;
-            if (wsCell.v instanceof Date) {
-              targetCell.value = normalizeSheetJsDateToUtc(wsCell.v);
+            const looksLikeDateCell =
+              wsCell.t === 'd' ||
+              (wsCell.t === 'n' &&
+                typeof wsCell.v === 'number' &&
+                wsCell.v >= 0 &&
+                wsCell.v < 2958466 &&
+                ((zFmt && isExcelDateNumFmt(zFmt)) ||
+                  (typeof wsCell.w === 'string' && isExplicitDateInputString(wsCell.w))));
+            if ((wsCell as any).v instanceof Date) {
+              targetCell.value = normalizeSheetJsDateToUtc((wsCell as any).v);
               targetCell.numFmt = zFmt || 'dd/mm/yyyy';
-            } else if (wsCell.t === 'n' && typeof wsCell.v === 'number' && zFmt && isExcelDateNumFmt(zFmt)) {
+            } else if (looksLikeDateCell && typeof wsCell.v === 'number') {
               targetCell.value = excelSerialToUtcDate(wsCell.v, isLegacy1904);
-              targetCell.numFmt = zFmt;
+              targetCell.numFmt = zFmt || 'dd/mm/yyyy';
             } else if (wsCell.f) {
               targetCell.value = { formula: String(wsCell.f), result: wsCell.v ?? undefined };
               if (zFmt) targetCell.numFmt = zFmt;

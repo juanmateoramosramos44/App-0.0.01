@@ -77,10 +77,19 @@ import {
   hasCheckpointRequiredPhoto,
   isCheckpointMissingPhoto
 } from '../../utils/roundButtonUtils';
-import { compressImageFile, mergeUniquePhotos } from '../../utils/imageCompression';
+import {
+  compressImageFile,
+  mergeUniquePhotos,
+  mergePhotosWithClientIds,
+  generateClientPhotoId,
+  DEFAULT_CAPTURE_MAX_DIM,
+  DEFAULT_CAPTURE_QUALITY,
+  DEFAULT_MAX_PHOTO_BYTES
+} from '../../utils/imageCompression';
 import { useDeviceDetection } from '../../hooks/useDeviceDetection';
 import { RoundShareModal } from './RoundShareModal';
 import { SmartMeterScannerModal, MeterScanResult } from './SmartMeterScannerModal';
+import { RoundCheckpointCard, ScannerOpenRequest, RemovePhotoRequest } from './RoundCheckpointCard';
 import { downloadRoundPdf, formatShiftName } from '../../utils/roundPdfReport';
 import { Fuel } from 'lucide-react';
 
@@ -219,12 +228,81 @@ export const DailyRoundsView: React.FC = () => {
   const [newItemButtonActions, setNewItemButtonActions] = useState<Record<string, { actionType?: string; color?: string }>>({});
   const [alarmToastMessage, setAlarmToastMessage] = useState<string | null>(null);
 
-  const triggerAlarmAlert = (msg: string) => {
+  const triggerAlarmAlert = useCallback((msg: string) => {
     setAlarmToastMessage(msg);
     setTimeout(() => {
       setAlarmToastMessage((prev) => (prev === msg ? null : prev));
     }, 4500);
+  }, []);
+
+  const latestCtxCallbacksRef = useRef({
+    updateActiveRoundCheckpoint,
+    updateActiveRoundMeasurementField,
+    removeActiveRoundPhoto
+  });
+  latestCtxCallbacksRef.current = {
+    updateActiveRoundCheckpoint,
+    updateActiveRoundMeasurementField,
+    removeActiveRoundPhoto
   };
+
+  const handleCardUpdateCheckpoint = useCallback((
+    checkpointId: string,
+    value: any,
+    notes?: string,
+    updatedFields?: RoundMeasurementField[],
+    statusValue?: string,
+    ampState?: string,
+    immediate?: boolean,
+    photoUrl?: string,
+    photos?: string[],
+    photoAction?: 'append' | 'remove' | 'replace',
+    photoClientIdsOverride?: Record<string, string>
+  ) => {
+    latestCtxCallbacksRef.current.updateActiveRoundCheckpoint(
+      checkpointId,
+      value,
+      notes,
+      updatedFields,
+      statusValue,
+      ampState,
+      immediate,
+      photoUrl,
+      photos,
+      photoAction,
+      photoClientIdsOverride
+    );
+  }, []);
+
+  const handleCardUpdateField = useCallback((
+    checkpointId: string,
+    fieldIndex: number,
+    value: string | number,
+    ampState?: string,
+    statusValue?: string,
+    immediate?: boolean,
+    photoUrl?: string,
+    photos?: string[],
+    photoAction?: 'append' | 'remove' | 'replace',
+    photoClientIdsOverride?: Record<string, string>
+  ) => {
+    latestCtxCallbacksRef.current.updateActiveRoundMeasurementField(
+      checkpointId,
+      fieldIndex,
+      value,
+      ampState,
+      statusValue,
+      immediate,
+      photoUrl,
+      photos,
+      photoAction,
+      photoClientIdsOverride
+    );
+  }, []);
+
+  const handleCardRemovePhoto = useCallback((req: RemovePhotoRequest) => {
+    latestCtxCallbacksRef.current.removeActiveRoundPhoto(req);
+  }, []);
 
   const startEditingItem = (item: RoundCheckpoint) => {
     setEditingTemplateId(item.id);
@@ -451,7 +529,8 @@ export const DailyRoundsView: React.FC = () => {
 
   const [isStartingRound, setIsStartingRound] = useState(false);
   const [isSubmittingRound, setIsSubmittingRound] = useState(false);
-  const [submittingStatusText, setSubmittingStatusText] = useState('Comprimiendo fotos y preparando envío atómico...');
+  const isSubmittingRoundRef = useRef(false);
+  const [submittingStatusText, setSubmittingStatusText] = useState('Comprimiendo fotos y guardando ronda...');
   const [submitErrorMessage, setSubmitErrorMessage] = useState<string | null>(null);
   const [showOfflineModal, setShowOfflineModal] = useState(false);
   const [isNetworkOnline, setIsNetworkOnline] = useState<boolean>(() => typeof navigator !== 'undefined' ? navigator.onLine : true);
@@ -575,17 +654,17 @@ export const DailyRoundsView: React.FC = () => {
   const [previewPhotoUrl, setPreviewPhotoUrl] = useState<string | null>(null);
   const [previewPhotoTitle, setPreviewPhotoTitle] = useState<string>('Evidencia Fotográfica de la Ronda');
 
-  const isValidPhoto = (url?: string | null): boolean => {
+  const isValidPhoto = useCallback((url?: string | null): boolean => {
     if (!url || typeof url !== 'string') return false;
     if (url.includes('cached_in_db')) return false;
     return url.startsWith('data:image/') || url.startsWith('/api/files/') || url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/assets/') || url.startsWith('blob:');
-  };
+  }, []);
 
-  const openPhotoPreview = (url?: string | null, title?: string) => {
+  const openPhotoPreview = useCallback((url?: string | null, title?: string) => {
     if (!isValidPhoto(url)) return;
     setPreviewPhotoUrl(url!);
     setPreviewPhotoTitle(title || 'Evidencia Fotográfica de la Ronda');
-  };
+  }, [isValidPhoto]);
 
   const cachedRoundPhotoCounts = useMemo<Record<string, number>>(() => {
     try {
@@ -709,55 +788,85 @@ export const DailyRoundsView: React.FC = () => {
     return `${pressure} PSI • ${temp}°C ACS`;
   };
 
-  const openMeterScanner = (config: {
-    targetType: 'generalWater' | 'generalElectric' | 'generalGas' | 'customMeter' | 'checkpoint' | 'field';
-    customMeterId?: string;
-    checkpointId?: string;
-    fieldIndex?: number;
-    fieldId?: string;
-    title: string;
-    meterName: string;
-    meterTypeHint: string;
-    unit: string;
-    initialValue?: number | string;
-    initialPhotoMode?: 'ai' | 'normal';
-    allowedPhotoMode?: 'ai' | 'normal' | 'both' | 'none';
-    allowMultiple?: boolean;
-  }) => {
+  const openMeterScanner = useCallback((config: ScannerOpenRequest) => {
     setScannerConfig(config);
     setIsScannerOpen(true);
-  };
+  }, []);
 
   const handleApplyMeterReading = (result: MeterScanResult) => {
     if (!scannerConfig) return;
 
-    const capturedPhotos = mergeUniquePhotos(result.photoUrls, result.photoUrl ? [result.photoUrl] : []);
+    const rawCaptured = [
+      ...(Array.isArray(result.photoUrls) ? result.photoUrls : []),
+      ...(result.photoUrl ? [result.photoUrl] : [])
+    ];
+    const incomingClientIds: Record<string, string> = { ...(result.photoClientIds || {}) };
+    rawCaptured.forEach((p) => {
+      if (p && !incomingClientIds[p]) {
+        incomingClientIds[p] = generateClientPhotoId();
+      }
+    });
+    const capturedMerged = mergePhotosWithClientIds([
+      { photos: rawCaptured, photoClientIds: incomingClientIds }
+    ]);
+    const capturedPhotos = capturedMerged.photos;
+    const capturedIds = capturedMerged.photoClientIds;
     const latestPhoto = capturedPhotos[capturedPhotos.length - 1] || result.photoUrl;
 
     if (scannerConfig.targetType === 'generalWater') {
-      const mergedWaterPhotos = mergeUniquePhotos((meterReadings as any).waterMeterPhotos, meterReadings.waterMeterPhotoUrl ? [meterReadings.waterMeterPhotoUrl] : [], capturedPhotos);
+      const mergedWater = mergePhotosWithClientIds([
+        {
+          photos: [
+            ...((meterReadings as any).waterMeterPhotos || []),
+            ...(meterReadings.waterMeterPhotoUrl ? [meterReadings.waterMeterPhotoUrl] : [])
+          ],
+          photoClientIds: (meterReadings as any).waterPhotoClientIds
+        },
+        { photos: capturedPhotos, photoClientIds: capturedIds }
+      ]);
       const updated = {
         waterCubicMeters: result.value,
-        waterMeterPhotoUrl: latestPhoto || mergedWaterPhotos[mergedWaterPhotos.length - 1],
-        waterMeterPhotos: mergedWaterPhotos
+        waterMeterPhotoUrl: latestPhoto || mergedWater.photos[mergedWater.photos.length - 1],
+        waterMeterPhotos: mergedWater.photos,
+        waterPhotoClientIds: mergedWater.photoClientIds
       };
       setMeterReadings(p => ({ ...p, ...updated }));
       updateActiveRoundMeterReadings(updated as any);
     } else if (scannerConfig.targetType === 'generalElectric') {
-      const mergedElecPhotos = mergeUniquePhotos((meterReadings as any).electricMeterPhotos, meterReadings.electricMeterPhotoUrl ? [meterReadings.electricMeterPhotoUrl] : [], capturedPhotos);
+      const mergedElec = mergePhotosWithClientIds([
+        {
+          photos: [
+            ...((meterReadings as any).electricMeterPhotos || []),
+            ...(meterReadings.electricMeterPhotoUrl ? [meterReadings.electricMeterPhotoUrl] : [])
+          ],
+          photoClientIds: (meterReadings as any).electricPhotoClientIds
+        },
+        { photos: capturedPhotos, photoClientIds: capturedIds }
+      ]);
       const updated = {
         electricKwh: result.value,
-        electricMeterPhotoUrl: latestPhoto || mergedElecPhotos[mergedElecPhotos.length - 1],
-        electricMeterPhotos: mergedElecPhotos
+        electricMeterPhotoUrl: latestPhoto || mergedElec.photos[mergedElec.photos.length - 1],
+        electricMeterPhotos: mergedElec.photos,
+        electricPhotoClientIds: mergedElec.photoClientIds
       };
       setMeterReadings(p => ({ ...p, ...updated }));
       updateActiveRoundMeterReadings(updated as any);
     } else if (scannerConfig.targetType === 'generalGas') {
-      const mergedGasPhotos = mergeUniquePhotos((meterReadings as any).gasMeterPhotos, meterReadings.gasMeterPhotoUrl ? [meterReadings.gasMeterPhotoUrl] : [], capturedPhotos);
+      const mergedGas = mergePhotosWithClientIds([
+        {
+          photos: [
+            ...((meterReadings as any).gasMeterPhotos || []),
+            ...(meterReadings.gasMeterPhotoUrl ? [meterReadings.gasMeterPhotoUrl] : [])
+          ],
+          photoClientIds: (meterReadings as any).gasPhotoClientIds
+        },
+        { photos: capturedPhotos, photoClientIds: capturedIds }
+      ]);
       const updated = {
         gasCubicMeters: result.value,
-        gasMeterPhotoUrl: latestPhoto || mergedGasPhotos[mergedGasPhotos.length - 1],
-        gasMeterPhotos: mergedGasPhotos
+        gasMeterPhotoUrl: latestPhoto || mergedGas.photos[mergedGas.photos.length - 1],
+        gasMeterPhotos: mergedGas.photos,
+        gasPhotoClientIds: mergedGas.photoClientIds
       };
       setMeterReadings(p => ({ ...p, ...updated }));
       updateActiveRoundMeterReadings(updated as any);
@@ -765,12 +874,22 @@ export const DailyRoundsView: React.FC = () => {
       const customId = scannerConfig.customMeterId;
       const current = { ...(meterReadings.customMeters || {}) };
       const existingMeter = current[customId];
-      const mergedCustomPhotos = mergeUniquePhotos(existingMeter?.photos, existingMeter?.photoUrl ? [existingMeter.photoUrl] : [], capturedPhotos);
+      const mergedCustom = mergePhotosWithClientIds([
+        {
+          photos: [
+            ...(existingMeter?.photos || []),
+            ...(existingMeter?.photoUrl ? [existingMeter.photoUrl] : [])
+          ],
+          photoClientIds: existingMeter?.photoClientIds
+        },
+        { photos: capturedPhotos, photoClientIds: capturedIds }
+      ]);
       current[customId] = {
         ...(existingMeter || { id: customId, name: scannerConfig.meterName, unit: scannerConfig.unit }),
         value: result.value,
-        photoUrl: latestPhoto || mergedCustomPhotos[mergedCustomPhotos.length - 1],
-        photos: mergedCustomPhotos
+        photoUrl: latestPhoto || mergedCustom.photos[mergedCustom.photos.length - 1],
+        photos: mergedCustom.photos,
+        photoClientIds: mergedCustom.photoClientIds
       };
       const updated = { customMeters: current };
       setMeterReadings(p => ({ ...p, ...updated }));
@@ -795,7 +914,8 @@ export const DailyRoundsView: React.FC = () => {
           true,
           latestPhoto,
           capturedPhotos,
-          'append'
+          'append',
+          capturedIds
         );
       }
     } else if (scannerConfig.targetType === 'field' && scannerConfig.checkpointId && scannerConfig.fieldIndex !== undefined) {
@@ -816,7 +936,8 @@ export const DailyRoundsView: React.FC = () => {
           true,
           latestPhoto,
           capturedPhotos,
-          'append'
+          'append',
+          capturedIds
         );
       }
     }
@@ -882,6 +1003,7 @@ export const DailyRoundsView: React.FC = () => {
     severity: 'baja' | 'media' | 'alta' | 'urgente';
     photoUrl?: string;
     photos: string[];
+    photoClientIds?: Record<string, string>;
   }>({
     area: 'Sótano 2 - Cuarto de Bombas',
     title: '',
@@ -889,6 +1011,7 @@ export const DailyRoundsView: React.FC = () => {
     severity: 'media',
     photoUrl: '',
     photos: [],
+    photoClientIds: {}
   });
 
   const anomalyCameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -899,10 +1022,18 @@ export const DailyRoundsView: React.FC = () => {
     if (files.length === 0) return;
 
     const compressedList: string[] = [];
+    const newClientIds: Record<string, string> = {};
     for (const file of files) {
       try {
-        const compressed = await compressImageFile(file, { maxDimension: 800, quality: 0.65, maxBytes: 120 * 1024 });
-        if (compressed) compressedList.push(compressed);
+        const compressed = await compressImageFile(file, {
+          maxDimension: DEFAULT_CAPTURE_MAX_DIM,
+          quality: DEFAULT_CAPTURE_QUALITY,
+          maxBytes: DEFAULT_MAX_PHOTO_BYTES
+        });
+        if (compressed) {
+          compressedList.push(compressed);
+          newClientIds[compressed] = generateClientPhotoId();
+        }
       } catch (err) {
         console.warn('Error comprimiendo foto de incidencia:', err);
       }
@@ -910,11 +1041,18 @@ export const DailyRoundsView: React.FC = () => {
 
     if (compressedList.length > 0) {
       setAnomalyForm(prev => {
-        const nextPhotos = mergeUniquePhotos(prev.photos, prev.photoUrl ? [prev.photoUrl] : [], compressedList);
+        const merged = mergePhotosWithClientIds([
+          {
+            photos: [...prev.photos, ...(prev.photoUrl ? [prev.photoUrl] : [])],
+            photoClientIds: prev.photoClientIds
+          },
+          { photos: compressedList, photoClientIds: newClientIds }
+        ]);
         return {
           ...prev,
-          photos: nextPhotos,
-          photoUrl: nextPhotos[nextPhotos.length - 1] || prev.photoUrl || ''
+          photos: merged.photos,
+          photoUrl: merged.photos[merged.photos.length - 1] || prev.photoUrl || '',
+          photoClientIds: merged.photoClientIds
         };
       });
     }
@@ -937,7 +1075,7 @@ export const DailyRoundsView: React.FC = () => {
   const handleFinishRound = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (!activeRound) return;
+    if (!activeRound || isSubmittingRoundRef.current || isSubmittingRound) return;
 
     const templateLength = roundTemplate?.length || 0;
     const incompleteCheckpoints = getIncompleteCheckpoints(activeRound.checkpoints, roundTemplate);
@@ -964,21 +1102,28 @@ export const DailyRoundsView: React.FC = () => {
       return;
     }
 
-    // Optimistic UI (0ms): cierra la ronda al instante sin esperar red ni bloquear la pantalla;
-    // la compresión secuencial y subida atómica se ejecutan en segundo plano con cola de reintentos.
+    // Lock strict idempotency submit button until completeActiveRound resolves
+    isSubmittingRoundRef.current = true;
+    setIsSubmittingRound(true);
+    setSubmittingStatusText('Comprimiendo fotos y guardando ronda...');
     setSubmitErrorMessage(null);
     setShowOfflineModal(false);
-    setIsSubmittingRound(false);
 
-    await completeActiveRound(
-      meterReadings,
-      generalNotes,
-      finalSignature,
-      false
-    );
     try {
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    } catch {}
+      await completeActiveRound(
+        meterReadings,
+        generalNotes,
+        finalSignature,
+        false,
+        (stage) => setSubmittingStatusText(stage)
+      );
+      try {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } catch {}
+    } finally {
+      isSubmittingRoundRef.current = false;
+      setIsSubmittingRound(false);
+    }
   };
 
   const handleAddAnomalySubmit = (e: React.FormEvent) => {
@@ -987,7 +1132,12 @@ export const DailyRoundsView: React.FC = () => {
       notify('⚠️ Por favor completa el título y la descripción del inconveniente detectado.');
       return;
     }
-    const mergedAnomPhotos = mergeUniquePhotos(anomalyForm.photos, anomalyForm.photoUrl ? [anomalyForm.photoUrl] : []);
+    const mergedAnom = mergePhotosWithClientIds([
+      {
+        photos: [...anomalyForm.photos, ...(anomalyForm.photoUrl ? [anomalyForm.photoUrl] : [])],
+        photoClientIds: anomalyForm.photoClientIds
+      }
+    ]);
     addRoundAnomaly({
       area: anomalyForm.area,
       title: anomalyForm.title,
@@ -995,8 +1145,9 @@ export const DailyRoundsView: React.FC = () => {
       severity: anomalyForm.severity,
       status: 'pendiente',
       registeredBy: activeRound?.technicianName || detectedTechnicianName,
-      photoUrl: mergedAnomPhotos[mergedAnomPhotos.length - 1] || anomalyForm.photoUrl || undefined,
-      photos: mergedAnomPhotos.length > 0 ? mergedAnomPhotos : undefined,
+      photoUrl: mergedAnom.photos[mergedAnom.photos.length - 1] || anomalyForm.photoUrl || undefined,
+      photos: mergedAnom.photos.length > 0 ? mergedAnom.photos : undefined,
+      photoClientIds: Object.keys(mergedAnom.photoClientIds).length > 0 ? mergedAnom.photoClientIds : undefined,
     });
     setAnomalyForm({
       area: 'Sótano 2 - Cuarto de Bombas',
@@ -1005,6 +1156,7 @@ export const DailyRoundsView: React.FC = () => {
       severity: 'media',
       photoUrl: '',
       photos: [],
+      photoClientIds: {}
     });
     setShowAnomalyModal(false);
   };
@@ -1012,6 +1164,8 @@ export const DailyRoundsView: React.FC = () => {
   // Helper to verify if a round is genuinely completed at 100% (Unified 1:1 parity with KPI dashboard & system records)
   const isRoundTruly100 = useCallback((r: DailyRound): boolean => {
     if (!r) return false;
+    // Never treat an explicitly reopened or in-progress round as completed
+    if (r.isReopened === true || r.status === 'en_progreso') return false;
     if (r.status === 'completada' || Boolean(r.completedAt && r.technicianSignature)) return true;
     const chks = r.checkpoints || [];
     if (chks.length === 0) return false;
@@ -1390,791 +1544,21 @@ export const DailyRoundsView: React.FC = () => {
 
                 {/* List of checkpoint cards with dark, clear borders and spacing */}
                 <div className="p-3 sm:p-4.5 space-y-3.5">
-                  {items.map((chk, itemIdx) => {
-                    const currentButtonAction = chk.statusValue 
-                      ? getCheckpointButtonAction(chk, chk.statusValue, roundTemplate) 
-                      : 'default';
-                    const isOff = currentButtonAction === 'turn_off';
-                    const parsedCurrentVal = typeof chk.currentValue === 'number' 
-                      ? chk.currentValue 
-                      : parseFloat(String(chk.currentValue || '').replace(',', '.'));
-                    const isOutOfRange = !isOff &&
-                      chk.type === 'numeric' &&
-                      !isNaN(parsedCurrentVal) &&
-                      chk.currentValue !== '' && chk.currentValue !== undefined &&
-                      ((chk.minValue !== undefined && parsedCurrentVal < chk.minValue) ||
-                       (chk.maxValue !== undefined && parsedCurrentVal > chk.maxValue));
-
-                    const alarmCheck = isCheckpointAlarmActive(chk, roundTemplate);
-                    const isAlarm = alarmCheck.isAlarm || isOutOfRange;
-
-                    const isHighlighted = highlightedCheckpointId === chk.id;
-
-                    return (
-                      <div 
-                        key={`${chk.id || 'chk'}-${itemIdx}`} 
-                        id={`checkpoint-item-${chk.id}-${itemIdx}`}
-                        className={`rounded-xl border-2 overflow-hidden transition-all duration-300 ${
-                          isHighlighted
-                            ? 'border-amber-500 ring-4 ring-amber-400/80 ring-offset-2 bg-amber-50/40 shadow-xl'
-                            : isAlarm 
-                              ? 'border-rose-500 bg-rose-50/40 shadow-sm ring-2 ring-rose-300' 
-                              : 'bg-white border-slate-300 hover:border-blue-500/80 shadow-xs'
-                        }`}
-                      >
-                        {/* Checkpoint Header and Main Controls */}
-                        <div className="p-4 sm:p-4.5 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
-                          <div className="flex items-start space-x-3 flex-1 min-w-0">
-                            <span className="w-6 h-6 rounded-lg bg-slate-900 text-white flex items-center justify-center font-bold text-xs shrink-0 mt-0.5 shadow-2xs">
-                              {itemIdx + 1}
-                            </span>
-                            <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 shadow-2xs border ${
-                              isAlarm ? 'bg-rose-100 border-rose-300 text-rose-700' : 'bg-slate-100 border-slate-200 text-slate-700'
-                            }`}>
-                              {getRoundItemIcon(chk.title, chk.category)}
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center space-x-2 flex-wrap gap-y-1">
-                                <span className="text-sm font-extrabold text-slate-900">{chk.title}</span>
-                                {isAlarm && (
-                                  <span className="text-[10px] bg-rose-600 text-white border border-rose-700 px-2 py-0.5 rounded-md font-extrabold flex items-center space-x-1 shadow-2xs animate-pulse">
-                                    <AlertTriangle className="w-3 h-3 mr-0.5 shrink-0" />
-                                    <span>¡ALARMA DETECTADA!</span>
-                                  </span>
-                                )}
-                                {chk.isCritical && (
-                                  <span className="text-[10px] bg-rose-100 text-rose-800 border border-rose-300 px-2 py-0.5 rounded-md font-bold">
-                                    ⚠️ Crítico
-                                  </span>
-                                )}
-                                {chk.category && (
-                                  <span className="text-[10px] bg-slate-100 text-slate-700 font-semibold px-2 py-0.5 rounded-md border border-slate-200 capitalize">
-                                    {chk.category}
-                                  </span>
-                                )}
-                                {chk.equipmentRef && (
-                                  <span className="text-[10px] bg-blue-50 text-blue-700 border border-blue-200 px-2 py-0.5 rounded-md font-mono font-bold">
-                                    TAG: {chk.equipmentRef}
-                                  </span>
-                                )}
-                                {isCheckpointPhotoRequired(chk, roundTemplate) && (
-                                  hasCheckpointRequiredPhoto(chk) ? (
-                                    <span className="text-[10px] bg-emerald-50 text-emerald-800 border border-emerald-300 px-2 py-0.5 rounded-md font-bold flex items-center gap-1">
-                                      <Camera className="w-3 h-3 text-emerald-600" />
-                                      <span>Foto obligatoria ✓</span>
-                                    </span>
-                                  ) : (
-                                    <span className="text-[10px] bg-rose-100 text-rose-800 border border-rose-300 px-2 py-0.5 rounded-md font-extrabold flex items-center gap-1 animate-pulse">
-                                      <Camera className="w-3 h-3 text-rose-600" />
-                                      <span>Foto obligatoria</span>
-                                    </span>
-                                  )
-                                )}
-                                {isCheckpointComplete(chk, roundTemplate) ? (
-                                  <span className="text-[10px] bg-emerald-100 text-emerald-800 border border-emerald-300 px-2 py-0.5 rounded-md font-bold flex items-center gap-0.5">
-                                    <Check className="w-3 h-3 text-emerald-600" />
-                                    <span>OK ✓</span>
-                                  </span>
-                                ) : isCheckpointMissingPhoto(chk, roundTemplate) ? (
-                                  <span className="text-[10px] bg-rose-100 text-rose-900 border border-rose-300 px-2 py-0.5 rounded-md font-bold flex items-center gap-0.5">
-                                    <Camera className="w-3 h-3 text-rose-600" />
-                                    <span>Falta foto obligatoria</span>
-                                  </span>
-                                ) : (
-                                  <span className="text-[10px] bg-amber-100 text-amber-900 border border-amber-300 px-2 py-0.5 rounded-md font-bold flex items-center gap-0.5">
-                                    <Clock className="w-3 h-3 text-amber-600" />
-                                    <span>Cifra pendiente</span>
-                                  </span>
-                                )}
-                              </div>
-                              {chk.instructions && (
-                                <p className="text-[11px] text-blue-800 bg-blue-50 border border-blue-200 rounded-lg px-2.5 py-1 mt-1.5 inline-flex items-center font-medium">
-                                  <Info className="w-3.5 h-3.5 mr-1.5 text-blue-600 shrink-0" />
-                                  <span>{chk.instructions}</span>
-                                </p>
-                              )}
-                              {isAlarm && alarmCheck.reason && (
-                                <p className="text-[11px] text-rose-900 bg-rose-100/90 border border-rose-300 rounded-lg px-2.5 py-1 mt-1.5 flex items-center font-bold">
-                                  <AlertTriangle className="w-3.5 h-3.5 mr-1.5 text-rose-600 shrink-0" />
-                                  <span>{alarmCheck.reason}</span>
-                                </p>
-                              )}
-                              {chk.measurementFields && chk.measurementFields.length > 0 ? (
-                                <div className="flex flex-wrap gap-1.5 mt-2">
-                                  {chk.measurementFields.map((f, i) => (
-                                    f.minValue !== undefined && f.maxValue !== undefined ? (
-                                      <span key={i} className="text-[11px] text-slate-700 bg-slate-100 px-2.5 py-0.5 rounded-lg border border-slate-300 font-medium">
-                                        {f.name ? `${f.name}: ` : `Medición ${i+1}: `}
-                                        <strong className="text-slate-900 font-bold ml-1">{f.minValue} a {f.maxValue} {f.unit || '°C'}</strong>
-                                      </span>
-                                    ) : null
-                                  ))}
-                                </div>
-                              ) : chk.minValue !== undefined && chk.maxValue !== undefined && (
-                                <p className="text-[11px] text-slate-600 mt-1.5 font-medium">
-                                  Rango seguro: <span className="font-bold text-slate-900 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">{chk.minValue} a {chk.maxValue} {chk.unit}</span>
-                                </p>
-                              )}
-                            </div>
-                          </div>
-
-                          {/* Input Control */}
-                          <div className="flex flex-col items-stretch sm:items-end w-full lg:w-auto shrink-0 space-y-2">
-                             {(chk.type === 'ok_nok' || chk.type === 'options') ? (
-                              <div className="flex flex-wrap items-center gap-1.5 justify-start sm:justify-end w-full sm:w-auto max-w-full">
-                                {(chk.options && chk.options.length > 0 ? chk.options : ['OK', 'En Observación', 'NO OK']).map(opt => {
-                                  const isSelected = chk.currentValue === opt || chk.statusValue === opt;
-                                  const actionType = getCheckpointButtonAction(chk, opt, roundTemplate);
-                                  const isOffBtn = actionType === 'turn_off';
-                                  const isEncBtn = actionType === 'turn_on';
-                                  const isFailBtn = actionType === 'failure';
-                                  const actionCfg = chk.buttonActions?.[opt];
-                                  const buttonStyle = getButtonColorClass(opt, isSelected, actionCfg?.color);
-
-                                  return (
-                                    <button
-                                      key={opt}
-                                      type="button"
-                                      onClick={() => {
-                                        const newAmpState = isOffBtn ? 'Apagado' : (isEncBtn ? 'Encendido' : (chk.ampState || 'Encendido'));
-                                        const updatedFields = chk.measurementFields ? chk.measurementFields.map(f => {
-                                          const currentVal = typeof f.value === 'number' ? f.value : parseFloat(f.value as any);
-                                          const prevNonZero = f.lastNonZeroValue || (!isNaN(currentVal) && currentVal > 0 ? currentVal : (f.minValue ?? 0));
-                                          return {
-                                            ...f,
-                                            value: isOffBtn ? 0 : (isEncBtn && (f.value === 0 || f.value === undefined) ? prevNonZero : (f.value ?? prevNonZero)),
-                                            ampState: newAmpState,
-                                            lastNonZeroValue: prevNonZero
-                                          };
-                                        }) : undefined;
-                                        updateActiveRoundCheckpoint(chk.id, opt, chk.notes, updatedFields, opt, newAmpState, true);
-                                        if (isFailBtn) {
-                                          triggerAlarmAlert(`🚨 ¡Alarma activada en ${chk.title}: "${opt}"!`);
-                                        }
-                                      }}
-                                      className={`py-1.5 px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-all shadow-2xs flex items-center justify-center space-x-1 border cursor-pointer shrink-0 ${buttonStyle}`}
-                                    >
-                                      {isSelected && <span>✓</span>}
-                                      <span className="truncate">{opt}</span>
-                                    </button>
-                                  );
-                                })}
-
-                                {/* Photo options for ok_nok / options if enabled */}
-                                {chk.photoMode && chk.photoMode !== 'none' && (
-                                  <div className="flex items-center space-x-1 shrink-0">
-                                    {(chk.photoMode === 'ai' || chk.photoMode === 'both') && (
-                                      <button
-                                        type="button"
-                                        onClick={() => openMeterScanner({
-                                          targetType: 'checkpoint',
-                                          checkpointId: chk.id,
-                                          title: `Foto IA: ${chk.title}`,
-                                          meterName: chk.title,
-                                          meterTypeHint: `${chk.title} (${chk.area})`,
-                                          unit: '',
-                                          initialValue: '',
-                                          initialPhotoMode: 'ai',
-                                          allowedPhotoMode: chk.photoMode
-                                        })}
-                                        className="px-2 py-1.5 rounded-xl bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 transition-colors shadow-2xs flex items-center space-x-1 text-[11px] font-bold cursor-pointer"
-                                        title="Tomar foto con IA"
-                                      >
-                                        <Camera className="w-3.5 h-3.5 text-purple-600" />
-                                        <span>Foto IA</span>
-                                      </button>
-                                    )}
-                                    {(chk.photoMode === 'normal' || chk.photoMode === 'both') && (
-                                      <button
-                                        type="button"
-                                        onClick={() => openMeterScanner({
-                                          targetType: 'checkpoint',
-                                          checkpointId: chk.id,
-                                          title: `Foto Evidencia: ${chk.title}`,
-                                          meterName: chk.title,
-                                          meterTypeHint: `${chk.title} (${chk.area})`,
-                                          unit: '',
-                                          initialValue: '',
-                                          initialPhotoMode: 'normal',
-                                          allowedPhotoMode: chk.photoMode
-                                        })}
-                                        className="px-2 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 transition-colors shadow-2xs flex items-center space-x-1 text-[11px] font-bold cursor-pointer"
-                                        title="Tomar foto de evidencia normal"
-                                      >
-                                        <Camera className="w-3.5 h-3.5 text-emerald-600" />
-                                        <span>Foto</span>
-                                      </button>
-                                    )}
-                                  </div>
-                                )}
-
-                                {(() => {
-                                  const chkPhotos = getCheckpointAllPhotos(chk);
-                                  if (chkPhotos.length === 0) return null;
-                                  return (
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      <span className="px-2 py-1 rounded-xl bg-emerald-100 text-emerald-800 border border-emerald-300 text-[11px] font-bold flex items-center space-x-1 shadow-2xs shrink-0">
-                                        <ImageIcon className="w-3.5 h-3.5 text-emerald-700" />
-                                        <span>{chkPhotos.length} foto{chkPhotos.length > 1 ? 's' : ''} ✓</span>
-                                      </span>
-                                      {chkPhotos.map((pUrl, pIdx) => (
-                                        <div key={getStablePhotoKey(pUrl, `${chk.id}-okphoto`)} className="relative group">
-                                          <button
-                                            type="button"
-                                            onClick={() => openPhotoPreview(pUrl, `${chk.title} (${chk.area}) — Foto ${pIdx + 1}`)}
-                                            className="w-9 h-9 rounded-lg overflow-hidden border-2 border-emerald-300 bg-slate-100 cursor-pointer hover:ring-2 hover:ring-emerald-400 transition-all block"
-                                            title={`Ver foto ${pIdx + 1}`}
-                                          >
-                                            <StableRoundPhotoImg src={pUrl} alt={`Foto ${pIdx + 1}`} className="w-full h-full object-cover" />
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() => removeActiveRoundPhoto({ targetType: 'checkpoint', checkpointId: chk.id, photoUrl: pUrl })}
-                                            className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-xs hover:bg-rose-700 cursor-pointer"
-                                            title="Quitar foto"
-                                          >
-                                            <X className="w-2.5 h-2.5" />
-                                          </button>
-                                        </div>
-                                      ))}
-                                    </div>
-                                  );
-                                })()}
-                              </div>
-                            ) : chk.type === 'numeric' ? (
-                              <div className="flex flex-col space-y-3 w-full">
-                                {/* Multiple or Single Measurement Fields */}
-                                {chk.measurementFields && chk.measurementFields.length > 0 ? (
-                                  <div className="flex flex-col gap-3 w-full">
-                                    {chk.measurementFields.map((field, fIdx) => {
-                                      const hasFieldButtons = field.options && Array.isArray(field.options) && field.options.length > 0;
-                                      const fieldButtonAction = field.statusValue 
-                                        ? getFieldButtonAction(field, field.statusValue, chk, roundTemplate, fIdx)
-                                        : 'default';
-                                      const isThisFieldOff = hasFieldButtons
-                                        ? (fieldButtonAction === 'turn_off')
-                                        : isOff;
-
-                                      const parsedFieldVal = typeof field.value === 'number' 
-                                        ? field.value 
-                                        : parseFloat(String(field.value || '').replace(',', '.'));
-                                      const fieldOutOfRange = !isThisFieldOff && !isNaN(parsedFieldVal) && field.value !== '' && field.value !== undefined &&
-                                        ((field.minValue !== undefined && parsedFieldVal < field.minValue) ||
-                                         (field.maxValue !== undefined && parsedFieldVal > field.maxValue));
-                                      const fieldAlarm = !isThisFieldOff && (fieldButtonAction === 'failure' || fieldOutOfRange);
-                                      const effectivePhotoMode = field.photoMode || chk.photoMode || (chk.allowPhoto ? 'normal' : 'none');
-                                      const allowFieldPhoto = effectivePhotoMode !== 'none';
-                                      
-                                      return (
-                                        <div key={field.id || fIdx} className={`flex flex-col p-2.5 rounded-xl border-2 transition-all ${
-                                          isThisFieldOff 
-                                            ? 'bg-slate-100/90 border-slate-300' 
-                                            : fieldAlarm 
-                                              ? 'bg-rose-50 border-rose-400 ring-1 ring-rose-300' 
-                                              : 'bg-slate-50 border-slate-300'
-                                        }`}>
-                                          <div className="flex flex-wrap items-center justify-between gap-2">
-                                            {field.name && (
-                                              <span className="text-xs font-bold text-slate-800 break-words">
-                                                {field.name}:
-                                              </span>
-                                            )}
-                                            <div className="flex flex-wrap items-center gap-1.5 justify-end">
-                                              <DecimalInput
-                                                disabled={isThisFieldOff}
-                                                placeholder="0.0"
-                                                value={isThisFieldOff ? '0' : (field.value !== undefined && field.value !== null ? String(field.value) : '')}
-                                                onChange={(val) => {
-                                                  updateActiveRoundMeasurementField(chk.id, fIdx, val, undefined, field.statusValue, false);
-                                                }}
-                                                onBlur={(val) => {
-                                                  updateActiveRoundMeasurementField(chk.id, fIdx, val, undefined, field.statusValue, true);
-                                                }}
-                                                className={`w-24 px-2.5 py-1.5 rounded-lg border-2 text-sm font-bold text-center transition-all ${
-                                                  isThisFieldOff 
-                                                    ? 'bg-slate-200 text-slate-500 border-slate-300 cursor-not-allowed select-none shadow-inner' 
-                                                    : fieldAlarm
-                                                      ? 'border-rose-500 bg-white text-rose-900 focus:ring-2 focus:ring-rose-500'
-                                                      : 'border-slate-300 bg-white text-slate-900 focus:ring-2 focus:ring-blue-500'
-                                                }`}
-                                              />
-                                              <span className="text-xs font-bold text-slate-700 min-w-[28px]">{field.unit || '°C'}</span>
-
-                                              {/* Photo buttons based on photoMode */}
-                                              {!isThisFieldOff && allowFieldPhoto && (
-                                                <div className="flex items-center space-x-1">
-                                                  {(effectivePhotoMode === 'ai' || effectivePhotoMode === 'both') && (
-                                                    <button
-                                                      type="button"
-                                                      onClick={() => openMeterScanner({
-                                                        targetType: 'field',
-                                                        checkpointId: chk.id,
-                                                        fieldIndex: fIdx,
-                                                        fieldId: field.id,
-                                                        title: `Lectura IA: ${field.name || chk.title}`,
-                                                        meterName: `${chk.title} - ${field.name || 'Medición'}`,
-                                                        meterTypeHint: `${chk.title} (${field.name || ''})`,
-                                                        unit: field.unit || '',
-                                                        initialValue: field.value,
-                                                        initialPhotoMode: 'ai',
-                                                        allowedPhotoMode: effectivePhotoMode
-                                                      })}
-                                                      className="p-1.5 rounded-lg bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 transition-colors shadow-2xs flex items-center space-x-1 text-[11px] font-semibold cursor-pointer"
-                                                      title="Tomar foto / Reconocer dígitos con IA"
-                                                    >
-                                                      <Camera className="w-3.5 h-3.5 text-purple-600" />
-                                                      <span className="hidden sm:inline">Foto IA</span>
-                                                    </button>
-                                                  )}
-                                                  {(effectivePhotoMode === 'normal' || effectivePhotoMode === 'both') && (
-                                                    <button
-                                                      type="button"
-                                                      onClick={() => openMeterScanner({
-                                                        targetType: 'field',
-                                                        checkpointId: chk.id,
-                                                        fieldIndex: fIdx,
-                                                        fieldId: field.id,
-                                                        title: `Foto Evidencia: ${field.name || chk.title}`,
-                                                        meterName: `${chk.title} - ${field.name || 'Medición'}`,
-                                                        meterTypeHint: `${chk.title} (${field.name || ''})`,
-                                                        unit: field.unit || '',
-                                                        initialValue: field.value,
-                                                        initialPhotoMode: 'normal',
-                                                        allowedPhotoMode: effectivePhotoMode
-                                                      })}
-                                                      className="p-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 transition-colors shadow-2xs flex items-center space-x-1 text-[11px] font-semibold cursor-pointer"
-                                                      title="Tomar foto de evidencia normal"
-                                                    >
-                                                      <Camera className="w-3.5 h-3.5 text-emerald-600" />
-                                                      <span className="hidden sm:inline">Foto</span>
-                                                    </button>
-                                                  )}
-                                                </div>
-                                              )}
-
-                                              {(() => {
-                                                const fieldPhotos = mergeUniquePhotos(field.photos, field.photoUrl ? [field.photoUrl] : []);
-                                                if (fieldPhotos.length === 0) return null;
-                                                return (
-                                                  <div className="flex flex-wrap items-center gap-1.5">
-                                                    <span className="px-1.5 py-1 rounded-md bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-bold flex items-center space-x-1 shadow-2xs">
-                                                      <ImageIcon className="w-3 h-3 text-emerald-700" />
-                                                      <span>{fieldPhotos.length} foto{fieldPhotos.length > 1 ? 's' : ''} ✓</span>
-                                                    </span>
-                                                     {fieldPhotos.map((pUrl, pIdx) => (
-                                                      <div key={getStablePhotoKey(pUrl, `${chk.id}-f-${fIdx}`)} className="relative group">
-                                                        <button
-                                                          type="button"
-                                                          onClick={() => openPhotoPreview(pUrl, `${chk.title} — ${field.name || 'Medición'} (${chk.area}) — Foto ${pIdx + 1}`)}
-                                                          className="w-8 h-8 rounded-lg overflow-hidden border border-emerald-400 bg-slate-100 cursor-pointer hover:ring-2 hover:ring-emerald-400 transition-all block"
-                                                          title={`Ver foto ${pIdx + 1}`}
-                                                        >
-                                                          <StableRoundPhotoImg src={pUrl} alt={`Foto ${pIdx + 1}`} className="w-full h-full object-cover" />
-                                                        </button>
-                                                        <button
-                                                          type="button"
-                                                          onClick={() => removeActiveRoundPhoto({ targetType: 'field', checkpointId: chk.id, fieldIndex: fIdx, photoUrl: pUrl })}
-                                                          className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-xs hover:bg-rose-700 cursor-pointer"
-                                                          title="Quitar foto"
-                                                        >
-                                                          <X className="w-2.5 h-2.5" />
-                                                        </button>
-                                                      </div>
-                                                    ))}
-                                                  </div>
-                                                );
-                                              })()}
-                                            </div>
-                                            {isThisFieldOff ? (
-                                              <span className="text-[10px] font-bold text-slate-600 bg-slate-200 border border-slate-300 px-2 py-0.5 rounded-md flex items-center space-x-1">
-                                                <Lock className="w-3 h-3 text-slate-500" />
-                                                <span>Apagado</span>
-                                              </span>
-                                            ) : fieldAlarm ? (
-                                              <span className="text-[10px] font-extrabold text-white bg-rose-600 px-2 py-0.5 rounded-md shadow-xs animate-pulse">
-                                                ¡ALARMA!
-                                              </span>
-                                            ) : null}
-                                          </div>
-
-                                          {/* Individual Field Status Buttons */}
-                                          {hasFieldButtons && (
-                                            <div className="flex flex-wrap gap-1 mt-2 pt-1.5 border-t border-slate-200/80 w-full justify-start sm:justify-end">
-                                              {field.options!.map(opt => {
-                                                const isSelected = field.statusValue === opt;
-                                                const optAction = getFieldButtonAction(field, opt, chk, roundTemplate, fIdx);
-                                                const isOffBtn = optAction === 'turn_off';
-                                                const isEncBtn = optAction === 'turn_on';
-                                                const isFailBtn = optAction === 'failure';
-                                                const actionCfg = field.buttonActions?.[opt];
-                                                const buttonStyle = getButtonColorClass(opt, isSelected, actionCfg?.color);
-
-                                                return (
-                                                  <button
-                                                    key={opt}
-                                                    type="button"
-                                                    onClick={() => {
-                                                      const newAmpState = isOffBtn ? 'Apagado' : 'Encendido';
-                                                      const currentVal = typeof field.value === 'number' ? field.value : parseFloat(String(field.value || ''));
-                                                      const validNonZero = !isNaN(currentVal) && currentVal > 0 ? currentVal : (field.lastNonZeroValue || (field.minValue ?? 0));
-                                                      const newVal = isOffBtn ? 0 : (isEncBtn && (field.value === 0 || field.value === '0' || field.value === undefined) ? validNonZero : (field.value !== undefined && field.value !== '' ? field.value : ''));
-                                                      updateActiveRoundMeasurementField(chk.id, fIdx, newVal, newAmpState, opt, true);
-                                                      if (isFailBtn) {
-                                                        triggerAlarmAlert(`🚨 ¡Alarma activada en ${chk.title} (${field.name || fIdx + 1}): "${opt}"!`);
-                                                      }
-                                                    }}
-                                                    className={`py-1 px-2 rounded-lg text-[10px] sm:text-xs font-bold transition-all shadow-2xs flex items-center justify-center space-x-0.5 border cursor-pointer ${buttonStyle}`}
-                                                  >
-                                                    {isSelected && <span>✓</span>}
-                                                    <span className="truncate">{opt}</span>
-                                                  </button>
-                                                );
-                                              })}
-                                            </div>
-                                          )}
-                                        </div>
-                                      );
-                                    })}
-                                  </div>
-                                ) : (
-                                  <div className="flex flex-col space-y-2">
-                                    <div className="flex flex-wrap items-center gap-1.5 justify-start sm:justify-end">
-                                      <DecimalInput
-                                        disabled={isOff}
-                                        placeholder="0.0"
-                                        value={isOff ? '0' : (chk.currentValue !== undefined && chk.currentValue !== null ? String(chk.currentValue) : '')}
-                                        onChange={(val) => {
-                                          updateActiveRoundCheckpoint(
-                                            chk.id, 
-                                            val, 
-                                            chk.notes, 
-                                            chk.measurementFields, 
-                                            chk.statusValue, 
-                                            chk.ampState || 'Encendido',
-                                            false
-                                          );
-                                        }}
-                                        onBlur={(val) => {
-                                          updateActiveRoundCheckpoint(
-                                            chk.id, 
-                                            val, 
-                                            chk.notes, 
-                                            chk.measurementFields, 
-                                            chk.statusValue, 
-                                            chk.ampState || 'Encendido',
-                                            true
-                                          );
-                                        }}
-                                        className={`w-28 px-3 py-1.5 rounded-xl border-2 text-sm font-bold text-center transition-all ${
-                                          isOff 
-                                            ? 'bg-slate-200 text-slate-500 border-slate-300 cursor-not-allowed select-none shadow-inner' 
-                                            : isAlarm 
-                                              ? 'border-rose-500 bg-rose-50 text-rose-900 focus:ring-2 focus:ring-rose-500' 
-                                              : 'border-slate-300 bg-white text-slate-900 focus:ring-2 focus:ring-blue-500'
-                                        }`}
-                                      />
-                                      <span className="text-xs font-bold text-slate-700">{chk.unit || '°C'}</span>
-
-                                      {/* Camera Scanner for numeric checkpoint based on photoMode */}
-                                      {!isOff && (chk.photoMode && chk.photoMode !== 'none') && (
-                                        <div className="flex items-center space-x-1">
-                                          {(chk.photoMode === 'ai' || chk.photoMode === 'both') && (
-                                            <button
-                                              type="button"
-                                              onClick={() => openMeterScanner({
-                                                targetType: 'checkpoint',
-                                                checkpointId: chk.id,
-                                                title: `Lectura IA: ${chk.title}`,
-                                                meterName: chk.title,
-                                                meterTypeHint: `${chk.title} (${chk.area})`,
-                                                unit: chk.unit || '',
-                                                initialValue: chk.currentValue as any,
-                                                initialPhotoMode: 'ai',
-                                                allowedPhotoMode: chk.photoMode
-                                              })}
-                                              className="px-2.5 py-1.5 rounded-xl bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 transition-colors shadow-2xs flex items-center space-x-1 text-xs font-bold cursor-pointer"
-                                              title="Tomar foto / Reconocer dígitos con IA"
-                                            >
-                                              <Camera className="w-3.5 h-3.5 text-purple-600" />
-                                              <span>Foto IA</span>
-                                            </button>
-                                          )}
-                                          {(chk.photoMode === 'normal' || chk.photoMode === 'both') && (
-                                            <button
-                                              type="button"
-                                              onClick={() => openMeterScanner({
-                                                targetType: 'checkpoint',
-                                                checkpointId: chk.id,
-                                                title: `Foto Evidencia: ${chk.title}`,
-                                                meterName: chk.title,
-                                                meterTypeHint: `${chk.title} (${chk.area})`,
-                                                unit: chk.unit || '',
-                                                initialValue: chk.currentValue as any,
-                                                initialPhotoMode: 'normal',
-                                                allowedPhotoMode: chk.photoMode
-                                              })}
-                                              className="px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 transition-colors shadow-2xs flex items-center space-x-1 text-xs font-bold cursor-pointer"
-                                              title="Tomar foto de evidencia normal"
-                                            >
-                                              <Camera className="w-3.5 h-3.5 text-emerald-600" />
-                                              <span>Foto</span>
-                                            </button>
-                                          )}
-                                        </div>
-                                      )}
-
-                                      {(() => {
-                                        const chkPhotos = getCheckpointAllPhotos(chk);
-                                        if (chkPhotos.length === 0) return null;
-                                        return (
-                                          <div className="flex flex-wrap items-center gap-1.5">
-                                            <span className="px-2 py-1 rounded-xl bg-emerald-100 text-emerald-800 border border-emerald-300 text-[11px] font-bold flex items-center space-x-1 shadow-2xs">
-                                              <ImageIcon className="w-3.5 h-3.5 text-emerald-700" />
-                                              <span>{chkPhotos.length} foto{chkPhotos.length > 1 ? 's' : ''} ✓</span>
-                                            </span>
-                                            {chkPhotos.map((pUrl, pIdx) => (
-                                              <div key={getStablePhotoKey(pUrl, `${chk.id}-numphoto`)} className="relative group">
-                                                <button
-                                                  type="button"
-                                                  onClick={() => openPhotoPreview(pUrl, `${chk.title} (${chk.area}) — Foto ${pIdx + 1}`)}
-                                                  className="w-9 h-9 rounded-lg overflow-hidden border-2 border-emerald-300 bg-slate-100 cursor-pointer hover:ring-2 hover:ring-emerald-400 transition-all block"
-                                                  title={`Ver foto ${pIdx + 1}`}
-                                                >
-                                                  <StableRoundPhotoImg src={pUrl} alt={`Foto ${pIdx + 1}`} className="w-full h-full object-cover" />
-                                                </button>
-                                                <button
-                                                  type="button"
-                                                  onClick={() => removeActiveRoundPhoto({ targetType: 'checkpoint', checkpointId: chk.id, photoUrl: pUrl })}
-                                                  className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-xs hover:bg-rose-700 cursor-pointer"
-                                                  title="Quitar foto"
-                                                >
-                                                  <X className="w-2.5 h-2.5" />
-                                                </button>
-                                              </div>
-                                            ))}
-                                          </div>
-                                        );
-                                      })()}
-
-                                      {isOff ? (
-                                        <span className="text-[10px] font-bold text-slate-600 bg-slate-200 border border-slate-300 px-2 py-0.5 rounded-md flex items-center space-x-1">
-                                          <Lock className="w-3 h-3 text-slate-500" />
-                                          <span>Apagado</span>
-                                        </span>
-                                      ) : isAlarm ? (
-                                        <span className="text-[10px] font-extrabold text-white bg-rose-600 px-2 py-0.5 rounded-md shadow-xs animate-pulse">
-                                          ¡ALARMA!
-                                        </span>
-                                      ) : null}
-                                    </div>
-                                  </div>
-                                )}
-
-                                {/* Optional Status Buttons for Numeric items */}
-                                {chk.options && chk.options.length > 0 && (
-                                  <div className="flex flex-wrap gap-1.5 w-full pt-1 justify-start sm:justify-end">
-                                    {chk.options.map(opt => {
-                                      const isSelected = chk.statusValue === opt;
-                                      const actionType = getCheckpointButtonAction(chk, opt, roundTemplate);
-                                      const isOffBtn = actionType === 'turn_off';
-                                      const isEncBtn = actionType === 'turn_on';
-                                      const isFailBtn = actionType === 'failure';
-                                      const actionCfg = chk.buttonActions?.[opt];
-                                      const buttonStyle = getButtonColorClass(opt, isSelected, actionCfg?.color);
-
-                                      return (
-                                        <button
-                                          key={opt}
-                                          type="button"
-                                          onClick={() => {
-                                            const newAmpState = isOffBtn ? 'Apagado' : 'Encendido';
-                                            const updatedFields = chk.measurementFields ? chk.measurementFields.map(f => {
-                                              const currentVal = typeof f.value === 'number' ? f.value : parseFloat(f.value as any);
-                                              const prevNonZero = f.lastNonZeroValue || (!isNaN(currentVal) && currentVal > 0 ? currentVal : (f.minValue ?? 0));
-                                              return {
-                                                ...f,
-                                                value: isOffBtn ? 0 : (isEncBtn && (f.value === 0 || f.value === undefined) ? prevNonZero : (f.value ?? prevNonZero)),
-                                                ampState: newAmpState,
-                                                lastNonZeroValue: prevNonZero
-                                              };
-                                            }) : undefined;
-                                            
-                                            const currentNumVal = typeof chk.currentValue === 'number' ? chk.currentValue : parseFloat(String(chk.currentValue || ''));
-                                            const validCurrentVal = !isNaN(currentNumVal) && currentNumVal > 0 ? currentNumVal : (chk.lastNonZeroValue || (chk.minValue ?? 0));
-                                            const newVal = isOffBtn ? 0 : (isEncBtn && (chk.currentValue === 0 || chk.currentValue === '0' || chk.currentValue === undefined) ? validCurrentVal : (chk.currentValue !== undefined && chk.currentValue !== '' ? chk.currentValue : ''));
-                                            updateActiveRoundCheckpoint(chk.id, newVal, chk.notes, updatedFields, opt, newAmpState, true);
-                                            if (isFailBtn) {
-                                              triggerAlarmAlert(`🚨 ¡Alarma activada en ${chk.title}: "${opt}"!`);
-                                            }
-                                          }}
-                                          className={`py-1 px-2 rounded-lg text-[10px] sm:text-xs font-bold transition-all shadow-2xs flex items-center justify-center space-x-0.5 border cursor-pointer ${buttonStyle}`}
-                                        >
-                                          {isSelected && <span>✓</span>}
-                                          <span className="truncate">{opt}</span>
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                )}
-                              </div>
-                            ) : chk.type === 'text' ? (
-                              <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto justify-start sm:justify-end">
-                                <div className="w-full sm:w-64">
-                                  <input
-                                    type="text"
-                                    value={(chk.currentValue as string) || ''}
-                                    onChange={(e) => updateActiveRoundCheckpoint(chk.id, e.target.value)}
-                                    placeholder="Registro o estado..."
-                                    className="w-full px-3 py-1.5 rounded-xl border border-slate-300 bg-white text-xs text-slate-800"
-                                  />
-                                </div>
-                                {chk.photoMode && chk.photoMode !== 'none' && (
-                                  <div className="flex items-center space-x-1 shrink-0">
-                                    {(chk.photoMode === 'ai' || chk.photoMode === 'both') && (
-                                      <button
-                                        type="button"
-                                        onClick={() => openMeterScanner({
-                                          targetType: 'checkpoint',
-                                          checkpointId: chk.id,
-                                          title: `Foto IA: ${chk.title}`,
-                                          meterName: chk.title,
-                                          meterTypeHint: `${chk.title} (${chk.area})`,
-                                          unit: '',
-                                          initialValue: '',
-                                          initialPhotoMode: 'ai',
-                                          allowedPhotoMode: chk.photoMode
-                                        })}
-                                        className="px-2 py-1.5 rounded-xl bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 transition-colors shadow-2xs flex items-center space-x-1 text-[11px] font-bold cursor-pointer"
-                                        title="Tomar foto con IA"
-                                      >
-                                        <Camera className="w-3.5 h-3.5 text-purple-600" />
-                                        <span>Foto IA</span>
-                                      </button>
-                                    )}
-                                    {(chk.photoMode === 'normal' || chk.photoMode === 'both') && (
-                                      <button
-                                        type="button"
-                                        onClick={() => openMeterScanner({
-                                          targetType: 'checkpoint',
-                                          checkpointId: chk.id,
-                                          title: `Foto Evidencia: ${chk.title}`,
-                                          meterName: chk.title,
-                                          meterTypeHint: `${chk.title} (${chk.area})`,
-                                          unit: '',
-                                          initialValue: '',
-                                          initialPhotoMode: 'normal',
-                                          allowedPhotoMode: chk.photoMode
-                                        })}
-                                        className="px-2 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 transition-colors shadow-2xs flex items-center space-x-1 text-[11px] font-bold cursor-pointer"
-                                        title="Tomar foto de evidencia normal"
-                                      >
-                                        <Camera className="w-3.5 h-3.5 text-emerald-600" />
-                                        <span>Foto</span>
-                                      </button>
-                                    )}
-                                  </div>
-                                )}
-                                {(() => {
-                                  const chkPhotos = getCheckpointAllPhotos(chk);
-                                  if (chkPhotos.length === 0) return null;
-                                  return (
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      <span className="px-2 py-1 rounded-xl bg-emerald-100 text-emerald-800 border border-emerald-300 text-[11px] font-bold flex items-center space-x-1 shadow-2xs shrink-0">
-                                        <ImageIcon className="w-3.5 h-3.5 text-emerald-700" />
-                                        <span>{chkPhotos.length} foto{chkPhotos.length > 1 ? 's' : ''} ✓</span>
-                                      </span>
-                                      {chkPhotos.map((pUrl, pIdx) => (
-                                        <div key={getStablePhotoKey(pUrl, `${chk.id}-txtphoto`)} className="relative group">
-                                          <button
-                                            type="button"
-                                            onClick={() => openPhotoPreview(pUrl, `${chk.title} (${chk.area}) — Foto ${pIdx + 1}`)}
-                                            className="w-9 h-9 rounded-lg overflow-hidden border-2 border-emerald-300 bg-slate-100 cursor-pointer hover:ring-2 hover:ring-emerald-400 transition-all block"
-                                            title={`Ver foto ${pIdx + 1}`}
-                                          >
-                                            <StableRoundPhotoImg src={pUrl} alt={`Foto ${pIdx + 1}`} className="w-full h-full object-cover" />
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() => removeActiveRoundPhoto({ targetType: 'checkpoint', checkpointId: chk.id, photoUrl: pUrl })}
-                                            className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-xs hover:bg-rose-700 cursor-pointer"
-                                            title="Quitar foto"
-                                          >
-                                            <X className="w-2.5 h-2.5" />
-                                          </button>
-                                        </div>
-                                      ))}
-                                    </div>
-                                  );
-                                })()}
-                              </div>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => updateActiveRoundCheckpoint(chk.id, !chk.currentValue)}
-                                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
-                                  chk.currentValue 
-                                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300' 
-                                    : 'bg-slate-100 text-slate-600 border border-slate-300'
-                                }`}
-                              >
-                                {chk.currentValue ? '✓ Conforme' : 'Pendiente'}
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        {/* Dedicated Well for Technician Note & Findings (Divided with clean top border) */}
-                        {chk.allowNotes !== false && (
-                          <div className="px-4 py-3 bg-slate-50 border-t-2 border-slate-200/90 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 text-xs">
-                            <div className="flex items-center space-x-1.5 text-slate-700 font-bold shrink-0">
-                              <MessageSquare className="w-3.5 h-3.5 text-blue-600" />
-                              <span>Comentario técnico / Estado del equipo:</span>
-                            </div>
-                            <div className="w-full sm:w-3/5 flex flex-col gap-1.5">
-                              <div className="flex items-center space-x-2">
-                                <input
-                                  type="text"
-                                  value={chk.notes || ''}
-                                  onChange={(e) => updateActiveRoundCheckpoint(chk.id, chk.currentValue as any, e.target.value)}
-                                  placeholder="ej. Rejilla limpia, succionando bien, sin ruidos anormales..."
-                                  className="w-full px-3 py-1.5 rounded-xl border border-slate-300 bg-white text-xs text-slate-900 placeholder:text-slate-400 focus:ring-2 focus:ring-blue-500 font-medium"
-                                />
-                                {chk.notes && (
-                                  <button
-                                    type="button"
-                                    onClick={() => updateActiveRoundCheckpoint(chk.id, chk.currentValue as any, '')}
-                                    className="text-slate-400 hover:text-rose-600 p-1 rounded-lg hover:bg-slate-200/70"
-                                    title="Limpiar comentario"
-                                  >
-                                    <X className="w-4 h-4" />
-                                  </button>
-                                )}
-                              </div>
-                              {chk.suggestedNotes && chk.suggestedNotes.length > 0 && (
-                                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                                  <span className="text-[10px] text-slate-500 font-semibold">Sugeridos:</span>
-                                  {chk.suggestedNotes.map((tag, tIdx) => (
-                                    <button
-                                      key={`${chk.id}-tag-${tIdx}-${tag}`}
-                                      type="button"
-                                      onClick={() => {
-                                        const current = chk.notes ? `${chk.notes} | ${tag}` : tag;
-                                        updateActiveRoundCheckpoint(chk.id, chk.currentValue as any, current);
-                                      }}
-                                      className="text-[10px] px-2 py-0.5 rounded-md bg-white hover:bg-blue-50 text-slate-700 hover:text-blue-700 font-medium border border-slate-300 transition-colors shadow-2xs cursor-pointer"
-                                      title={`Añadir "${tag}" a la nota`}
-                                    >
-                                      + {tag}
-                                    </button>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                  {items.map((chk, itemIdx) => (
+                    <RoundCheckpointCard
+                      key={chk.id || `chk-${itemIdx}`}
+                      chk={chk}
+                      itemIdx={itemIdx}
+                      roundTemplate={roundTemplate}
+                      isHighlighted={highlightedCheckpointId === chk.id}
+                      onUpdateCheckpoint={handleCardUpdateCheckpoint}
+                      onUpdateField={handleCardUpdateField}
+                      onRemovePhoto={handleCardRemovePhoto}
+                      onOpenScanner={openMeterScanner}
+                      onOpenPhotoPreview={openPhotoPreview}
+                      onTriggerAlarm={triggerAlarmAlert}
+                    />
+                  ))}
                 </div>
               </div>
             ))}
@@ -2533,7 +1917,7 @@ export const DailyRoundsView: React.FC = () => {
                       </span>
                       <button
                         type="button"
-                        onClick={() => setAnomalyForm(p => ({ ...p, photos: [], photoUrl: '' }))}
+                        onClick={() => setAnomalyForm(p => ({ ...p, photos: [], photoUrl: '', photoClientIds: {} }))}
                         className="text-[11px] text-rose-600 hover:text-rose-800 font-bold cursor-pointer"
                       >
                         Limpiar todas
@@ -2552,7 +1936,9 @@ export const DailyRoundsView: React.FC = () => {
                             type="button"
                             onClick={() => setAnomalyForm(p => {
                               const next = p.photos.filter((_, i) => i !== idx);
-                              return { ...p, photos: next, photoUrl: next[next.length - 1] || '' };
+                              const nextIds = { ...(p.photoClientIds || {}) };
+                              delete nextIds[pUrl];
+                              return { ...p, photos: next, photoUrl: next[next.length - 1] || '', photoClientIds: nextIds };
                             })}
                             className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-xs hover:bg-rose-700 cursor-pointer"
                             title="Quitar foto"
@@ -5383,7 +4769,7 @@ export const DailyRoundsView: React.FC = () => {
             <div className="bg-slate-950 p-4 rounded-2xl border border-slate-800 text-left space-y-2 text-xs text-slate-300 leading-relaxed">
               <p className="font-semibold text-white flex items-center gap-2">
                 <span className="w-2 h-2 rounded-full bg-emerald-400 inline-block shrink-0"></span>
-                <span>Tus {activeRound?.checkpoints?.length || roundTemplate?.length || 26} puntos y fotos comprimidas están 100% seguros</span>
+                <span>Tus {activeRound?.checkpoints?.length || roundTemplate?.length || 0} puntos y fotos comprimidas están 100% seguros</span>
               </p>
               <p>
                 Ningún registro fue descartado ni quedó guardado a medias. Todo permanece respaldado localmente y listo para enviarse en un solo paquete apenas tengas señal.

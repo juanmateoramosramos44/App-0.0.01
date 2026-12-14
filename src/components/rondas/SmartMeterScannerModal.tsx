@@ -18,7 +18,17 @@ import {
   Plus,
   Trash2
 } from 'lucide-react';
-import { compressImageDataUrl, compressImageFile } from '../../utils/imageCompression';
+import {
+  compressImageDataUrl,
+  compressImageFile,
+  generateClientPhotoId,
+  mergePhotosWithClientIds,
+  dataUrlToBlobObjectUrl,
+  revokeBlobObjectUrl,
+  DEFAULT_CAPTURE_MAX_DIM,
+  DEFAULT_CAPTURE_QUALITY,
+  DEFAULT_MAX_PHOTO_BYTES
+} from '../../utils/imageCompression';
 
 export interface MeterScanResult {
   value: number;
@@ -29,6 +39,7 @@ export interface MeterScanResult {
   notes?: string;
   photoUrl: string;
   photoUrls?: string[];
+  photoClientIds?: Record<string, string>;
 }
 
 interface SmartMeterScannerModalProps {
@@ -107,6 +118,27 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
   const cameraStartingRef = useRef(false);
   const streamRef = useRef<MediaStream | null>(null);
   const torchOnRef = useRef(false);
+  const photoClientIdsRef = useRef<Record<string, string>>({});
+  const previewBlobMapRef = useRef<Record<string, string>>({});
+
+  const getOrCreatePreviewUrl = useCallback((dataUrl: string | null): string | null => {
+    if (!dataUrl) return null;
+    if (!dataUrl.startsWith('data:image/')) return dataUrl;
+    const existing = previewBlobMapRef.current[dataUrl];
+    if (existing) return existing;
+    const blobUrl = dataUrlToBlobObjectUrl(dataUrl);
+    if (blobUrl) {
+      previewBlobMapRef.current[dataUrl] = blobUrl;
+      return blobUrl;
+    }
+    return dataUrl;
+  }, []);
+
+  const revokeAllPreviewBlobs = useCallback(() => {
+    const map = previewBlobMapRef.current;
+    Object.values(map).forEach(u => revokeBlobObjectUrl(u));
+    previewBlobMapRef.current = {};
+  }, []);
 
   useEffect(() => {
     torchOnRef.current = torchOn;
@@ -288,6 +320,8 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
       void stopCamera();
       setCapturedImage(null);
       setCapturedQueue([]);
+      photoClientIdsRef.current = {};
+      revokeAllPreviewBlobs();
       setScanResult(null);
       setCameraError(null);
       setErrorMsg(null);
@@ -313,14 +347,15 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
     return () => {
       void stopCamera();
     };
-  }, [isOpen, mode, facingMode, allowedPhotoMode, initialPhotoMode, initialValue, expectedUnit, startCamera, stopCamera]);
+  }, [isOpen, mode, facingMode, allowedPhotoMode, initialPhotoMode, initialValue, expectedUnit, startCamera, stopCamera, revokeAllPreviewBlobs]);
 
   // Safety net on full unmount
   useEffect(() => {
     return () => {
       void stopCamera();
+      revokeAllPreviewBlobs();
     };
-  }, [stopCamera]);
+  }, [stopCamera, revokeAllPreviewBlobs]);
 
   // Dedicated effect to attach stream to video element whenever stream changes
   useEffect(() => {
@@ -412,7 +447,7 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
     }
 
     const canvas = document.createElement('canvas');
-    const maxDim = 840;
+    const maxDim = DEFAULT_CAPTURE_MAX_DIM;
     let outW = sw;
     let outH = sh;
     if (outW > maxDim || outH > maxDim) {
@@ -427,14 +462,31 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
     if (!ctx) return;
 
     ctx.drawImage(video, sx, sy, sw, sh, 0, 0, outW, outH);
-    const rawDataUrl = canvas.toDataURL('image/jpeg', 0.68);
-    const compressedUrl = await compressImageDataUrl(rawDataUrl, { maxDimension: 840, quality: 0.68, maxBytes: 135 * 1024 });
+    const rawDataUrl = canvas.toDataURL('image/jpeg', DEFAULT_CAPTURE_QUALITY);
+    canvas.width = 0;
+    canvas.height = 0;
+    const compressedUrl = await compressImageDataUrl(rawDataUrl, {
+      maxDimension: DEFAULT_CAPTURE_MAX_DIM,
+      quality: DEFAULT_CAPTURE_QUALITY,
+      maxBytes: DEFAULT_MAX_PHOTO_BYTES
+    });
 
     // Force torch OFF and release camera immediately after snap
     await stopCamera();
 
+    const cid = generateClientPhotoId();
+    const incomingCids: Record<string, string> = { [compressedUrl]: cid };
+    getOrCreatePreviewUrl(compressedUrl);
+
     setCapturedImage(compressedUrl);
-    setCapturedQueue(prev => [...prev, compressedUrl]);
+    setCapturedQueue(prev => {
+      const merged = mergePhotosWithClientIds([
+        { urls: allowMultiple ? prev : [], clientIds: photoClientIdsRef.current },
+        { urls: [compressedUrl], clientIds: incomingCids }
+      ]);
+      photoClientIdsRef.current = { ...photoClientIdsRef.current, ...(merged.photoClientIds || {}), ...incomingCids };
+      return merged.photos;
+    });
 
     if (photoScanMode === 'ai') {
       analyzeImage(compressedUrl);
@@ -448,10 +500,21 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
     await stopCamera();
 
     const compressedList: string[] = [];
+    const incomingCids: Record<string, string> = {};
     for (const file of files) {
       try {
-        const compressed = await compressImageFile(file, { maxDimension: 840, quality: 0.68, maxBytes: 135 * 1024 });
-        if (compressed) compressedList.push(compressed);
+        const compressed = await compressImageFile(file, {
+          maxDimension: DEFAULT_CAPTURE_MAX_DIM,
+          quality: DEFAULT_CAPTURE_QUALITY,
+          maxBytes: DEFAULT_MAX_PHOTO_BYTES
+        });
+        if (compressed) {
+          compressedList.push(compressed);
+          if (!incomingCids[compressed]) {
+            incomingCids[compressed] = generateClientPhotoId();
+          }
+          getOrCreatePreviewUrl(compressed);
+        }
       } catch (err) {
         console.warn('Error compressing uploaded photo:', err);
       }
@@ -462,7 +525,15 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
 
     const primaryImg = compressedList[compressedList.length - 1];
     setCapturedImage(primaryImg);
-    setCapturedQueue(prev => allowMultiple ? [...prev, ...compressedList] : [primaryImg]);
+    setCapturedQueue(prev => {
+      const nextRaw = allowMultiple ? compressedList : [primaryImg];
+      const merged = mergePhotosWithClientIds([
+        { urls: allowMultiple ? prev : [], clientIds: photoClientIdsRef.current },
+        { urls: nextRaw, clientIds: incomingCids }
+      ]);
+      photoClientIdsRef.current = { ...photoClientIdsRef.current, ...(merged.photoClientIds || {}), ...incomingCids };
+      return merged.photos;
+    });
 
     if (photoScanMode === 'ai') {
       analyzeImage(primaryImg);
@@ -530,6 +601,11 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
 
   const handleRemoveQueuedPhoto = (idx: number) => {
     setCapturedQueue(prev => {
+      const removed = prev[idx];
+      if (removed && previewBlobMapRef.current[removed]) {
+        revokeBlobObjectUrl(previewBlobMapRef.current[removed]);
+        delete previewBlobMapRef.current[removed];
+      }
       const next = prev.filter((_, i) => i !== idx);
       if (next.length === 0) {
         setCapturedImage(null);
@@ -557,9 +633,17 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
       }
     }
 
-    const allPhotos = capturedQueue.length > 0
+    const rawPhotos = capturedQueue.length > 0
       ? capturedQueue
       : (capturedImage ? [capturedImage] : []);
+    const merged = mergePhotosWithClientIds([
+      { urls: rawPhotos, clientIds: photoClientIdsRef.current }
+    ]);
+    const finalPhotos = merged.photos;
+    const finalCids: Record<string, string> = {};
+    finalPhotos.forEach((url) => {
+      finalCids[url] = merged.photoClientIds?.[url] || photoClientIdsRef.current[url] || generateClientPhotoId();
+    });
 
     onApplyReading({
       value: num,
@@ -568,8 +652,9 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
       confidence: photoScanMode === 'ai' ? (scanResult?.confidence || 'high') : 'high',
       meterType: scanResult?.meterType || meterName,
       notes: scanResult?.notes || (photoScanMode === 'normal' ? 'Foto de evidencia capturada' : ''),
-      photoUrl: allPhotos[allPhotos.length - 1] || capturedImage || '',
-      photoUrls: allPhotos
+      photoUrl: finalPhotos[finalPhotos.length - 1] || '',
+      photoUrls: finalPhotos,
+      photoClientIds: Object.keys(finalCids).length > 0 ? finalCids : undefined
     });
 
     onClose();
@@ -981,7 +1066,7 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
               {/* Photo Preview & Scanning Status */}
               <div className="relative rounded-2xl overflow-hidden bg-slate-900 border border-slate-200 aspect-16/10 flex items-center justify-center shadow-md">
                 <img
-                  src={capturedImage}
+                  src={getOrCreatePreviewUrl(capturedImage) || capturedImage}
                   alt="Evidencia capturada"
                   className="w-full h-full object-contain"
                 />
@@ -1046,9 +1131,9 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
                   </div>
                   <div className="flex items-center gap-2 overflow-x-auto pb-1">
                     {capturedQueue.map((imgUrl, idx) => (
-                      <div key={idx} className="relative shrink-0 group">
+                      <div key={photoClientIdsRef.current[imgUrl] || idx} className="relative shrink-0 group">
                         <img
-                          src={imgUrl}
+                          src={getOrCreatePreviewUrl(imgUrl) || imgUrl}
                           alt={`Evidencia ${idx + 1}`}
                           onClick={() => setCapturedImage(imgUrl)}
                           className={`w-14 h-14 rounded-lg object-cover border-2 cursor-pointer ${

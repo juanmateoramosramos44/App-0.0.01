@@ -439,6 +439,7 @@ async function initPostgresSchema() {
           );
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS stored_file_id VARCHAR(255);
           ALTER TABLE round_photos ADD COLUMN IF NOT EXISTS stored_file_id VARCHAR(255);
+          ALTER TABLE round_photos ADD COLUMN IF NOT EXISTS client_photo_id VARCHAR(128);
           ALTER TABLE stored_files ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS started_at TIMESTAMP;
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS closed_at TIMESTAMP;
@@ -451,6 +452,7 @@ async function initPostgresSchema() {
           CREATE INDEX IF NOT EXISTS idx_uploaded_docs_updated ON uploaded_documents(updated_at DESC);
           CREATE INDEX IF NOT EXISTS idx_uploaded_docs_stored_file_id ON uploaded_documents(stored_file_id);
           CREATE INDEX IF NOT EXISTS idx_round_photos_stored_file_id ON round_photos(stored_file_id);
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_round_photos_round_client_uniq ON round_photos(round_id, client_photo_id) WHERE client_photo_id IS NOT NULL;
           CREATE INDEX IF NOT EXISTS idx_stored_files_checksum ON stored_files(checksum);
           CREATE INDEX IF NOT EXISTS idx_stored_files_updated_at ON stored_files(updated_at DESC);
           CREATE INDEX IF NOT EXISTS idx_task_audit_logs_task_id ON task_audit_logs(task_id, created_at DESC);
@@ -545,50 +547,20 @@ function mergeBaselineRoundTemplateServer(
   deletedCheckpointIds?: any,
   clearedByUser?: boolean
 ): any[] {
-  const baseline = getCanonicalBaselineCheckpointsServer();
   if (clearedByUser === true && (!Array.isArray(items) || items.length === 0)) {
     return [];
+  }
+  if (Array.isArray(items) && items.length > 0) {
+    // 100% dinámico: respetar exactamente la plantilla guardada en PostgreSQL sin re-inyectar puntos eliminados ni forzar conteos fijos
+    return items.filter((c: any) => c && typeof c === 'object').map(sanitizeCheckpointTemplateServer);
   }
   const deletedSet = new Set<string>(
     Array.isArray(deletedCheckpointIds)
       ? deletedCheckpointIds.map((x: any) => String(x || '').trim()).filter(Boolean)
       : []
   );
-
-  if (!Array.isArray(items) || items.length === 0) {
-    return baseline.filter((b: any) => b && !deletedSet.has(String(b.id || '')));
-  }
-
-  const normalizedItems = items.filter((c: any) => c && typeof c === 'object').map(sanitizeCheckpointTemplateServer);
-  const usedItemIndices = new Set<number>();
-
-  // 1-to-1 matching so intentionally distinct checkpoints with shared title+area (e.g. Cava De Refrigeración x2) are preserved accurately
-  const missingFromBaseline: any[] = [];
-  for (const baseChk of baseline) {
-    if (!baseChk || !baseChk.id || deletedSet.has(String(baseChk.id))) continue;
-
-    let matchIdx = normalizedItems.findIndex((it: any, idx: number) => !usedItemIndices.has(idx) && it.id === baseChk.id);
-    if (matchIdx < 0) {
-      const bTitle = String(baseChk.title || '').trim().toLowerCase();
-      const bArea = String(baseChk.area || '').trim().toLowerCase();
-      matchIdx = normalizedItems.findIndex(
-        (it: any, idx: number) =>
-          !usedItemIndices.has(idx) &&
-          String(it.title || '').trim().toLowerCase() === bTitle &&
-          String(it.area || '').trim().toLowerCase() === bArea
-      );
-    }
-
-    if (matchIdx >= 0) {
-      usedItemIndices.add(matchIdx);
-    } else {
-      missingFromBaseline.push(baseChk);
-    }
-  }
-
-  return missingFromBaseline.length > 0
-    ? [...normalizedItems, ...missingFromBaseline]
-    : normalizedItems;
+  const baseline = getCanonicalBaselineCheckpointsServer();
+  return baseline.filter((b: any) => b && !deletedSet.has(String(b.id || '')));
 }
 
 const isInlinePhotoPayloadServer = (val: any): boolean =>
@@ -805,7 +777,7 @@ function buildInitialSeedData() {
       }
     ];
   }
-  if (!Array.isArray(seed.roundTemplate) || seed.roundTemplate.length < 26) {
+  if (!Array.isArray(seed.roundTemplate) || seed.roundTemplate.length === 0) {
     if (HISTORICAL_ROUNDS && HISTORICAL_ROUNDS[0] && HISTORICAL_ROUNDS[0].checkpoints) {
       seed.roundTemplate = HISTORICAL_ROUNDS[0].checkpoints.map(sanitizeCheckpointTemplateServer);
     }
@@ -1637,29 +1609,122 @@ function isValidPhotoUrlServer(u: any): boolean {
   );
 }
 
+function normalizePhotoIdentityServer(u: string): string {
+  const trimmed = u.trim();
+  const m = /^\/api\/files\/([^/?#]+)\/(?:view|content)(?:[?#].*)?$/.exec(trimmed);
+  if (m && m[1]) return `sf:${m[1]}`;
+  return trimmed;
+}
+
+function computePhotoContentKeyServer(u: string): string {
+  const norm = normalizePhotoIdentityServer(u);
+  if (norm.startsWith('sf:')) return norm;
+  if (u.startsWith('data:image/')) {
+    const parsed = dataUriToBufferServer(u, 'image/jpeg');
+    if (parsed) {
+      return `sha:${crypto.createHash('sha256').update(parsed.buffer).digest('hex')}`;
+    }
+  }
+  return `url:${crypto.createHash('sha256').update(norm).digest('hex')}`;
+}
+
 function mergeUniquePhotosServer(...sources: Array<string[] | string | undefined | null>): string[] {
   const result: string[] = [];
-  const seen = new Set<string>();
+  const seenIdentity = new Set<string>();
+  const seenContent = new Set<string>();
+  const addItem = (raw: string) => {
+    const trimmed = raw.trim();
+    const norm = normalizePhotoIdentityServer(trimmed);
+    const contentKey = computePhotoContentKeyServer(trimmed);
+    if (seenIdentity.has(norm) || seenContent.has(contentKey)) return;
+    seenIdentity.add(norm);
+    seenContent.add(contentKey);
+    result.push(trimmed);
+  };
   for (const src of sources) {
     if (Array.isArray(src)) {
       for (const item of src) {
-        if (isValidPhotoUrlServer(item)) {
-          const trimmed = item.trim();
-          if (!seen.has(trimmed)) {
-            seen.add(trimmed);
-            result.push(trimmed);
-          }
-        }
+        if (isValidPhotoUrlServer(item)) addItem(item);
       }
     } else if (isValidPhotoUrlServer(src)) {
-      const trimmed = (src as string).trim();
-      if (!seen.has(trimmed)) {
-        seen.add(trimmed);
-        result.push(trimmed);
-      }
+      addItem(src as string);
     }
   }
   return result;
+}
+
+function mergePhotosWithClientIdsServer(
+  sources: Array<{ urls?: Array<string | undefined | null>; singleUrl?: string | null; clientIds?: Record<string, string> | null }>,
+  removedSet?: Set<string>
+): { photos: string[]; photoClientIds?: Record<string, string> } {
+  const orderedKeys: string[] = [];
+  const chosenUrlByKey = new Map<string, string>();
+  const cidByKey = new Map<string, string>();
+  const keyByCid = new Map<string, string>();
+  const keyByIdentity = new Map<string, string>();
+  const keyByContent = new Map<string, string>();
+
+  const isStoredUrl = (u: string) => u.startsWith('/api/files/') || u.startsWith('http://') || u.startsWith('https://');
+
+  for (const src of sources) {
+    if (!src) continue;
+    const cids = (src.clientIds && typeof src.clientIds === 'object') ? src.clientIds : {};
+    const list: string[] = [];
+    if (Array.isArray(src.urls)) {
+      for (const u of src.urls) {
+        if (isValidPhotoUrlServer(u)) list.push(u.trim());
+      }
+    }
+    if (isValidPhotoUrlServer(src.singleUrl)) {
+      list.push((src.singleUrl as string).trim());
+    }
+    for (const trimmed of list) {
+      const identity = normalizePhotoIdentityServer(trimmed);
+      const cid = cids[trimmed] || cids[identity] || undefined;
+      if (removedSet && (removedSet.has(trimmed) || removedSet.has(identity) || (cid && removedSet.has(cid)))) {
+        continue;
+      }
+      const contentKey = computePhotoContentKeyServer(trimmed);
+
+      let matchedKey =
+        (cid && keyByCid.get(cid)) ||
+        keyByIdentity.get(identity) ||
+        keyByContent.get(contentKey);
+
+      if (!matchedKey) {
+        matchedKey = cid ? `cid:${cid}` : (identity || contentKey);
+        orderedKeys.push(matchedKey);
+        chosenUrlByKey.set(matchedKey, trimmed);
+      } else {
+        const prevUrl = chosenUrlByKey.get(matchedKey) || '';
+        if (isStoredUrl(trimmed) && !isStoredUrl(prevUrl)) {
+          chosenUrlByKey.set(matchedKey, trimmed);
+        }
+      }
+
+      if (cid) {
+        cidByKey.set(matchedKey, cid);
+        keyByCid.set(cid, matchedKey);
+      }
+      keyByIdentity.set(identity, matchedKey);
+      keyByContent.set(contentKey, matchedKey);
+    }
+  }
+
+  const photos: string[] = [];
+  const nextClientIds: Record<string, string> = {};
+  for (const k of orderedKeys) {
+    const u = chosenUrlByKey.get(k);
+    if (!u) continue;
+    photos.push(u);
+    const cid = cidByKey.get(k);
+    if (cid) nextClientIds[u] = cid;
+  }
+
+  return {
+    photos,
+    photoClientIds: Object.keys(nextClientIds).length > 0 ? nextClientIds : undefined
+  };
 }
 
 function checkpointHasValidPhotoServer(chk: any): boolean {
@@ -2049,8 +2114,20 @@ function mergeAppData(incoming: any) {
       if (!existing) {
         existingRoundsMap.set(rndItem.id, rndItem);
       } else {
-        const isExistingCompleted = existing.status === 'completada' || Boolean(existing.completedAt && existing.technicianSignature);
-        const isIncomingCompleted = rndItem.status === 'completada' || Boolean(rndItem.completedAt && rndItem.technicianSignature);
+        const isExplicitReopenIncoming = Boolean(
+          rndItem.isReopened === true ||
+          (rndItem.status === 'en_progreso' && rndItem.reopenedAt)
+        );
+        const existingClosedTs = new Date(existing.completedAt || existing.lastUpdated || 0).getTime() || 0;
+        const incomingReopenedTs = new Date(rndItem.reopenedAt || rndItem.lastUpdated || 0).getTime() || 0;
+        const isExistingCompleted =
+          existing.status !== 'en_progreso' &&
+          !existing.isReopened &&
+          (existing.status === 'completada' || Boolean(existing.completedAt && existing.technicianSignature));
+        const isIncomingCompleted =
+          !isExplicitReopenIncoming &&
+          rndItem.status !== 'en_progreso' &&
+          (rndItem.status === 'completada' || Boolean(rndItem.completedAt && rndItem.technicianSignature));
 
         const mergeRoundCheckpointsHelper = (primaryChks: any[], secondaryChks: any[]) => {
           const priList = Array.isArray(primaryChks) ? primaryChks : [];
@@ -2062,8 +2139,11 @@ function mergeAppData(incoming: any) {
             if (matchIdx >= 0) usedSecIndices.add(matchIdx);
             const sc = matchIdx >= 0 ? secList[matchIdx] : null;
             if (!sc) return pc;
-            const mergedPhotos = mergeUniquePhotosServer(sc.photos, sc.photoUrl, pc.photos, pc.photoUrl);
-            const photoUrl = mergedPhotos[mergedPhotos.length - 1] || pc.photoUrl || sc.photoUrl;
+            const mergedChkP = mergePhotosWithClientIdsServer([
+              { urls: sc.photos, singleUrl: sc.photoUrl, clientIds: sc.photoClientIds },
+              { urls: pc.photos, singleUrl: pc.photoUrl, clientIds: pc.photoClientIds }
+            ]);
+            const photoUrl = mergedChkP.photos[mergedChkP.photos.length - 1] || pc.photoUrl || sc.photoUrl;
             const usedFieldIndices = new Set<number>();
             const secFields = Array.isArray(sc.measurementFields) ? sc.measurementFields : [];
             const measurementFields = Array.isArray(pc.measurementFields)
@@ -2080,20 +2160,25 @@ function mergeAppData(incoming: any) {
                   if (!sf) return pf;
                   const hasPfVal = pf.value !== undefined && pf.value !== null && String(pf.value).trim() !== '';
                   const hasSfVal = sf.value !== undefined && sf.value !== null && String(sf.value).trim() !== '';
-                  const fPhotos = mergeUniquePhotosServer(sf.photos, sf.photoUrl, pf.photos, pf.photoUrl);
+                  const fPhotos = mergePhotosWithClientIdsServer([
+                    { urls: sf.photos, singleUrl: sf.photoUrl, clientIds: sf.photoClientIds },
+                    { urls: pf.photos, singleUrl: pf.photoUrl, clientIds: pf.photoClientIds }
+                  ]);
                   return {
                     ...pf,
                     value: hasPfVal ? pf.value : (hasSfVal ? sf.value : pf.value),
-                    photos: fPhotos.length > 0 ? fPhotos : pf.photos,
-                    photoUrl: fPhotos[fPhotos.length - 1] || pf.photoUrl || sf.photoUrl
+                    photos: fPhotos.photos.length > 0 ? fPhotos.photos : pf.photos,
+                    photoUrl: fPhotos.photos[fPhotos.photos.length - 1] || pf.photoUrl || sf.photoUrl,
+                    ...(fPhotos.photoClientIds ? { photoClientIds: fPhotos.photoClientIds } : {})
                   };
                 })
               : sc.measurementFields;
             return {
               ...pc,
               currentValue: pc.currentValue !== undefined && pc.currentValue !== '' ? pc.currentValue : sc.currentValue,
-              photos: mergedPhotos.length > 0 ? mergedPhotos : pc.photos,
+              photos: mergedChkP.photos.length > 0 ? mergedChkP.photos : pc.photos,
               photoUrl,
+              ...(mergedChkP.photoClientIds ? { photoClientIds: mergedChkP.photoClientIds } : {}),
               photoRequired: pc.photoRequired ?? sc.photoRequired,
               measurementFields
             };
@@ -2103,7 +2188,26 @@ function mergeAppData(incoming: any) {
           return unmatchedSecondary.length > 0 ? [...mergedPrimary, ...unmatchedSecondary] : mergedPrimary;
         };
 
-        if (isExistingCompleted && !isIncomingCompleted) {
+        if (isExplicitReopenIncoming && (!isExistingCompleted || incomingReopenedTs >= existingClosedTs)) {
+          const mergedCheckpoints = mergeRoundCheckpointsHelper(rndItem.checkpoints || [], existing.checkpoints || []);
+          const mergedRoot = mergePhotosWithClientIdsServer([
+            { urls: existing.photos, clientIds: existing.photoClientIds },
+            { urls: rndItem.photos, clientIds: rndItem.photoClientIds }
+          ]);
+          const reopenedMerged: any = {
+            ...existing,
+            ...rndItem,
+            status: 'en_progreso',
+            isReopened: true,
+            reopenedAt: rndItem.reopenedAt || new Date().toISOString(),
+            photos: mergedRoot.photos.length > 0 ? mergedRoot.photos : undefined,
+            ...(mergedRoot.photoClientIds ? { photoClientIds: mergedRoot.photoClientIds } : {}),
+            checkpoints: mergedCheckpoints
+          };
+          delete reopenedMerged.completedAt;
+          delete reopenedMerged.technicianSignature;
+          existingRoundsMap.set(rndItem.id, reopenedMerged);
+        } else if (isExistingCompleted && !isIncomingCompleted) {
           // La ronda ya fue cerrada y completada: NINGÚN paquete rezagado en_progreso puede degradarla
           existingRoundsMap.set(rndItem.id, existing);
         } else if (isIncomingCompleted && !isExistingCompleted) {
@@ -2111,6 +2215,7 @@ function mergeAppData(incoming: any) {
             ...existing,
             ...rndItem,
             status: 'completada',
+            isReopened: false,
             compliancePercentage: 100,
             completedAt: rndItem.completedAt || existing.completedAt || new Date().toISOString(),
             technicianSignature: rndItem.technicianSignature || existing.technicianSignature || rndItem.technicianName
@@ -2131,6 +2236,7 @@ function mergeAppData(incoming: any) {
           existingRoundsMap.set(rndItem.id, {
             ...winner,
             status: 'completada',
+            isReopened: false,
             compliancePercentage: 100,
             completedAt: winner.completedAt || existing.completedAt || rndItem.completedAt || new Date().toISOString(),
             technicianSignature: winner.technicianSignature || existing.technicianSignature || rndItem.technicianSignature || winner.technicianName
@@ -4250,23 +4356,33 @@ app.post("/api/rounds/:id/checkpoint", async (req, res) => {
     idx = 0;
   }
 
-  const isExistingCompleted = existing.status === 'completada' || Boolean(existing.completedAt && existing.technicianSignature);
+  const isExistingCompleted =
+    existing.status !== 'en_progreso' &&
+    !existing.isReopened &&
+    (existing.status === 'completada' || Boolean(existing.completedAt && existing.technicianSignature));
   let updatedCheckpoints = Array.isArray(existing.checkpoints) ? [...existing.checkpoints] : [];
 
   if (checkpoint && typeof checkpoint === 'object' && checkpoint.id) {
     const cIdx = findMatchingCheckpointIndexServer(updatedCheckpoints, checkpoint);
     const ec = cIdx >= 0 ? updatedCheckpoints[cIdx] : null;
-    const mergedChkPhotos = mergeUniquePhotosServer(ec?.photos, ec?.photoUrl, checkpoint.photos, checkpoint.photoUrl);
-    const photoUrl = mergedChkPhotos[mergedChkPhotos.length - 1] || checkpoint.photoUrl || ec?.photoUrl;
+    const mergedChkRes = mergePhotosWithClientIdsServer([
+      { urls: ec?.photos, singleUrl: ec?.photoUrl, clientIds: ec?.photoClientIds },
+      { urls: checkpoint.photos, singleUrl: checkpoint.photoUrl, clientIds: checkpoint.photoClientIds }
+    ]);
+    const photoUrl = mergedChkRes.photos[mergedChkRes.photos.length - 1] || checkpoint.photoUrl || ec?.photoUrl;
 
     const mergedFields = (checkpoint.measurementFields || ec?.measurementFields || []).map((rf: any, fIdx: number) => {
       const ef = ec?.measurementFields?.[fIdx] || ec?.measurementFields?.find((f: any) => f && (f.id === rf.id || f.name === rf.name));
-      const mergedFieldPhotos = mergeUniquePhotosServer(ef?.photos, ef?.photoUrl, rf?.photos, rf?.photoUrl);
-      const fPhoto = mergedFieldPhotos[mergedFieldPhotos.length - 1] || rf?.photoUrl || ef?.photoUrl;
+      const mergedFRes = mergePhotosWithClientIdsServer([
+        { urls: ef?.photos, singleUrl: ef?.photoUrl, clientIds: ef?.photoClientIds },
+        { urls: rf?.photos, singleUrl: rf?.photoUrl, clientIds: rf?.photoClientIds }
+      ]);
+      const fPhoto = mergedFRes.photos[mergedFRes.photos.length - 1] || rf?.photoUrl || ef?.photoUrl;
       return {
         ...ef,
         ...rf,
-        ...(mergedFieldPhotos.length > 0 ? { photos: mergedFieldPhotos } : {}),
+        ...(mergedFRes.photos.length > 0 ? { photos: mergedFRes.photos } : {}),
+        ...(mergedFRes.photoClientIds ? { photoClientIds: mergedFRes.photoClientIds } : {}),
         ...(fPhoto ? { photoUrl: fPhoto } : {})
       };
     });
@@ -4275,7 +4391,8 @@ app.post("/api/rounds/:id/checkpoint", async (req, res) => {
       ...(ec || {}),
       ...checkpoint,
       photoRequired: checkpoint.photoRequired ?? ec?.photoRequired,
-      ...(mergedChkPhotos.length > 0 ? { photos: mergedChkPhotos } : {}),
+      ...(mergedChkRes.photos.length > 0 ? { photos: mergedChkRes.photos } : {}),
+      ...(mergedChkRes.photoClientIds ? { photoClientIds: mergedChkRes.photoClientIds } : {}),
       ...(photoUrl ? { photoUrl } : {}),
       ...(mergedFields.length > 0 ? { measurementFields: mergedFields } : {})
     };
@@ -4293,25 +4410,41 @@ app.post("/api/rounds/:id/checkpoint", async (req, res) => {
     for (const cmKey of Object.keys(mergedCustom)) {
       const eCm = updatedMeters.customMeters?.[cmKey];
       const rCm = meterReadings.customMeters?.[cmKey];
-      const cmPhotos = mergeUniquePhotosServer(eCm?.photos, eCm?.photoUrl, rCm?.photos, rCm?.photoUrl);
+      const cmRes = mergePhotosWithClientIdsServer([
+        { urls: eCm?.photos, singleUrl: eCm?.photoUrl, clientIds: eCm?.photoClientIds },
+        { urls: rCm?.photos, singleUrl: rCm?.photoUrl, clientIds: rCm?.photoClientIds }
+      ]);
       mergedCustom[cmKey] = {
         ...(eCm || {}),
         ...(rCm || {}),
-        ...(cmPhotos.length > 0 ? { photos: cmPhotos, photoUrl: cmPhotos[cmPhotos.length - 1] } : {})
+        ...(cmRes.photos.length > 0 ? { photos: cmRes.photos, photoUrl: cmRes.photos[cmRes.photos.length - 1] } : {}),
+        ...(cmRes.photoClientIds ? { photoClientIds: cmRes.photoClientIds } : {})
       };
     }
 
-    const wPhotos = mergeUniquePhotosServer(updatedMeters.waterMeterPhotos, updatedMeters.waterMeterPhotoUrl, meterReadings.waterMeterPhotos, meterReadings.waterMeterPhotoUrl);
-    const ePhotos = mergeUniquePhotosServer(updatedMeters.electricMeterPhotos, updatedMeters.electricMeterPhotoUrl, meterReadings.electricMeterPhotos, meterReadings.electricMeterPhotoUrl);
-    const gPhotos = mergeUniquePhotosServer(updatedMeters.gasMeterPhotos, updatedMeters.gasMeterPhotoUrl, meterReadings.gasMeterPhotos, meterReadings.gasMeterPhotoUrl);
+    const wRes = mergePhotosWithClientIdsServer([
+      { urls: updatedMeters.waterMeterPhotos, singleUrl: updatedMeters.waterMeterPhotoUrl, clientIds: updatedMeters.waterPhotoClientIds },
+      { urls: meterReadings.waterMeterPhotos, singleUrl: meterReadings.waterMeterPhotoUrl, clientIds: meterReadings.waterPhotoClientIds }
+    ]);
+    const eRes = mergePhotosWithClientIdsServer([
+      { urls: updatedMeters.electricMeterPhotos, singleUrl: updatedMeters.electricMeterPhotoUrl, clientIds: updatedMeters.electricPhotoClientIds },
+      { urls: meterReadings.electricMeterPhotos, singleUrl: meterReadings.electricMeterPhotoUrl, clientIds: meterReadings.electricPhotoClientIds }
+    ]);
+    const gRes = mergePhotosWithClientIdsServer([
+      { urls: updatedMeters.gasMeterPhotos, singleUrl: updatedMeters.gasMeterPhotoUrl, clientIds: updatedMeters.gasPhotoClientIds },
+      { urls: meterReadings.gasMeterPhotos, singleUrl: meterReadings.gasMeterPhotoUrl, clientIds: meterReadings.gasPhotoClientIds }
+    ]);
 
     updatedMeters = {
       ...updatedMeters,
       ...meterReadings,
       customMeters: mergedCustom,
-      ...(wPhotos.length > 0 ? { waterMeterPhotos: wPhotos, waterMeterPhotoUrl: wPhotos[wPhotos.length - 1] } : {}),
-      ...(ePhotos.length > 0 ? { electricMeterPhotos: ePhotos, electricMeterPhotoUrl: ePhotos[ePhotos.length - 1] } : {}),
-      ...(gPhotos.length > 0 ? { gasMeterPhotos: gPhotos, gasMeterPhotoUrl: gPhotos[gPhotos.length - 1] } : {})
+      ...(wRes.photos.length > 0 ? { waterMeterPhotos: wRes.photos, waterMeterPhotoUrl: wRes.photos[wRes.photos.length - 1] } : {}),
+      ...(wRes.photoClientIds ? { waterPhotoClientIds: wRes.photoClientIds } : {}),
+      ...(eRes.photos.length > 0 ? { electricMeterPhotos: eRes.photos, electricMeterPhotoUrl: eRes.photos[eRes.photos.length - 1] } : {}),
+      ...(eRes.photoClientIds ? { electricPhotoClientIds: eRes.photoClientIds } : {}),
+      ...(gRes.photos.length > 0 ? { gasMeterPhotos: gRes.photos, gasMeterPhotoUrl: gRes.photos[gRes.photos.length - 1] } : {}),
+      ...(gRes.photoClientIds ? { gasPhotoClientIds: gRes.photoClientIds } : {})
     };
   }
 
@@ -4324,11 +4457,15 @@ app.post("/api/rounds/:id/checkpoint", async (req, res) => {
     for (const ra of anomalies) {
       if (!ra || !ra.id) continue;
       const ea = anomMap.get(ra.id);
-      const mergedAPhotos = mergeUniquePhotosServer(ea?.photos, ea?.photoUrl, ra.photos, ra.photoUrl);
+      const aRes = mergePhotosWithClientIdsServer([
+        { urls: ea?.photos, singleUrl: ea?.photoUrl, clientIds: ea?.photoClientIds },
+        { urls: ra.photos, singleUrl: ra.photoUrl, clientIds: ra.photoClientIds }
+      ]);
       anomMap.set(ra.id, {
         ...(ea || {}),
         ...ra,
-        ...(mergedAPhotos.length > 0 ? { photos: mergedAPhotos, photoUrl: mergedAPhotos[mergedAPhotos.length - 1] } : {})
+        ...(aRes.photos.length > 0 ? { photos: aRes.photos, photoUrl: aRes.photos[aRes.photos.length - 1] } : {}),
+        ...(aRes.photoClientIds ? { photoClientIds: aRes.photoClientIds } : {})
       });
     }
     updatedAnomalies = Array.from(anomMap.values());
@@ -4402,16 +4539,34 @@ app.post("/api/rounds/:id/checkpoint", async (req, res) => {
 
 function mergeIncomingRoundWithExistingServer(roundInput: any, existing: any) {
   const round = { ...roundInput };
+  const removedKeys = new Set<string>(
+    Array.isArray(round.removedPhotoKeys)
+      ? round.removedPhotoKeys.map((k: any) => normalizePhotoIdentityServer(String(k || ''))).filter(Boolean)
+      : []
+  );
+  if (Array.isArray(round.removedPhotoKeys)) {
+    for (const k of round.removedPhotoKeys) {
+      if (typeof k === 'string' && k.trim()) removedKeys.add(k.trim());
+    }
+  }
+  const hasExplicitReopen = Boolean(
+    round.isReopened === true ||
+    (round.status === 'en_progreso' && (round.reopenedAt || round.completedAt === null || round.technicianSignature === null))
+  );
+  const existingReopened = Boolean(existing && existing.isReopened === true && existing.status === 'en_progreso');
+
   const isFull100 =
     isRoundFullyCompletedServer(round) ||
     (Array.isArray(round.checkpoints) &&
-      round.checkpoints.length >= 22 &&
+      round.checkpoints.length > 0 &&
       round.checkpoints.every((c: any) => isRoundCheckpointCompleteServer(c)));
 
-  if (round.status === 'en_progreso') {
-    // Mantener estrictamente en progreso mientras el técnico trabaja
-  } else if (round.status === 'completada' || isFull100) {
+  if (round.status === 'en_progreso' || hasExplicitReopen) {
+    // Nunca autocerrar una ronda en progreso o reabierta aunque tenga el 100% de puntos llenos
+    round.status = 'en_progreso';
+  } else if (round.status === 'completada' || (!existingReopened && isFull100)) {
     round.status = 'completada';
+    round.isReopened = false;
     round.compliancePercentage = 100;
     if (!round.completedAt) {
       round.completedAt = new Date().toISOString();
@@ -4420,10 +4575,15 @@ function mergeIncomingRoundWithExistingServer(roundInput: any, existing: any) {
 
   delete round.preserveServerPhotos;
   delete round.forceRestore;
+  delete round.removedPhotoKeys;
 
   if (!existing) {
     if (!round.meterReadings || typeof round.meterReadings !== 'object') {
       round.meterReadings = {};
+    }
+    if (round.status === 'en_progreso') {
+      delete round.completedAt;
+      delete round.technicianSignature;
     }
     return round;
   }
@@ -4434,29 +4594,55 @@ function mergeIncomingRoundWithExistingServer(roundInput: any, existing: any) {
     const matchIdx = findMatchingCheckpointIndexServer(existingCheckpoints, rc, usedExistingIndices);
     if (matchIdx >= 0) usedExistingIndices.add(matchIdx);
     const ec = matchIdx >= 0 ? existingCheckpoints[matchIdx] : null;
-    const mergedChkPhotos = mergeUniquePhotosServer(ec?.photos, ec?.photoUrl, rc.photos, rc.photoUrl);
-    const photoUrl = mergedChkPhotos[mergedChkPhotos.length - 1] || rc.photoUrl || ec?.photoUrl;
+    const chkPhotoRes = mergePhotosWithClientIdsServer(
+      [
+        { urls: ec?.photos, singleUrl: ec?.photoUrl, clientIds: ec?.photoClientIds },
+        { urls: rc.photos, singleUrl: rc.photoUrl, clientIds: rc.photoClientIds }
+      ],
+      removedKeys
+    );
+    const photoUrl = chkPhotoRes.photos[chkPhotoRes.photos.length - 1] || undefined;
 
     const mergedFields = (rc.measurementFields || ec?.measurementFields || []).map((rf: any, fIdx: number) => {
       const ef =
         ec?.measurementFields?.[fIdx] ||
         ec?.measurementFields?.find((f: any) => f && (f.id === rf.id || f.name === rf.name));
-      const mergedFieldPhotos = mergeUniquePhotosServer(ef?.photos, ef?.photoUrl, rf?.photos, rf?.photoUrl);
-      const fPhoto = mergedFieldPhotos[mergedFieldPhotos.length - 1] || rf?.photoUrl || ef?.photoUrl;
-      return {
-        ...rf,
-        ...(mergedFieldPhotos.length > 0 ? { photos: mergedFieldPhotos } : {}),
-        ...(fPhoto ? { photoUrl: fPhoto } : {})
-      };
+      const fPhotoRes = mergePhotosWithClientIdsServer(
+        [
+          { urls: ef?.photos, singleUrl: ef?.photoUrl, clientIds: ef?.photoClientIds },
+          { urls: rf?.photos, singleUrl: rf?.photoUrl, clientIds: rf?.photoClientIds }
+        ],
+        removedKeys
+      );
+      const fPhoto = fPhotoRes.photos[fPhotoRes.photos.length - 1] || undefined;
+      const outF: any = { ...rf };
+      if (fPhotoRes.photos.length > 0) {
+        outF.photos = fPhotoRes.photos;
+        outF.photoUrl = fPhoto;
+      } else {
+        delete outF.photos;
+        delete outF.photoUrl;
+      }
+      if (fPhotoRes.photoClientIds) outF.photoClientIds = fPhotoRes.photoClientIds;
+      else delete outF.photoClientIds;
+      return outF;
     });
 
-    return {
+    const outChk: any = {
       ...rc,
       photoRequired: rc.photoRequired ?? ec?.photoRequired,
-      ...(mergedChkPhotos.length > 0 ? { photos: mergedChkPhotos } : {}),
-      ...(photoUrl ? { photoUrl } : {}),
       measurementFields: mergedFields
     };
+    if (chkPhotoRes.photos.length > 0) {
+      outChk.photos = chkPhotoRes.photos;
+      outChk.photoUrl = photoUrl;
+    } else {
+      delete outChk.photos;
+      delete outChk.photoUrl;
+    }
+    if (chkPhotoRes.photoClientIds) outChk.photoClientIds = chkPhotoRes.photoClientIds;
+    else delete outChk.photoClientIds;
+    return outChk;
   });
   const unmatchedExistingCheckpoints = existingCheckpoints.filter(
     (ec: any, idx: number) => ec && !usedExistingIndices.has(idx)
@@ -4473,48 +4659,146 @@ function mergeIncomingRoundWithExistingServer(roundInput: any, existing: any) {
   for (const cmKey of Object.keys(mergedCustomMeters)) {
     const eCm = existing.meterReadings?.customMeters?.[cmKey];
     const rCm = round.meterReadings?.customMeters?.[cmKey];
-    const cmPhotos = mergeUniquePhotosServer(eCm?.photos, eCm?.photoUrl, rCm?.photos, rCm?.photoUrl);
-    mergedCustomMeters[cmKey] = {
-      ...(eCm || {}),
-      ...(rCm || {}),
-      ...(cmPhotos.length > 0 ? { photos: cmPhotos, photoUrl: cmPhotos[cmPhotos.length - 1] } : {})
-    };
+    const cmRes = mergePhotosWithClientIdsServer(
+      [
+        { urls: eCm?.photos, singleUrl: eCm?.photoUrl, clientIds: eCm?.photoClientIds },
+        { urls: rCm?.photos, singleUrl: rCm?.photoUrl, clientIds: rCm?.photoClientIds }
+      ],
+      removedKeys
+    );
+    const outCm: any = { ...(eCm || {}), ...(rCm || {}) };
+    if (cmRes.photos.length > 0) {
+      outCm.photos = cmRes.photos;
+      outCm.photoUrl = cmRes.photos[cmRes.photos.length - 1];
+    } else {
+      delete outCm.photos;
+      delete outCm.photoUrl;
+    }
+    if (cmRes.photoClientIds) outCm.photoClientIds = cmRes.photoClientIds;
+    else delete outCm.photoClientIds;
+    mergedCustomMeters[cmKey] = outCm;
   }
 
-  const mergedMeters = {
+  const wMtrRes = mergePhotosWithClientIdsServer(
+    [
+      { urls: existing.meterReadings?.waterMeterPhotos, singleUrl: existing.meterReadings?.waterMeterPhotoUrl, clientIds: existing.meterReadings?.waterPhotoClientIds },
+      { urls: round.meterReadings?.waterMeterPhotos, singleUrl: round.meterReadings?.waterMeterPhotoUrl, clientIds: round.meterReadings?.waterPhotoClientIds }
+    ],
+    removedKeys
+  );
+  const eMtrRes = mergePhotosWithClientIdsServer(
+    [
+      { urls: existing.meterReadings?.electricMeterPhotos, singleUrl: existing.meterReadings?.electricMeterPhotoUrl, clientIds: existing.meterReadings?.electricPhotoClientIds },
+      { urls: round.meterReadings?.electricMeterPhotos, singleUrl: round.meterReadings?.electricMeterPhotoUrl, clientIds: round.meterReadings?.electricPhotoClientIds }
+    ],
+    removedKeys
+  );
+  const gMtrRes = mergePhotosWithClientIdsServer(
+    [
+      { urls: existing.meterReadings?.gasMeterPhotos, singleUrl: existing.meterReadings?.gasMeterPhotoUrl, clientIds: existing.meterReadings?.gasPhotoClientIds },
+      { urls: round.meterReadings?.gasMeterPhotos, singleUrl: round.meterReadings?.gasMeterPhotoUrl, clientIds: round.meterReadings?.gasPhotoClientIds }
+    ],
+    removedKeys
+  );
+
+  const mergedMeters: any = {
     ...(existing.meterReadings || {}),
     ...(round.meterReadings || {}),
-    customMeters: mergedCustomMeters,
-    waterMeterPhotoUrl: (round.meterReadings?.waterMeterPhotoUrl && !round.meterReadings.waterMeterPhotoUrl.includes('cached_in_db'))
-      ? round.meterReadings.waterMeterPhotoUrl
-      : (existing.meterReadings?.waterMeterPhotoUrl || round.meterReadings?.waterMeterPhotoUrl),
-    electricMeterPhotoUrl: (round.meterReadings?.electricMeterPhotoUrl && !round.meterReadings.electricMeterPhotoUrl.includes('cached_in_db'))
-      ? round.meterReadings.electricMeterPhotoUrl
-      : (existing.meterReadings?.electricMeterPhotoUrl || round.meterReadings?.electricMeterPhotoUrl),
-    gasMeterPhotoUrl: (round.meterReadings?.gasMeterPhotoUrl && !round.meterReadings.gasMeterPhotoUrl.includes('cached_in_db'))
-      ? round.meterReadings.gasMeterPhotoUrl
-      : (existing.meterReadings?.gasMeterPhotoUrl || round.meterReadings?.gasMeterPhotoUrl),
+    customMeters: mergedCustomMeters
   };
+  if (wMtrRes.photos.length > 0) {
+    mergedMeters.waterMeterPhotos = wMtrRes.photos;
+    mergedMeters.waterMeterPhotoUrl = wMtrRes.photos[wMtrRes.photos.length - 1];
+  } else {
+    delete mergedMeters.waterMeterPhotos;
+    delete mergedMeters.waterMeterPhotoUrl;
+  }
+  if (wMtrRes.photoClientIds) mergedMeters.waterPhotoClientIds = wMtrRes.photoClientIds;
+  else delete mergedMeters.waterPhotoClientIds;
+
+  if (eMtrRes.photos.length > 0) {
+    mergedMeters.electricMeterPhotos = eMtrRes.photos;
+    mergedMeters.electricMeterPhotoUrl = eMtrRes.photos[eMtrRes.photos.length - 1];
+  } else {
+    delete mergedMeters.electricMeterPhotos;
+    delete mergedMeters.electricMeterPhotoUrl;
+  }
+  if (eMtrRes.photoClientIds) mergedMeters.electricPhotoClientIds = eMtrRes.photoClientIds;
+  else delete mergedMeters.electricPhotoClientIds;
+
+  if (gMtrRes.photos.length > 0) {
+    mergedMeters.gasMeterPhotos = gMtrRes.photos;
+    mergedMeters.gasMeterPhotoUrl = gMtrRes.photos[gMtrRes.photos.length - 1];
+  } else {
+    delete mergedMeters.gasMeterPhotos;
+    delete mergedMeters.gasMeterPhotoUrl;
+  }
+  if (gMtrRes.photoClientIds) mergedMeters.gasPhotoClientIds = gMtrRes.photoClientIds;
+  else delete mergedMeters.gasPhotoClientIds;
 
   const mergedAnomalies = (round.anomalies || existing.anomalies || []).map((ra: any) => {
     const ea = (existing.anomalies || []).find((a: any) => a && (a.id === ra.id || a.title === ra.title));
-    const mergedAnomPhotos = mergeUniquePhotosServer(ea?.photos, ea?.photoUrl, ra?.photos, ra?.photoUrl);
-    const aPhoto = mergedAnomPhotos[mergedAnomPhotos.length - 1] || ra?.photoUrl || ea?.photoUrl;
-    return {
-      ...ra,
-      ...(mergedAnomPhotos.length > 0 ? { photos: mergedAnomPhotos } : {}),
-      ...(aPhoto ? { photoUrl: aPhoto } : {})
-    };
+    const aRes = mergePhotosWithClientIdsServer(
+      [
+        { urls: ea?.photos, singleUrl: ea?.photoUrl, clientIds: ea?.photoClientIds },
+        { urls: ra?.photos, singleUrl: ra?.photoUrl, clientIds: ra?.photoClientIds }
+      ],
+      removedKeys
+    );
+    const outA: any = { ...ra };
+    if (aRes.photos.length > 0) {
+      outA.photos = aRes.photos;
+      outA.photoUrl = aRes.photos[aRes.photos.length - 1];
+    } else {
+      delete outA.photos;
+      delete outA.photoUrl;
+    }
+    if (aRes.photoClientIds) outA.photoClientIds = aRes.photoClientIds;
+    else delete outA.photoClientIds;
+    return outA;
   });
 
-  const mergedRoundPhotos = mergeUniquePhotosServer(existing.photos, round.photos);
+  const mergedRootPhotosRes = mergePhotosWithClientIdsServer(
+    [
+      { urls: existing.photos, clientIds: existing.photoClientIds },
+      { urls: round.photos, clientIds: round.photoClientIds }
+    ],
+    removedKeys
+  );
 
-  const isExistingCompleted = existing.status === 'completada' || Boolean(existing.completedAt && existing.technicianSignature);
-  const isIncomingCompleted = round.status === 'completada' || Boolean(round.completedAt && round.technicianSignature);
+  const isExistingCompleted =
+    existing.status !== 'en_progreso' &&
+    !existing.isReopened &&
+    (existing.status === 'completada' || Boolean(existing.completedAt && existing.technicianSignature));
+  const isIncomingCompleted =
+    !hasExplicitReopen &&
+    round.status !== 'en_progreso' &&
+    (round.status === 'completada' || Boolean(round.completedAt && round.technicianSignature));
+
+  const existingClosedTs = new Date(existing.completedAt || existing.lastUpdated || 0).getTime() || 0;
+  const incomingReopenTs = new Date(round.reopenedAt || round.lastUpdated || 0).getTime() || 0;
+
+  if (hasExplicitReopen && (!isExistingCompleted || incomingReopenTs >= existingClosedTs || round.isReopened === true)) {
+    const reopenedRound: any = {
+      ...existing,
+      ...round,
+      checkpoints: mergedCheckpoints,
+      meterReadings: mergedMeters,
+      anomalies: mergedAnomalies,
+      ...(mergedRootPhotosRes.photos.length > 0 ? { photos: mergedRootPhotosRes.photos } : {}),
+      ...(mergedRootPhotosRes.photoClientIds ? { photoClientIds: mergedRootPhotosRes.photoClientIds } : {}),
+      status: 'en_progreso',
+      isReopened: true,
+      reopenedAt: round.reopenedAt || new Date().toISOString()
+    };
+    delete reopenedRound.completedAt;
+    delete reopenedRound.technicianSignature;
+    return reopenedRound;
+  }
 
   if (isExistingCompleted && !isIncomingCompleted) {
-    // Si llega un paquete obsoleto con status === 'en_progreso', proteger cabecera y estado de la ronda completada;
-    // pero si es una edición explícita (sin status 'en_progreso', ej. PUT/PATCH de fecha, notas o datos), conservar los campos editados.
+    // Si llega un paquete obsoleto con status === 'en_progreso' (sin isReopened explícito), proteger la ronda completada;
+    // si es edición explícita (ej. PUT/PATCH de fecha, notas o datos), conservar los campos editados.
     const isStaleInProgress = round.status === 'en_progreso';
     const cleanUpdates: Record<string, any> = {};
     if (!isStaleInProgress) {
@@ -4528,8 +4812,10 @@ function mergeIncomingRoundWithExistingServer(roundInput: any, existing: any) {
       checkpoints: mergedCheckpoints,
       meterReadings: mergedMeters,
       anomalies: mergedAnomalies,
-      ...(mergedRoundPhotos.length > 0 ? { photos: mergedRoundPhotos } : {}),
+      ...(mergedRootPhotosRes.photos.length > 0 ? { photos: mergedRootPhotosRes.photos } : {}),
+      ...(mergedRootPhotosRes.photoClientIds ? { photoClientIds: mergedRootPhotosRes.photoClientIds } : {}),
       status: 'completada',
+      isReopened: false,
       compliancePercentage: 100,
       completedAt: (!isStaleInProgress && round.completedAt) || existing.completedAt || new Date().toISOString(),
       technicianSignature: (!isStaleInProgress && round.technicianSignature) || existing.technicianSignature || existing.technicianName
@@ -4542,25 +4828,30 @@ function mergeIncomingRoundWithExistingServer(roundInput: any, existing: any) {
       checkpoints: mergedCheckpoints,
       meterReadings: mergedMeters,
       anomalies: mergedAnomalies,
-      ...(mergedRoundPhotos.length > 0 ? { photos: mergedRoundPhotos } : {}),
+      ...(mergedRootPhotosRes.photos.length > 0 ? { photos: mergedRootPhotosRes.photos } : {}),
+      ...(mergedRootPhotosRes.photoClientIds ? { photoClientIds: mergedRootPhotosRes.photoClientIds } : {}),
       status: 'completada',
+      isReopened: false,
       compliancePercentage: 100,
       completedAt: round.completedAt || existing.completedAt || new Date().toISOString(),
       technicianSignature: round.technicianSignature || existing.technicianSignature || round.technicianName
     };
   }
   if (round.status === 'en_progreso') {
-    return {
+    const outInProgress: any = {
       ...existing,
       ...round,
       checkpoints: mergedCheckpoints,
       meterReadings: mergedMeters,
       anomalies: mergedAnomalies,
-      ...(mergedRoundPhotos.length > 0 ? { photos: mergedRoundPhotos } : {}),
+      ...(mergedRootPhotosRes.photos.length > 0 ? { photos: mergedRootPhotosRes.photos } : {}),
+      ...(mergedRootPhotosRes.photoClientIds ? { photoClientIds: mergedRootPhotosRes.photoClientIds } : {}),
       status: 'en_progreso',
-      completedAt: undefined,
-      technicianSignature: round.technicianSignature || existing.technicianSignature || undefined
+      isReopened: Boolean(round.isReopened || existing.isReopened)
     };
+    delete outInProgress.completedAt;
+    delete outInProgress.technicianSignature;
+    return outInProgress;
   }
   return {
     ...existing,
@@ -4568,7 +4859,8 @@ function mergeIncomingRoundWithExistingServer(roundInput: any, existing: any) {
     checkpoints: mergedCheckpoints,
     meterReadings: mergedMeters,
     anomalies: mergedAnomalies,
-    ...(mergedRoundPhotos.length > 0 ? { photos: mergedRoundPhotos } : {})
+    ...(mergedRootPhotosRes.photos.length > 0 ? { photos: mergedRootPhotosRes.photos } : {}),
+    ...(mergedRootPhotosRes.photoClientIds ? { photoClientIds: mergedRootPhotosRes.photoClientIds } : {})
   };
 }
 
@@ -4579,30 +4871,52 @@ function collectRoundPhotosForBulkInsert(roundId: string, round: any) {
     sourceType: string;
     checkpointId: string | null;
     fieldIndex: number | null;
+    clientPhotoId: string;
     dataUrl: string;
     sizeBytes: number;
+    urlListRef?: string[];
+    cidsMapRef?: Record<string, string>;
   }> = [];
-  const seenUrls = new Set<string>();
+  const seenClientIds = new Set<string>();
+  const seenContentPerSource = new Set<string>();
+
+  const deriveClientPhotoId = (url: string, explicitCid?: string): string => {
+    if (explicitCid && explicitCid.trim()) return explicitCid.trim().slice(0, 120);
+    const sfMatch = /^\/api\/files\/sf-rnd-[^/]+-([^/]+)\/(?:view|content)/.exec(url);
+    if (sfMatch && sfMatch[1]) return sfMatch[1].slice(0, 120);
+    const hash = crypto.createHash('sha256').update(normalizePhotoIdentityServer(url)).digest('hex').slice(0, 24);
+    return `auto-${hash}`;
+  };
 
   const pushPhoto = (
-    suffix: string,
     sourceType: string,
     url: any,
     checkpointId: string | null = null,
-    fieldIndex: number | null = null
+    fieldIndex: number | null = null,
+    clientIdsMap?: Record<string, string> | null
   ) => {
     if (typeof url !== 'string') return;
     const trimmed = url.trim();
-    if (trimmed.length < 25 || trimmed.includes('cached_in_db')) return;
-    const dedupKey = `${sourceType}::${checkpointId || ''}::${fieldIndex ?? ''}::${trimmed}`;
-    if (seenUrls.has(dedupKey)) return;
-    seenUrls.add(dedupKey);
+    if (trimmed.length < 12 || trimmed.includes('cached_in_db')) return;
+    if (!isValidPhotoUrlServer(trimmed)) return;
+    const norm = normalizePhotoIdentityServer(trimmed);
+    const explicitCid = clientIdsMap?.[trimmed] || clientIdsMap?.[norm];
+    const clientPhotoId = deriveClientPhotoId(trimmed, explicitCid);
+    const contentKey = computePhotoContentKeyServer(trimmed);
+    const sourceContentDedup = `${sourceType}::${checkpointId || ''}::${fieldIndex ?? ''}::${contentKey}`;
+
+    if (seenClientIds.has(clientPhotoId) || seenContentPerSource.has(sourceContentDedup)) return;
+    seenClientIds.add(clientPhotoId);
+    seenContentPerSource.add(sourceContentDedup);
+
+    const safeCid = clientPhotoId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
     rows.push({
-      id: `${roundId}::${suffix}`,
+      id: `${roundId}::cid_${safeCid}`,
       roundId,
       sourceType,
       checkpointId,
       fieldIndex,
+      clientPhotoId,
       dataUrl: trimmed,
       sizeBytes: Buffer.byteLength(trimmed, 'utf8')
     });
@@ -4613,12 +4927,12 @@ function collectRoundPhotosForBulkInsert(roundId: string, round: any) {
       if (!chk) return;
       const chkId = String(chk.id || `chk_${cIdx}`);
       const chkPhotos = mergeUniquePhotosServer(chk.photos, chk.photoUrl);
-      chkPhotos.forEach((u, pIdx) => pushPhoto(`chk_${cIdx}_${pIdx}`, 'checkpoint', u, chkId, null));
+      chkPhotos.forEach((u) => pushPhoto('checkpoint', u, chkId, null, chk.photoClientIds));
       if (Array.isArray(chk.measurementFields)) {
         chk.measurementFields.forEach((f: any, fIdx: number) => {
           if (!f) return;
           const fPhotos = mergeUniquePhotosServer(f.photos, f.photoUrl);
-          fPhotos.forEach((u, pIdx) => pushPhoto(`fld_${cIdx}_${fIdx}_${pIdx}`, 'field', u, chkId, fIdx));
+          fPhotos.forEach((u) => pushPhoto('field', u, chkId, fIdx, f.photoClientIds));
         });
       }
     });
@@ -4626,20 +4940,20 @@ function collectRoundPhotosForBulkInsert(roundId: string, round: any) {
 
   const mr = round.meterReadings;
   if (mr && typeof mr === 'object') {
-    mergeUniquePhotosServer(mr.waterMeterPhotos, mr.waterMeterPhotoUrl).forEach((u, pIdx) =>
-      pushPhoto(`mtr_water_${pIdx}`, 'meter_water', u, 'meter_water', null)
+    mergeUniquePhotosServer(mr.waterMeterPhotos, mr.waterMeterPhotoUrl).forEach((u) =>
+      pushPhoto('meter_water', u, 'meter_water', null, mr.waterPhotoClientIds)
     );
-    mergeUniquePhotosServer(mr.electricMeterPhotos, mr.electricMeterPhotoUrl).forEach((u, pIdx) =>
-      pushPhoto(`mtr_electric_${pIdx}`, 'meter_electric', u, 'meter_electric', null)
+    mergeUniquePhotosServer(mr.electricMeterPhotos, mr.electricMeterPhotoUrl).forEach((u) =>
+      pushPhoto('meter_electric', u, 'meter_electric', null, mr.electricPhotoClientIds)
     );
-    mergeUniquePhotosServer(mr.gasMeterPhotos, mr.gasMeterPhotoUrl).forEach((u, pIdx) =>
-      pushPhoto(`mtr_gas_${pIdx}`, 'meter_gas', u, 'meter_gas', null)
+    mergeUniquePhotosServer(mr.gasMeterPhotos, mr.gasMeterPhotoUrl).forEach((u) =>
+      pushPhoto('meter_gas', u, 'meter_gas', null, mr.gasPhotoClientIds)
     );
     if (mr.customMeters && typeof mr.customMeters === 'object') {
       Object.entries(mr.customMeters).forEach(([cmKey, cmVal]: [string, any]) => {
         if (!cmVal) return;
-        mergeUniquePhotosServer(cmVal.photos, cmVal.photoUrl).forEach((u, pIdx) =>
-          pushPhoto(`mtr_custom_${cmKey}_${pIdx}`, 'meter_custom', u, `meter_${cmKey}`, null)
+        mergeUniquePhotosServer(cmVal.photos, cmVal.photoUrl).forEach((u) =>
+          pushPhoto('meter_custom', u, `meter_${cmKey}`, null, cmVal.photoClientIds)
         );
       });
     }
@@ -4648,15 +4962,15 @@ function collectRoundPhotosForBulkInsert(roundId: string, round: any) {
   if (Array.isArray(round.anomalies)) {
     round.anomalies.forEach((a: any, aIdx: number) => {
       if (!a) return;
-      mergeUniquePhotosServer(a.photos, a.photoUrl).forEach((u, pIdx) =>
-        pushPhoto(`anom_${aIdx}_${pIdx}`, 'anomaly', u, String(a.id || `anom_${aIdx}`), null)
+      mergeUniquePhotosServer(a.photos, a.photoUrl).forEach((u) =>
+        pushPhoto('anomaly', u, String(a.id || `anom_${aIdx}`), null, a.photoClientIds)
       );
     });
   }
 
   if (Array.isArray(round.photos)) {
-    mergeUniquePhotosServer(round.photos).forEach((u, pIdx) =>
-      pushPhoto(`root_${pIdx}`, 'round_root', u, null, null)
+    mergeUniquePhotosServer(round.photos).forEach((u) =>
+      pushPhoto('round_root', u, null, null, round.photoClientIds)
     );
   }
 
@@ -4798,20 +5112,24 @@ async function saveRoundTransactionally(
       );
     }
 
-    // 3. Persistir TODAS las fotografías de la ronda directamente en stored_files (BYTEA) y enlazar stored_file_id en round_photos
+    // 3. Persistir TODAS las fotografías de la ronda con idempotencia estricta (client_photo_id + stored_files BYTEA)
     const photoRows = collectRoundPhotosForBulkInsert(roundId, savedRound);
     const dataUrlRewriteMap = new Map<string, string>();
+    const cidByViewUrl = new Map<string, string>();
     const storedFileIdByPhotoRowId = new Map<string, string>();
 
     for (const p of photoRows) {
       if (p.dataUrl.startsWith('data:image/')) {
         const parsed = dataUriToBufferServer(p.dataUrl, 'image/jpeg');
         if (parsed) {
-          const sfId = `sf-rnd-${p.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+          const safeCidPart = p.clientPhotoId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+          const safeRndPart = roundId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
+          const sfId = `sf-rnd-${safeRndPart}-${safeCidPart}`;
           const ext = parsed.mimeType.includes('png') ? 'png' : parsed.mimeType.includes('webp') ? 'webp' : 'jpg';
           await upsertStoredFileBinaryServer(sfId, parsed.buffer, `${sfId}.${ext}`, parsed.mimeType, client);
           const viewUrl = `/api/files/${sfId}/view`;
           dataUrlRewriteMap.set(p.dataUrl, viewUrl);
+          cidByViewUrl.set(viewUrl, p.clientPhotoId);
           storedFileIdByPhotoRowId.set(p.id, sfId);
           p.dataUrl = viewUrl;
           p.sizeBytes = parsed.buffer.length;
@@ -4825,16 +5143,28 @@ async function saveRoundTransactionally(
     if (dataUrlRewriteMap.size > 0) {
       const rewritePhotoStr = (u: any) => (typeof u === 'string' && dataUrlRewriteMap.has(u.trim()) ? dataUrlRewriteMap.get(u.trim())! : u);
       const rewritePhotoArr = (arr: any) => (Array.isArray(arr) ? arr.map(rewritePhotoStr) : arr);
+      const rewriteClientIdsMap = (cidMap: any) => {
+        if (!cidMap || typeof cidMap !== 'object') return cidMap;
+        const nextMap: Record<string, string> = {};
+        for (const [origUrl, cid] of Object.entries(cidMap) as [string, any][]) {
+          if (typeof cid !== 'string') continue;
+          const rewritten = dataUrlRewriteMap.get(origUrl.trim()) || origUrl;
+          nextMap[rewritten] = cid;
+        }
+        return Object.keys(nextMap).length > 0 ? nextMap : undefined;
+      };
       if (Array.isArray(savedRound.checkpoints)) {
         savedRound.checkpoints.forEach((chk: any) => {
           if (!chk) return;
           if (chk.photoUrl) chk.photoUrl = rewritePhotoStr(chk.photoUrl);
           if (Array.isArray(chk.photos)) chk.photos = rewritePhotoArr(chk.photos);
+          if (chk.photoClientIds) chk.photoClientIds = rewriteClientIdsMap(chk.photoClientIds);
           if (Array.isArray(chk.measurementFields)) {
             chk.measurementFields.forEach((f: any) => {
               if (!f) return;
               if (f.photoUrl) f.photoUrl = rewritePhotoStr(f.photoUrl);
               if (Array.isArray(f.photos)) f.photos = rewritePhotoArr(f.photos);
+              if (f.photoClientIds) f.photoClientIds = rewriteClientIdsMap(f.photoClientIds);
             });
           }
         });
@@ -4843,15 +5173,19 @@ async function saveRoundTransactionally(
         const mr = savedRound.meterReadings;
         if (mr.waterMeterPhotoUrl) mr.waterMeterPhotoUrl = rewritePhotoStr(mr.waterMeterPhotoUrl);
         if (Array.isArray(mr.waterMeterPhotos)) mr.waterMeterPhotos = rewritePhotoArr(mr.waterMeterPhotos);
+        if (mr.waterPhotoClientIds) mr.waterPhotoClientIds = rewriteClientIdsMap(mr.waterPhotoClientIds);
         if (mr.electricMeterPhotoUrl) mr.electricMeterPhotoUrl = rewritePhotoStr(mr.electricMeterPhotoUrl);
         if (Array.isArray(mr.electricMeterPhotos)) mr.electricMeterPhotos = rewritePhotoArr(mr.electricMeterPhotos);
+        if (mr.electricPhotoClientIds) mr.electricPhotoClientIds = rewriteClientIdsMap(mr.electricPhotoClientIds);
         if (mr.gasMeterPhotoUrl) mr.gasMeterPhotoUrl = rewritePhotoStr(mr.gasMeterPhotoUrl);
         if (Array.isArray(mr.gasMeterPhotos)) mr.gasMeterPhotos = rewritePhotoArr(mr.gasMeterPhotos);
+        if (mr.gasPhotoClientIds) mr.gasPhotoClientIds = rewriteClientIdsMap(mr.gasPhotoClientIds);
         if (mr.customMeters && typeof mr.customMeters === 'object') {
           Object.values(mr.customMeters).forEach((cm: any) => {
             if (!cm) return;
             if (cm.photoUrl) cm.photoUrl = rewritePhotoStr(cm.photoUrl);
             if (Array.isArray(cm.photos)) cm.photos = rewritePhotoArr(cm.photos);
+            if (cm.photoClientIds) cm.photoClientIds = rewriteClientIdsMap(cm.photoClientIds);
           });
         }
       }
@@ -4860,12 +5194,13 @@ async function saveRoundTransactionally(
           if (!a) return;
           if (a.photoUrl) a.photoUrl = rewritePhotoStr(a.photoUrl);
           if (Array.isArray(a.photos)) a.photos = rewritePhotoArr(a.photos);
+          if (a.photoClientIds) a.photoClientIds = rewriteClientIdsMap(a.photoClientIds);
         });
       }
       if (Array.isArray(savedRound.photos)) {
         savedRound.photos = rewritePhotoArr(savedRound.photos);
+        if (savedRound.photoClientIds) savedRound.photoClientIds = rewriteClientIdsMap(savedRound.photoClientIds);
       }
-      // Update rounds JSONB & round_checkpoints JSONB cleanly with /api/files/.../view URLs
       await client.query(`UPDATE rounds SET data = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [roundId, JSON.stringify(savedRound)]);
       for (let idx = 0; idx < checkpoints.length; idx++) {
         await client.query(
@@ -4875,14 +5210,27 @@ async function saveRoundTransactionally(
       }
     }
 
-    await client.query('DELETE FROM round_photos WHERE round_id = $1', [roundId]);
-    if (photoRows.length > 0) {
+    if (photoRows.length === 0) {
+      await client.query('DELETE FROM round_photos WHERE round_id = $1', [roundId]);
+    } else {
+      const keepIds = photoRows.map(p => p.id);
+      const keepCids = photoRows.map(p => p.clientPhotoId);
+      // Limpiar únicamente filas eliminadas o legacy que colisionen por client_photo_id
+      await client.query(
+        'DELETE FROM round_photos WHERE round_id = $1 AND NOT (id = ANY($2::text[]))',
+        [roundId, keepIds]
+      );
+      await client.query(
+        'DELETE FROM round_photos WHERE round_id = $1 AND client_photo_id = ANY($2::text[]) AND NOT (id = ANY($3::text[]))',
+        [roundId, keepCids, keepIds]
+      );
+
       const photoValues: any[] = [];
       const photoPlaceholders: string[] = [];
       photoRows.forEach((p, idx) => {
-        const base = idx * 8;
+        const base = idx * 9;
         photoPlaceholders.push(
-          `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, $${base + 8}, CURRENT_TIMESTAMP)`
+          `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, $${base + 8}, $${base + 9}, CURRENT_TIMESTAMP)`
         );
         photoValues.push(
           p.id,
@@ -4890,6 +5238,7 @@ async function saveRoundTransactionally(
           p.sourceType,
           p.checkpointId,
           p.fieldIndex,
+          p.clientPhotoId,
           p.dataUrl,
           p.sizeBytes,
           storedFileIdByPhotoRowId.get(p.id) || null
@@ -4898,9 +5247,10 @@ async function saveRoundTransactionally(
 
       await client.query(
         `INSERT INTO round_photos
-           (id, round_id, source_type, checkpoint_id, field_index, data_url, size_bytes, stored_file_id, updated_at)
+           (id, round_id, source_type, checkpoint_id, field_index, client_photo_id, data_url, size_bytes, stored_file_id, updated_at)
          VALUES ${photoPlaceholders.join(', ')}
          ON CONFLICT (id) DO UPDATE SET
+           client_photo_id = EXCLUDED.client_photo_id,
            data_url = EXCLUDED.data_url,
            size_bytes = EXCLUDED.size_bytes,
            stored_file_id = EXCLUDED.stored_file_id,
