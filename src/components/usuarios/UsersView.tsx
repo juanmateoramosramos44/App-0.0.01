@@ -90,6 +90,7 @@ export const UsersView: React.FC = () => {
   // Role labels
   const roleDisplay: Record<UserRole, { label: string; bg: string; text: string; border: string }> = {
     admin: { label: 'Administrador', bg: 'bg-purple-50', text: 'text-purple-700', border: 'border-purple-200' },
+    supervisor: { label: 'Supervisor', bg: 'bg-indigo-50', text: 'text-indigo-700', border: 'border-indigo-200' },
     técnico: { label: 'Mantenimiento', bg: 'bg-blue-50', text: 'text-blue-700', border: 'border-blue-200' },
     housekeeping: { label: 'Housekeeping', bg: 'bg-teal-50', text: 'text-teal-700', border: 'border-teal-200' },
     ayb: { label: 'A & B', bg: 'bg-amber-50', text: 'text-amber-700', border: 'border-amber-200' },
@@ -190,6 +191,20 @@ export const UsersView: React.FC = () => {
         canEditSettings: true,
         canDeleteRecords: true,
         canManageUsers: true,
+        canStartRounds: true,
+        notifyRoundInProgress: true,
+        notifyRounds: true,
+        notifyRequests: true,
+        notifyTasks: true,
+        notifyIncidents: true,
+        notificaciones_activas: true
+      });
+    } else if (role === 'supervisor') {
+      setFormSections(['dashboard', 'rondas', 'bitacora', 'contadores', 'hojas_vida', 'incidencias', 'solicitudes', 'tareas', 'horarios']);
+      setFormPermissions({
+        canEditSettings: false,
+        canDeleteRecords: false,
+        canManageUsers: false,
         canStartRounds: true,
         notifyRoundInProgress: true,
         notifyRounds: true,
@@ -388,7 +403,11 @@ export const UsersView: React.FC = () => {
       return;
     }
     const newStatus = user.status === 'active' ? 'inactive' : 'active';
-    await updateUser(user.id, { status: newStatus });
+    try {
+      await updateUser(user.id, { status: newStatus });
+    } catch (err: any) {
+      notify('❌ No se pudo cambiar el estado en PostgreSQL: ' + (err?.message || 'Error de conexión'));
+    }
   };
 
   // Helper para verificar el estado de conexión en vivo del usuario
@@ -986,7 +1005,7 @@ export const UsersView: React.FC = () => {
                     Rol del Usuario
                   </label>
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3">
-                    {(['admin', 'técnico', 'housekeeping', 'ayb', 'sastra', 'cocina'] as UserRole[]).map(role => (
+                    {(['admin', 'supervisor', 'técnico', 'housekeeping', 'ayb', 'sastra', 'cocina'] as UserRole[]).map(role => (
                       <button
                         type="button"
                         key={role}
@@ -1002,7 +1021,7 @@ export const UsersView: React.FC = () => {
                           {formRole === role && <CheckCircle2 className="w-4 h-4 text-blue-600 shrink-0" />}
                         </div>
                         <p className="text-[10px] text-slate-500 mt-1">
-                          {role === 'admin' ? 'Acceso completo' : role === 'técnico' ? 'Operación de rondas' : role === 'housekeeping' ? 'Fallas y rondas' : 'Solo lectura'}
+                          {role === 'admin' ? 'Acceso completo' : role === 'supervisor' ? 'Supervisión y Visto Bueno' : role === 'técnico' ? 'Operación de rondas' : role === 'housekeeping' ? 'Fallas y rondas' : 'Solo lectura'}
                         </p>
                       </button>
                     ))}

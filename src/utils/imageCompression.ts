@@ -272,7 +272,8 @@ export function mergePhotosWithClientIds(
     photos?: (string | undefined | null)[];
     clientIds?: Record<string, string>;
     photoClientIds?: Record<string, string>;
-  }>
+  }>,
+  removedKeys?: Set<string>
 ): { photos: string[]; photoClientIds?: Record<string, string> } {
   const orderedKeys: string[] = [];
   const chosenUrlByKey = new Map<string, string>();
@@ -293,6 +294,17 @@ export function mergePhotosWithClientIds(
       const norm = normalizeRoundPhotoIdentity(trimmed);
       const cid = cids[trimmed] || cids[norm] || undefined;
       const sig = computePhotoSignature(trimmed);
+
+      if (
+        removedKeys &&
+        removedKeys.size > 0 &&
+        (removedKeys.has(trimmed) ||
+          removedKeys.has(norm) ||
+          (cid && removedKeys.has(cid)) ||
+          (sig && removedKeys.has(sig)))
+      ) {
+        continue;
+      }
 
       let matchedKey =
         (cid && keyByCid.get(cid)) ||

@@ -41,6 +41,7 @@ import {
 import { HISTORICAL_ROUNDS } from '../data/historicalRounds';
 import {
   isAdminUserRecord,
+  isAdminOrSupervisorUserRecord,
   isGeneralTeamAssignmentLabel,
   isTaskAssignedSpecificallyToUser,
   isTaskCreatedByExactUser,
@@ -319,6 +320,7 @@ interface MaintenanceContextType {
   closeTask: (id: string, payload: { completionNotes: string; completionPhotos: string[] }) => Promise<MaintenanceTask | null>;
   reopenTask: (id: string) => Promise<MaintenanceTask | null>;
   postponeTask: (id: string, payload: { dueDate: string; dueTime?: string; reason?: string }) => Promise<MaintenanceTask | null>;
+  reviewTask: (id: string, payload: { decision: 'approved' | 'rejected'; reviewComment?: string }) => Promise<MaintenanceTask | null>;
   uploadFileBinaryToServer: (dataUrl: string, fileName?: string, mimeType?: string) => Promise<string>;
 
   // Uploaded Documents
@@ -1418,14 +1420,7 @@ const mergeUserLists = (
   if (isServerAuthoritative && Array.isArray(incomingList)) {
     for (const u of incomingList) {
       if (u && u.id && !deletedIds.has(u.id) && !isRecentlyLocallyDeleted(u.id) && !isGhost(u)) {
-        const existing = (baseList || []).find(b => b && b.id === u.id);
-        if (existing) {
-          const existingTime = existing.updatedAt ? new Date(existing.updatedAt).getTime() : (existing.createdAt ? new Date(existing.createdAt).getTime() : 0);
-          const incomingTime = u.updatedAt ? new Date(u.updatedAt).getTime() : (u.createdAt ? new Date(u.createdAt).getTime() : 0);
-          map.set(u.id, incomingTime >= existingTime ? { ...existing, ...u } : { ...u, ...existing });
-        } else {
-          map.set(u.id, u);
-        }
+        map.set(u.id, u);
       }
     }
     if (localCreatedIds && localCreatedIds.size > 0) {
@@ -1806,9 +1801,27 @@ const normalizeRoundRecord = (round: DailyRound, currentActiveId?: string): Dail
   const isPhotoValidShared = (url?: string | null): boolean =>
     Boolean(url && typeof url === 'string' && !url.includes('cached_in_db') && (url.startsWith('data:image/') || url.startsWith('/api/files/') || url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/assets/') || url.startsWith('blob:')));
 
+  const buildRemovedRoundPhotoKeySet = (...sources: Array<DailyRound | Partial<DailyRound> | null | undefined>): Set<string> => {
+    const out = new Set<string>();
+    for (const src of sources) {
+      const list = (src as any)?.deletedPhotoKeys || (src as any)?.removedPhotoKeys;
+      if (!Array.isArray(list)) continue;
+      for (const rawKey of list) {
+        if (typeof rawKey !== 'string') continue;
+        const trimmed = rawKey.trim();
+        if (!trimmed) continue;
+        out.add(trimmed);
+        const norm = normalizeRoundPhotoIdentity(trimmed);
+        if (norm) out.add(norm);
+      }
+    }
+    return out;
+  };
+
   const mergeActiveCheckpointsUnion = (
     primary: RoundCheckpoint[] = [],
-    secondary: RoundCheckpoint[] = []
+    secondary: RoundCheckpoint[] = [],
+    removedKeys?: Set<string>
   ): RoundCheckpoint[] => {
     if (!primary || primary.length === 0) return secondary || [];
     if (!secondary || secondary.length === 0) return primary;
@@ -1857,10 +1870,11 @@ const normalizeRoundRecord = (round: DailyRound, currentActiveId?: string): Dail
         [
           { photos: hasPriPhoto ? [pc.photoUrl!, ...priPhotos] : priPhotos, photoClientIds: pc.photoClientIds },
           ...(sc ? [{ photos: hasSecPhoto ? [sc.photoUrl!, ...secPhotos] : secPhotos, photoClientIds: sc.photoClientIds }] : [])
-        ]
+        ],
+        removedKeys
       );
       const mergedPhotos = mergedChkPhotos.photos;
-      const finalPhotoUrl = mergedPhotos[mergedPhotos.length - 1] || (hasPriPhoto ? pc.photoUrl : (hasSecPhoto ? sc!.photoUrl : (pc.photoUrl || sc?.photoUrl)));
+      const finalPhotoUrl = mergedPhotos[mergedPhotos.length - 1] || undefined;
 
       const mergedFields = pc.measurementFields?.map((pf, fIdx) => {
         const sf = sc?.measurementFields?.[fIdx] || sc?.measurementFields?.find(f => f && (f.id === pf.id || f.name === pf.name));
@@ -1872,14 +1886,15 @@ const normalizeRoundRecord = (round: DailyRound, currentActiveId?: string): Dail
           [
             { photos: hasPfPhoto ? [pf.photoUrl!, ...priFPhotos] : priFPhotos, photoClientIds: pf.photoClientIds },
             ...(sf ? [{ photos: hasSfPhoto ? [sf.photoUrl!, ...secFPhotos] : secFPhotos, photoClientIds: sf.photoClientIds }] : [])
-          ]
+          ],
+          removedKeys
         );
         const hasPfVal = pf.value !== undefined && pf.value !== null && String(pf.value).trim() !== '';
         const hasSfVal = sf && sf.value !== undefined && sf.value !== null && String(sf.value).trim() !== '';
         return {
           ...pf,
           value: hasPfVal ? pf.value : (hasSfVal ? sf!.value : pf.value),
-          photoUrl: mergedFieldPhotos.photos[mergedFieldPhotos.photos.length - 1] || (hasPfPhoto ? pf.photoUrl : (hasSfPhoto ? sf!.photoUrl : pf.photoUrl)),
+          photoUrl: mergedFieldPhotos.photos[mergedFieldPhotos.photos.length - 1] || undefined,
           photos: mergedFieldPhotos.photos.length > 0 ? mergedFieldPhotos.photos : undefined,
           photoClientIds: mergedFieldPhotos.photoClientIds
         };
@@ -1929,7 +1944,8 @@ const mergeRoundLists = (
 
   const mergeCheckpointsWithPhotos = (
     primary: RoundCheckpoint[],
-    secondary: RoundCheckpoint[]
+    secondary: RoundCheckpoint[],
+    removedKeys?: Set<string>
   ): RoundCheckpoint[] => {
     if (!primary || primary.length === 0) return secondary || [];
     if (!secondary || secondary.length === 0) return primary;
@@ -1974,12 +1990,15 @@ const mergeRoundLists = (
 
       const priPhotos = Array.isArray(pc.photos) ? pc.photos.filter(isPhotoValid) : (hasPriPhoto ? [pc.photoUrl!] : []);
       const secPhotos = sc && Array.isArray(sc.photos) ? sc.photos.filter(isPhotoValid) : (hasSecPhoto ? [sc!.photoUrl!] : []);
-      const mergedChkPhotos = mergePhotosWithClientIds([
-        { photos: hasPriPhoto ? [pc.photoUrl!, ...priPhotos] : priPhotos, photoClientIds: pc.photoClientIds },
-        ...(sc ? [{ photos: hasSecPhoto ? [sc.photoUrl!, ...secPhotos] : secPhotos, photoClientIds: sc.photoClientIds }] : [])
-      ]);
+      const mergedChkPhotos = mergePhotosWithClientIds(
+        [
+          { photos: hasPriPhoto ? [pc.photoUrl!, ...priPhotos] : priPhotos, photoClientIds: pc.photoClientIds },
+          ...(sc ? [{ photos: hasSecPhoto ? [sc.photoUrl!, ...secPhotos] : secPhotos, photoClientIds: sc.photoClientIds }] : [])
+        ],
+        removedKeys
+      );
       const mergedPhotos = mergedChkPhotos.photos;
-      const finalPhotoUrl = mergedPhotos[mergedPhotos.length - 1] || (hasPriPhoto ? pc.photoUrl : (hasSecPhoto ? sc!.photoUrl : (pc.photoUrl || sc?.photoUrl)));
+      const finalPhotoUrl = mergedPhotos[mergedPhotos.length - 1] || undefined;
 
       const mergedFields = pc.measurementFields?.map((pf, fIdx) => {
         const sf = sc?.measurementFields?.[fIdx] || sc?.measurementFields?.find(f => f && (f.id === pf.id || f.name === pf.name));
@@ -1987,16 +2006,19 @@ const mergeRoundLists = (
         const hasSfPhoto = sf ? isPhotoValid(sf.photoUrl) : false;
         const priFPhotos = Array.isArray(pf.photos) ? pf.photos.filter(isPhotoValid) : (hasPfPhoto ? [pf.photoUrl!] : []);
         const secFPhotos = sf && Array.isArray(sf.photos) ? sf.photos.filter(isPhotoValid) : (hasSfPhoto ? [sf!.photoUrl!] : []);
-        const mergedFieldPhotos = mergePhotosWithClientIds([
-          { photos: hasPfPhoto ? [pf.photoUrl!, ...priFPhotos] : priFPhotos, photoClientIds: pf.photoClientIds },
-          ...(sf ? [{ photos: hasSfPhoto ? [sf.photoUrl!, ...secFPhotos] : secFPhotos, photoClientIds: sf.photoClientIds }] : [])
-        ]);
+        const mergedFieldPhotos = mergePhotosWithClientIds(
+          [
+            { photos: hasPfPhoto ? [pf.photoUrl!, ...priFPhotos] : priFPhotos, photoClientIds: pf.photoClientIds },
+            ...(sf ? [{ photos: hasSfPhoto ? [sf.photoUrl!, ...secFPhotos] : secFPhotos, photoClientIds: sf.photoClientIds }] : [])
+          ],
+          removedKeys
+        );
         const hasPfVal = pf.value !== undefined && pf.value !== null && String(pf.value).trim() !== '';
         const hasSfVal = sf && sf.value !== undefined && sf.value !== null && String(sf.value).trim() !== '';
         return {
           ...pf,
           value: hasPfVal ? pf.value : (hasSfVal ? sf!.value : pf.value),
-          photoUrl: mergedFieldPhotos.photos[mergedFieldPhotos.photos.length - 1] || (hasPfPhoto ? pf.photoUrl : (hasSfPhoto ? sf!.photoUrl : pf.photoUrl)),
+          photoUrl: mergedFieldPhotos.photos[mergedFieldPhotos.photos.length - 1] || undefined,
           photos: mergedFieldPhotos.photos.length > 0 ? mergedFieldPhotos.photos : undefined,
           photoClientIds: mergedFieldPhotos.photoClientIds
         };
@@ -2026,7 +2048,7 @@ const mergeRoundLists = (
     return unmatchedSecondary.length > 0 ? [...mergedPrimary, ...unmatchedSecondary] : mergedPrimary;
   };
 
-  const mergeMeterPhotos = (primaryMeters: any, secondaryMeters: any) => {
+  const mergeMeterPhotos = (primaryMeters: any, secondaryMeters: any, removedKeys?: Set<string>) => {
     const priCustom = primaryMeters?.customMeters || {};
     const secCustom = secondaryMeters?.customMeters || {};
     const mergedCustom: Record<string, any> = {};
@@ -2035,11 +2057,14 @@ const mergeRoundLists = (
       const p = priCustom[k];
       const s = secCustom[k];
       if (!p && !s) return;
-      const mergedCM = mergePhotosWithClientIds([
-        { photos: [...(Array.isArray(p?.photos) ? p.photos : []), ...(p?.photoUrl ? [p.photoUrl] : [])], photoClientIds: p?.photoClientIds },
-        { photos: [...(Array.isArray(s?.photos) ? s.photos : []), ...(s?.photoUrl ? [s.photoUrl] : [])], photoClientIds: s?.photoClientIds }
-      ]);
-      const mainPhoto = mergedCM.photos[mergedCM.photos.length - 1] || (isPhotoValid(p?.photoUrl) ? p.photoUrl : (isPhotoValid(s?.photoUrl) ? s.photoUrl : undefined));
+      const mergedCM = mergePhotosWithClientIds(
+        [
+          { photos: [...(Array.isArray(p?.photos) ? p.photos : []), ...(p?.photoUrl ? [p.photoUrl] : [])], photoClientIds: p?.photoClientIds },
+          { photos: [...(Array.isArray(s?.photos) ? s.photos : []), ...(s?.photoUrl ? [s.photoUrl] : [])], photoClientIds: s?.photoClientIds }
+        ],
+        removedKeys
+      );
+      const mainPhoto = mergedCM.photos[mergedCM.photos.length - 1] || undefined;
       mergedCustom[k] = {
         ...(s || {}),
         ...(p || {}),
@@ -2049,36 +2074,45 @@ const mergeRoundLists = (
       };
     });
 
-    const mergedW = mergePhotosWithClientIds([
-      { photos: [...(Array.isArray(primaryMeters?.waterMeterPhotos) ? primaryMeters.waterMeterPhotos : []), ...(primaryMeters?.waterMeterPhotoUrl ? [primaryMeters.waterMeterPhotoUrl] : [])], photoClientIds: primaryMeters?.waterPhotoClientIds },
-      { photos: [...(Array.isArray(secondaryMeters?.waterMeterPhotos) ? secondaryMeters.waterMeterPhotos : []), ...(secondaryMeters?.waterMeterPhotoUrl ? [secondaryMeters.waterMeterPhotoUrl] : [])], photoClientIds: secondaryMeters?.waterPhotoClientIds }
-    ]);
-    const mergedE = mergePhotosWithClientIds([
-      { photos: [...(Array.isArray(primaryMeters?.electricMeterPhotos) ? primaryMeters.electricMeterPhotos : []), ...(primaryMeters?.electricMeterPhotoUrl ? [primaryMeters.electricMeterPhotoUrl] : [])], photoClientIds: primaryMeters?.electricPhotoClientIds },
-      { photos: [...(Array.isArray(secondaryMeters?.electricMeterPhotos) ? secondaryMeters.electricMeterPhotos : []), ...(secondaryMeters?.electricMeterPhotoUrl ? [secondaryMeters.electricMeterPhotoUrl] : [])], photoClientIds: secondaryMeters?.electricPhotoClientIds }
-    ]);
-    const mergedG = mergePhotosWithClientIds([
-      { photos: [...(Array.isArray(primaryMeters?.gasMeterPhotos) ? primaryMeters.gasMeterPhotos : []), ...(primaryMeters?.gasMeterPhotoUrl ? [primaryMeters.gasMeterPhotoUrl] : [])], photoClientIds: primaryMeters?.gasPhotoClientIds },
-      { photos: [...(Array.isArray(secondaryMeters?.gasMeterPhotos) ? secondaryMeters.gasMeterPhotos : []), ...(secondaryMeters?.gasMeterPhotoUrl ? [secondaryMeters.gasMeterPhotoUrl] : [])], photoClientIds: secondaryMeters?.gasPhotoClientIds }
-    ]);
+    const mergedW = mergePhotosWithClientIds(
+      [
+        { photos: [...(Array.isArray(primaryMeters?.waterMeterPhotos) ? primaryMeters.waterMeterPhotos : []), ...(primaryMeters?.waterMeterPhotoUrl ? [primaryMeters.waterMeterPhotoUrl] : [])], photoClientIds: primaryMeters?.waterPhotoClientIds },
+        { photos: [...(Array.isArray(secondaryMeters?.waterMeterPhotos) ? secondaryMeters.waterMeterPhotos : []), ...(secondaryMeters?.waterMeterPhotoUrl ? [secondaryMeters.waterMeterPhotoUrl] : [])], photoClientIds: secondaryMeters?.waterPhotoClientIds }
+      ],
+      removedKeys
+    );
+    const mergedE = mergePhotosWithClientIds(
+      [
+        { photos: [...(Array.isArray(primaryMeters?.electricMeterPhotos) ? primaryMeters.electricMeterPhotos : []), ...(primaryMeters?.electricMeterPhotoUrl ? [primaryMeters.electricMeterPhotoUrl] : [])], photoClientIds: primaryMeters?.electricPhotoClientIds },
+        { photos: [...(Array.isArray(secondaryMeters?.electricMeterPhotos) ? secondaryMeters.electricMeterPhotos : []), ...(secondaryMeters?.electricMeterPhotoUrl ? [secondaryMeters.electricMeterPhotoUrl] : [])], photoClientIds: secondaryMeters?.electricPhotoClientIds }
+      ],
+      removedKeys
+    );
+    const mergedG = mergePhotosWithClientIds(
+      [
+        { photos: [...(Array.isArray(primaryMeters?.gasMeterPhotos) ? primaryMeters.gasMeterPhotos : []), ...(primaryMeters?.gasMeterPhotoUrl ? [primaryMeters.gasMeterPhotoUrl] : [])], photoClientIds: primaryMeters?.gasPhotoClientIds },
+        { photos: [...(Array.isArray(secondaryMeters?.gasMeterPhotos) ? secondaryMeters.gasMeterPhotos : []), ...(secondaryMeters?.gasMeterPhotoUrl ? [secondaryMeters.gasMeterPhotoUrl] : [])], photoClientIds: secondaryMeters?.gasPhotoClientIds }
+      ],
+      removedKeys
+    );
 
     return {
       ...(secondaryMeters || {}),
       ...(primaryMeters || {}),
-      waterMeterPhotoUrl: mergedW.photos[mergedW.photos.length - 1] || (isPhotoValid(primaryMeters?.waterMeterPhotoUrl) ? primaryMeters.waterMeterPhotoUrl : secondaryMeters?.waterMeterPhotoUrl),
+      waterMeterPhotoUrl: mergedW.photos[mergedW.photos.length - 1] || undefined,
       waterMeterPhotos: mergedW.photos.length > 0 ? mergedW.photos : undefined,
       waterPhotoClientIds: mergedW.photoClientIds,
-      electricMeterPhotoUrl: mergedE.photos[mergedE.photos.length - 1] || (isPhotoValid(primaryMeters?.electricMeterPhotoUrl) ? primaryMeters.electricMeterPhotoUrl : secondaryMeters?.electricMeterPhotoUrl),
+      electricMeterPhotoUrl: mergedE.photos[mergedE.photos.length - 1] || undefined,
       electricMeterPhotos: mergedE.photos.length > 0 ? mergedE.photos : undefined,
       electricPhotoClientIds: mergedE.photoClientIds,
-      gasMeterPhotoUrl: mergedG.photos[mergedG.photos.length - 1] || (isPhotoValid(primaryMeters?.gasMeterPhotoUrl) ? primaryMeters.gasMeterPhotoUrl : secondaryMeters?.gasMeterPhotoUrl),
+      gasMeterPhotoUrl: mergedG.photos[mergedG.photos.length - 1] || undefined,
       gasMeterPhotos: mergedG.photos.length > 0 ? mergedG.photos : undefined,
       gasPhotoClientIds: mergedG.photoClientIds,
       customMeters: Object.keys(mergedCustom).length > 0 ? mergedCustom : (primaryMeters?.customMeters || secondaryMeters?.customMeters)
     };
   };
 
-  const mergeAnomaliesWithPhotos = (primaryAnomalies: any[] = [], secondaryAnomalies: any[] = []) => {
+  const mergeAnomaliesWithPhotos = (primaryAnomalies: any[] = [], secondaryAnomalies: any[] = [], removedKeys?: Set<string>) => {
     if (!primaryAnomalies || primaryAnomalies.length === 0) return secondaryAnomalies || [];
     if (!secondaryAnomalies || secondaryAnomalies.length === 0) return primaryAnomalies;
     const secMap = new Map<string, any>();
@@ -2093,13 +2127,16 @@ const mergeRoundLists = (
       const sa = secMap.get(pa.id) || secMap.get(pa.title) || (pa.title ? secMap.get(pa.title.toLowerCase().trim()) : undefined);
       const hasPriPhoto = isPhotoValid(pa.photoUrl);
       const hasSecPhoto = sa ? isPhotoValid(sa.photoUrl) : false;
-      const mergedA = mergePhotosWithClientIds([
-        { photos: [...(Array.isArray(pa.photos) ? pa.photos : []), ...(hasPriPhoto ? [pa.photoUrl] : [])], photoClientIds: pa.photoClientIds },
-        ...(sa ? [{ photos: [...(Array.isArray(sa.photos) ? sa.photos : []), ...(hasSecPhoto ? [sa.photoUrl] : [])], photoClientIds: sa.photoClientIds }] : [])
-      ]);
+      const mergedA = mergePhotosWithClientIds(
+        [
+          { photos: [...(Array.isArray(pa.photos) ? pa.photos : []), ...(hasPriPhoto ? [pa.photoUrl] : [])], photoClientIds: pa.photoClientIds },
+          ...(sa ? [{ photos: [...(Array.isArray(sa.photos) ? sa.photos : []), ...(hasSecPhoto ? [sa.photoUrl] : [])], photoClientIds: sa.photoClientIds }] : [])
+        ],
+        removedKeys
+      );
       return {
         ...pa,
-        photoUrl: mergedA.photos[mergedA.photos.length - 1] || (hasPriPhoto ? pa.photoUrl : (hasSecPhoto ? sa.photoUrl : (pa.photoUrl || sa?.photoUrl))),
+        photoUrl: mergedA.photos[mergedA.photos.length - 1] || undefined,
         photos: mergedA.photos.length > 0 ? mergedA.photos : undefined,
         photoClientIds: mergedA.photoClientIds
       };
@@ -2178,16 +2215,21 @@ const mergeRoundLists = (
           }
         }
 
-        // Fusión profunda de fotografías y evidencias: las fotos reales nunca se pierden
+        // Fusión profunda de fotografías y evidencias respetando tombstones de fotos eliminadas
         const loser = winner === existing ? r : existing;
-        const mergedCheckpoints = mergeCheckpointsWithPhotos(winner.checkpoints || [], loser.checkpoints || []);
-        const mergedMeterReadings = mergeMeterPhotos(winner.meterReadings, loser.meterReadings);
-        const mergedAnomalies = mergeAnomaliesWithPhotos(winner.anomalies || [], loser.anomalies || []);
+        const removedKeys = buildRemovedRoundPhotoKeySet(winner, loser);
+        const deletedPhotoKeysArr = Array.from(removedKeys);
+        const mergedCheckpoints = mergeCheckpointsWithPhotos(winner.checkpoints || [], loser.checkpoints || [], removedKeys);
+        const mergedMeterReadings = mergeMeterPhotos(winner.meterReadings, loser.meterReadings, removedKeys);
+        const mergedAnomalies = mergeAnomaliesWithPhotos(winner.anomalies || [], loser.anomalies || [], removedKeys);
 
-        const mergedRoot = mergePhotosWithClientIds([
-          { photos: winner.photos, photoClientIds: winner.photoClientIds },
-          { photos: loser.photos, photoClientIds: loser.photoClientIds }
-        ]);
+        const mergedRoot = mergePhotosWithClientIds(
+          [
+            { photos: winner.photos, photoClientIds: winner.photoClientIds },
+            { photos: loser.photos, photoClientIds: loser.photoClientIds }
+          ],
+          removedKeys
+        );
 
         const winnerIsReopened = Boolean(winner.isReopened && winner.status === 'en_progreso');
         const prelimCandidate = normalizeRoundRecord({
@@ -2198,7 +2240,8 @@ const mergeRoundLists = (
           anomalies: mergedAnomalies,
           anomaliesCount: mergedAnomalies.length,
           photos: mergedRoot.photos.length > 0 ? mergedRoot.photos : undefined,
-          photoClientIds: mergedRoot.photoClientIds
+          photoClientIds: mergedRoot.photoClientIds,
+          ...(deletedPhotoKeysArr.length > 0 ? { deletedPhotoKeys: deletedPhotoKeysArr } : {})
         }, currentActiveId);
         const mergedPhotoUrlsCount = collectRoundPhotoUrls(prelimCandidate).length;
         const maxPhotoCount = Math.max(winner.photoCount || 0, loser.photoCount || 0, mergedPhotoUrlsCount);
@@ -5539,18 +5582,29 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           }
           let chosen = idbActive;
           if (canonicalInList) {
+            const idbTs = new Date(idbActive.lastUpdated || 0).getTime() || 0;
+            const serverTs = new Date(canonicalInList.lastUpdated || 0).getTime() || 0;
+            const removedKeys = buildRemovedRoundPhotoKeySet(canonicalInList, idbActive);
+            const serverRemovedExtras = removedRoundPhotoKeysRef.current.get(idbActive.id);
+            if (serverRemovedExtras) {
+              for (const k of serverRemovedExtras) {
+                removedKeys.add(k);
+                const norm = normalizeRoundPhotoIdentity(k);
+                if (norm) removedKeys.add(norm);
+              }
+            }
             const mergedCheckpoints = mergeActiveCheckpointsUnion(
-              idbActive.checkpoints || [],
-              canonicalInList.checkpoints || []
+              serverTs >= idbTs ? (canonicalInList.checkpoints || []) : (idbActive.checkpoints || []),
+              serverTs >= idbTs ? (idbActive.checkpoints || []) : (canonicalInList.checkpoints || []),
+              removedKeys
             );
+            const mergedDeletedKeys = Array.from(removedKeys);
             chosen = {
-              ...canonicalInList,
-              ...idbActive,
+              ...(serverTs >= idbTs ? idbActive : canonicalInList),
+              ...(serverTs >= idbTs ? canonicalInList : idbActive),
               checkpoints: mergedCheckpoints,
-              lastUpdated: new Date(Math.max(
-                new Date(idbActive.lastUpdated || 0).getTime() || 0,
-                new Date(canonicalInList.lastUpdated || 0).getTime() || 0
-              )).toISOString()
+              ...(mergedDeletedKeys.length > 0 ? { deletedPhotoKeys: mergedDeletedKeys } : {}),
+              lastUpdated: new Date(Math.max(idbTs, serverTs)).toISOString()
             };
           }
           const reconciled = reconcileActiveRoundWithTemplate(chosen, roundTemplateRef.current || roundTemplate);
@@ -5991,7 +6045,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           true
         );
         const finalScopedTasks =
-          activeViewer && !isAdminUserRecord(activeViewer)
+          activeViewer && !isAdminOrSupervisorUserRecord(activeViewer)
             ? mergedTasks.filter((t) => isTaskVisibleToUser(t, activeViewer))
             : mergedTasks;
         if (JSON.stringify(finalScopedTasks) !== JSON.stringify(tasksRef.current)) {
@@ -6006,7 +6060,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }
 
       if (data.settings && !shouldSkipStale('settings')) {
-        const cleanSettings = sanitizeSystemSettings(data.settings, settingsRef.current);
+        const cleanSettings = sanitizeSystemSettings(data.settings, INITIAL_SETTINGS);
         if (JSON.stringify(cleanSettings) !== JSON.stringify(settingsRef.current)) {
           settingsRef.current = cleanSettings;
           setSettings(cleanSettings);
@@ -6832,7 +6886,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             idbSet(STORAGE_KEYS.BITACORA, nextList).catch(() => {});
           } else if (payload && payload.type === 'settings_updated' && payload.settings) {
             if (payload.clientId && payload.clientId === clientSessionId.current) return;
-            const sanitized = sanitizeSystemSettings(payload.settings, settingsRef.current || INITIAL_SETTINGS);
+            const sanitized = sanitizeSystemSettings(payload.settings, INITIAL_SETTINGS);
             settingsRef.current = sanitized;
             setSettings(sanitized);
             localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(sanitized));
@@ -9099,6 +9153,48 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     }
   }, [applyServerReturnedTask, beginDbSave, endDbSave, notify]);
 
+  const reviewTask = useCallback(async (
+    id: string,
+    payload: { decision: 'approved' | 'rejected'; reviewComment?: string }
+  ): Promise<MaintenanceTask | null> => {
+    beginDbSave();
+    try {
+      const actorId = currentUserRef.current?.id || '';
+      const actorName = currentUserRef.current?.displayName || currentUserRef.current?.name || currentUserRef.current?.email || 'Supervisor';
+      const res = await fetch(`/api/tasks/${encodeURIComponent(id)}/review`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': clientSessionId.current,
+          ...(actorId ? { 'x-user-id': actorId } : {})
+        },
+        body: JSON.stringify({
+          decision: payload.decision,
+          reviewComment: payload.reviewComment,
+          userId: actorId,
+          actorName
+        })
+      });
+      const json = await res.json().catch(() => null);
+      endDbSave(res.ok);
+      if (res.ok && json?.task) {
+        applyServerReturnedTask(json.task);
+        notify(
+          payload.decision === 'approved'
+            ? '✅ Visto bueno aprobado en PostgreSQL'
+            : '↩️ Tarea devuelta a En Progreso en PostgreSQL'
+        );
+        return json.task as MaintenanceTask;
+      }
+      notify(`❌ ${json?.error || 'No se pudo registrar el visto bueno en PostgreSQL'}`);
+      return null;
+    } catch {
+      endDbSave(false);
+      notify('❌ Error de conexión al registrar el visto bueno.');
+      return null;
+    }
+  }, [applyServerReturnedTask, beginDbSave, endDbSave, notify]);
+
   const addTaskComment = async (taskId: string, text: string, photos?: string[]) => {
     if (!text.trim() && (!photos || photos.length === 0)) return;
     const task = (tasksRef.current || []).find(t => t.id === taskId);
@@ -9778,37 +9874,30 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     unmarkDeletedUserId(newUser.id);
     trackLocalCreation(newUser.id);
 
-    // Ensure phantom or legacy placeholder users are never preserved
+    // PostgreSQL-first: nunca mutar usuarios localmente si PostgreSQL no confirmó
+    const response = await fetch('/api/users', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Client-Id': clientSessionId.current
+      },
+      body: JSON.stringify(newUser)
+    });
+    const resData = await response.json().catch(() => null);
+    if (!response.ok) {
+      const errMsg = resData?.error || 'No se pudo crear el usuario en PostgreSQL';
+      notify(`❌ ${errMsg}`);
+      throw new Error(errMsg);
+    }
+
+    const savedUser: User = resData?.user ? { ...newUser, ...resData.user } : newUser;
     const baseClean = (usersRef.current || users).filter(u => u && u.id !== 'usr-admin-master' && u.displayName !== 'Administrador Principal');
-    const updated = [...baseClean.filter(u => u.id !== newUser.id), newUser];
+    const updated = [...baseClean.filter(u => u.id !== savedUser.id), savedUser];
     usersRef.current = updated;
     setUsers(updated);
     localStorage.setItem('hotel_maint_users', JSON.stringify(updated));
 
-    // Call PostgreSQL backend API
-    try {
-      const response = await fetch('/api/users', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Client-Id': clientSessionId.current
-        },
-        body: JSON.stringify(newUser)
-      });
-      if (response.ok) {
-        const resData = await response.json();
-        if (resData.user) {
-          const confirmedList = (usersRef.current || updated).map(u => u.id === newUser.id ? { ...u, ...resData.user } : u);
-          usersRef.current = confirmedList;
-          setUsers(confirmedList);
-          localStorage.setItem('hotel_maint_users', JSON.stringify(confirmedList));
-        }
-      }
-    } catch (apiErr) {
-      console.warn('Notice calling PostgreSQL POST /api/users:', apiErr);
-    }
-
-    notify(`Usuario ${newUser.displayName} creado correctamente`);
+    notify(`Usuario ${savedUser.displayName} creado correctamente`);
   };
 
   const updateUser = async (id: string, data: Partial<User>) => {
@@ -9849,43 +9938,37 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       updatedAt: nowIso 
     };
 
-    const updated = currentList.map(u => u.id === id ? updatedUserFull : u);
+    // PostgreSQL-first: esperar confirmación real antes de reflejar cambios en UI/sesión
+    const response = await fetch(`/api/users/${id}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Client-Id': clientSessionId.current
+      },
+      body: JSON.stringify(updatedUserFull)
+    });
+    const resData = await response.json().catch(() => null);
+    if (!response.ok) {
+      const errMsg = resData?.error || 'No se pudo actualizar el usuario en PostgreSQL';
+      notify(`❌ ${errMsg}`);
+      throw new Error(errMsg);
+    }
+
+    const authoritativeUser: User = resData?.user ? { ...updatedUserFull, ...resData.user } : updatedUserFull;
+    const updated = currentList.map(u => u.id === id ? authoritativeUser : u);
     if (!updated.some(u => u.id === id)) {
-      updated.push(updatedUserFull);
+      updated.push(authoritativeUser);
     }
     usersRef.current = updated;
     setUsers(updated);
     localStorage.setItem('hotel_maint_users', JSON.stringify(updated));
 
     if (currentUserRef.current && (currentUserRef.current.id === id || (data.email && currentUserRef.current.email && String(currentUserRef.current.email).toLowerCase().trim() === String(data.email).toLowerCase().trim()))) {
-      const updatedUser = { ...currentUserRef.current, ...normalizedData, updatedAt: nowIso };
-      setCurrentUserState(updatedUser);
-      currentUserRef.current = updatedUser;
-      localStorage.setItem('hotel_maint_current_user', JSON.stringify(updatedUser));
-      sessionStorage.setItem('hotel_maint_current_user', JSON.stringify(updatedUser));
-    }
-
-    // Call PostgreSQL backend API PUT /api/users/:id
-    try {
-      const response = await fetch(`/api/users/${id}`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Client-Id': clientSessionId.current
-        },
-        body: JSON.stringify(updatedUserFull)
-      });
-      if (response.ok) {
-        const resData = await response.json();
-        if (resData.user) {
-          const syncedList = (usersRef.current || updated).map(u => u.id === id ? { ...u, ...resData.user } : u);
-          usersRef.current = syncedList;
-          setUsers(syncedList);
-          localStorage.setItem('hotel_maint_users', JSON.stringify(syncedList));
-        }
-      }
-    } catch (apiErr) {
-      console.warn('Notice calling PostgreSQL PUT /api/users/:id:', apiErr);
+      const updatedSession = { ...currentUserRef.current, ...authoritativeUser };
+      setCurrentUserState(updatedSession);
+      currentUserRef.current = updatedSession;
+      localStorage.setItem('hotel_maint_current_user', JSON.stringify(updatedSession));
+      sessionStorage.setItem('hotel_maint_current_user', JSON.stringify(updatedSession));
     }
 
     notify('Usuario actualizado correctamente en PostgreSQL');
@@ -9901,6 +9984,22 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       notify('No puedes eliminar tu propia cuenta en sesión activa.');
       return;
     }
+
+    try {
+      const response = await fetch(`/api/users/${id}`, { 
+        method: 'DELETE',
+        headers: { 'X-Client-Id': clientSessionId.current }
+      });
+      if (!response.ok) {
+        const resErr = await response.json().catch(() => null);
+        notify(`❌ ${resErr?.error || 'No se pudo eliminar el usuario en PostgreSQL'}`);
+        return;
+      }
+    } catch {
+      notify('❌ Error de conexión con PostgreSQL al intentar eliminar el usuario.');
+      return;
+    }
+
     localActionIds.current.delete(id);
     trackLocalDeletion(id);
     markDeletedUserId(id);
@@ -9913,20 +10012,11 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       localStorage.removeItem('hotel_maint_current_user');
       sessionStorage.removeItem('hotel_maint_current_user');
     }
-    notify('Usuario eliminado correctamente');
+    notify('Usuario eliminado correctamente en PostgreSQL');
 
     try {
       roundsChannel.current?.postMessage({ type: 'user_deleted', userId: id });
     } catch (e) {}
-
-    try {
-      await fetch(`/api/users/${id}`, { 
-        method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
-      });
-    } catch (e) {
-      console.warn('Error deleting user from PostgreSQL:', e);
-    }
   };
 
   // -------------------------------------------------------------
@@ -10417,7 +10507,16 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
               const removeCids = new Set(
                 incomingList.map(u => finalClientIds?.[u] || incomingIds[u]).filter(Boolean)
               );
-              recordRemovedPhotoKeys(prev.id, [...incomingList, ...Array.from(removeIdentities), ...Array.from(removeCids)]);
+              const removedTokens = [...incomingList, ...Array.from(removeIdentities), ...Array.from(removeCids)];
+              recordRemovedPhotoKeys(prev.id, removedTokens);
+              const firstPhoto = incomingList[0];
+              if (firstPhoto) {
+                void deleteRoundPhotoFromServer(prev.id, {
+                  photoUrl: firstPhoto,
+                  clientPhotoId: finalClientIds?.[firstPhoto] || incomingIds[firstPhoto],
+                  checkpointId: chkId
+                });
+              }
               const kept = finalPhotos.filter(p => {
                 const cid = finalClientIds?.[p];
                 return !incomingList.includes(p) && !removeIdentities.has(normalizeRoundPhotoIdentity(p)) && !(cid && removeCids.has(cid));
@@ -10462,12 +10561,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
       const filledCount = updatedCheckpoints.filter(c => isCheckpointComplete(c, roundTemplate)).length;
       const compliance = Math.round((filledCount / (updatedCheckpoints.length || 1)) * 100);
+      const removedList = Array.from(removedRoundPhotoKeysRef.current.get(prev.id) || []);
 
       const nowIso = new Date().toISOString();
-      const updated = {
+      const updated: DailyRound = {
         ...prev,
         checkpoints: updatedCheckpoints,
         compliancePercentage: compliance,
+        ...(removedList.length > 0 ? { deletedPhotoKeys: removedList } : {}),
         lastUpdated: nowIso,
         lastHeartbeat: nowIso
       };
@@ -10548,6 +10649,15 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
                   incomingList.map(u => finalFieldClientIds?.[u] || incomingIds[u]).filter(Boolean)
                 );
                 recordRemovedPhotoKeys(prev.id, [...incomingList, ...Array.from(removeIdentities), ...Array.from(removeCids)]);
+                const firstPhoto = incomingList[0];
+                if (firstPhoto) {
+                  void deleteRoundPhotoFromServer(prev.id, {
+                    photoUrl: firstPhoto,
+                    clientPhotoId: finalFieldClientIds?.[firstPhoto] || incomingIds[firstPhoto],
+                    checkpointId: chkId,
+                    fieldIndex
+                  });
+                }
                 const kept = finalFieldPhotos.filter(p => {
                   const cid = finalFieldClientIds?.[p];
                   return !incomingList.includes(p) && !removeIdentities.has(normalizeRoundPhotoIdentity(p)) && !(cid && removeCids.has(cid));
@@ -10595,12 +10705,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
       const filledCount = updatedCheckpoints.filter(c => isCheckpointComplete(c, roundTemplate)).length;
       const compliance = Math.round((filledCount / (updatedCheckpoints.length || 1)) * 100);
+      const removedList = Array.from(removedRoundPhotoKeysRef.current.get(prev.id) || []);
 
       const nowIso = new Date().toISOString();
-      const updated = {
+      const updated: DailyRound = {
         ...prev,
         checkpoints: updatedCheckpoints,
         compliancePercentage: compliance,
+        ...(removedList.length > 0 ? { deletedPhotoKeys: removedList } : {}),
         lastUpdated: nowIso,
         lastHeartbeat: nowIso
       };
@@ -10619,6 +10731,41 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       syncActiveRoundToCloud(updated, immediate);
       return updated;
     });
+  };
+
+  const deleteRoundPhotoFromServer = async (
+    roundId: string,
+    payload: { photoUrl: string; clientPhotoId?: string; checkpointId?: string; fieldIndex?: number }
+  ) => {
+    try {
+      const res = await fetch(`/api/rounds/${encodeURIComponent(roundId)}/photos`, {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': clientSessionId.current
+        },
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) return;
+      const json = await res.json().catch(() => null);
+      if (json?.round) {
+        const srvRound = json.round as DailyRound;
+        if (Array.isArray(srvRound.deletedPhotoKeys)) {
+          recordRemovedPhotoKeys(roundId, srvRound.deletedPhotoKeys);
+        }
+        if (activeRoundRef.current?.id === roundId) {
+          const reconciled = reconcileActiveRoundWithTemplate(srvRound, roundTemplateRef.current || roundTemplate);
+          activeRoundRef.current = reconciled;
+          setActiveRound(reconciled);
+          queueSaveActiveRoundStorage(reconciled, true);
+        }
+        const nextList = mergeRoundLists(roundsRef.current || [], [srvRound], getDeletedRoundIds(), activeRoundRef.current?.id);
+        roundsRef.current = nextList;
+        setRounds(nextList);
+        safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(nextList));
+        idbSet(STORAGE_KEYS.ROUNDS, nextList).catch(() => {});
+      }
+    } catch {}
   };
 
   const removeActiveRoundPhoto: MaintenanceContextType['removeActiveRoundPhoto'] = (target) => {
@@ -10659,12 +10806,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setActiveRound(prev => {
       if (!prev) return null;
       const mr: any = { ...(prev.meterReadings || {}) };
+      let matchedCidForServer: string | undefined;
       const filterOutPhoto = (photos: any, photoUrl: any, cidMap: Record<string, string> | undefined) => {
         const seed = mergePhotosWithClientIds([
           { photos: [...(Array.isArray(photos) ? photos : []), ...(photoUrl ? [photoUrl] : [])], photoClientIds: cidMap }
         ]);
         const targetId = normalizeRoundPhotoIdentity(target.photoUrl);
-        const targetCid = seed.photoClientIds?.[target.photoUrl];
+        const targetCid = seed.photoClientIds?.[target.photoUrl] || seed.photoClientIds?.[targetId];
+        if (targetCid) matchedCidForServer = targetCid;
         recordRemovedPhotoKeys(prev.id, [target.photoUrl, targetId, targetCid]);
         const kept = seed.photos.filter(p => {
           const cid = seed.photoClientIds?.[p];
@@ -10714,11 +10863,18 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           })
         : prev.anomalies;
 
+      void deleteRoundPhotoFromServer(prev.id, {
+        photoUrl: target.photoUrl,
+        clientPhotoId: matchedCidForServer
+      });
+
+      const removedList = Array.from(removedRoundPhotoKeysRef.current.get(prev.id) || []);
       const nowIso = new Date().toISOString();
       const updated: DailyRound = {
         ...prev,
         meterReadings: mr,
         anomalies: updatedAnomalies,
+        ...(removedList.length > 0 ? { deletedPhotoKeys: removedList } : {}),
         lastUpdated: nowIso,
         lastHeartbeat: nowIso
       };
@@ -11645,7 +11801,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       notify('Acceso restringido: No tienes permisos para modificar la configuración.');
       return;
     }
-    const merged = sanitizeSystemSettings(newSettings, settings);
+    const previousSettings = settingsRef.current || settings;
+    const merged = sanitizeSystemSettings(newSettings, previousSettings);
 
     settingsRef.current = merged;
     setSettings(merged);
@@ -11660,15 +11817,22 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         },
         body: JSON.stringify(merged)
       });
-      if (res.ok) {
-        setIsCloudSynced(true);
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => null);
+        settingsRef.current = previousSettings;
+        setSettings(previousSettings);
+        safeSetItem(STORAGE_KEYS.SETTINGS, JSON.stringify(previousSettings));
+        notify(`❌ ${errJson?.error || 'No se pudo guardar la configuración en PostgreSQL'}`);
+        return;
       }
+      setIsCloudSynced(true);
       notify('Ajustes del hotel actualizados en PostgreSQL');
     } catch (e) {
       console.warn('Error updating settings in PostgreSQL:', e);
-      hasPendingLocalChanges.current = true;
-      persistToServer();
-      notify('Ajustes guardados localmente (reintentando sincronización).');
+      settingsRef.current = previousSettings;
+      setSettings(previousSettings);
+      safeSetItem(STORAGE_KEYS.SETTINGS, JSON.stringify(previousSettings));
+      notify('❌ Error de conexión: no se pudieron guardar los ajustes en PostgreSQL.');
     }
   };
 
@@ -11947,6 +12111,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         closeTask,
         reopenTask,
         postponeTask,
+        reviewTask,
         uploadFileBinaryToServer,
         users,
         addUser,

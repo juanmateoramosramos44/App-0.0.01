@@ -54,6 +54,26 @@ export function isAdminUserRecord(user?: Partial<User> | null): boolean {
   );
 }
 
+export function isSupervisorUserRecord(user?: Partial<User> | null): boolean {
+  if (!user) return false;
+  const email = String(user.email || '').toLowerCase().trim();
+  const roleNorm = normalizeExactFullName(user.role);
+  const nameNorm = normalizeExactFullName(user.displayName || user.name);
+
+  return Boolean(
+    roleNorm === 'supervisor' ||
+      roleNorm.includes('supervisor') ||
+      email === 'alonso.supervisor@wake.com.co' ||
+      email === 'alonso@wake.com.co' ||
+      nameNorm.includes('supervisor') ||
+      nameNorm === 'ferney alonso'
+  );
+}
+
+export function isAdminOrSupervisorUserRecord(user?: Partial<User> | null): boolean {
+  return isAdminUserRecord(user) || isSupervisorUserRecord(user);
+}
+
 export function extractTaskAssigneeNames(task: MaintenanceTask): string[] {
   if (!task) return [];
   const rawTask: any = task;
@@ -181,7 +201,7 @@ export function isTaskVisibleToUser(
 ): boolean {
   if (!task) return false;
   if (!user) return false;
-  if (isAdminUserRecord(user)) return true;
+  if (isAdminOrSupervisorUserRecord(user)) return true;
 
   if (isTaskAssignedSpecificallyToUser(task, user)) return true;
   if (isTaskCreatedByExactUser(task, user)) return true;

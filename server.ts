@@ -438,17 +438,25 @@ async function initPostgresSchema() {
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
           );
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS stored_file_id VARCHAR(255);
+          ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS original_xlsx_buffer BYTEA;
           ALTER TABLE round_photos ADD COLUMN IF NOT EXISTS stored_file_id VARCHAR(255);
           ALTER TABLE round_photos ADD COLUMN IF NOT EXISTS client_photo_id VARCHAR(128);
           ALTER TABLE stored_files ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS started_at TIMESTAMP;
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS closed_at TIMESTAMP;
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS due_date VARCHAR(50);
+          ALTER TABLE tasks ADD COLUMN IF NOT EXISTS require_photo BOOLEAN NOT NULL DEFAULT FALSE;
+          ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_status VARCHAR(20) DEFAULT NULL;
+          ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reviewed_by_id VARCHAR(255);
+          ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reviewed_by_name VARCHAR(255);
+          ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+          ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_comment TEXT;
           CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at DESC);
           CREATE INDEX IF NOT EXISTS idx_tasks_assigned_ids_gin ON tasks USING GIN (assigned_to_ids);
           CREATE INDEX IF NOT EXISTS idx_tasks_assigned_names_gin ON tasks USING GIN (assigned_to_names);
           CREATE INDEX IF NOT EXISTS idx_tasks_created_by_id ON tasks ((data->>'createdById'));
           CREATE INDEX IF NOT EXISTS idx_tasks_due_date ON tasks(due_date);
+          CREATE INDEX IF NOT EXISTS idx_tasks_review_status ON tasks(review_status);
           CREATE INDEX IF NOT EXISTS idx_uploaded_docs_updated ON uploaded_documents(updated_at DESC);
           CREATE INDEX IF NOT EXISTS idx_uploaded_docs_stored_file_id ON uploaded_documents(stored_file_id);
           CREATE INDEX IF NOT EXISTS idx_round_photos_stored_file_id ON round_photos(stored_file_id);
@@ -461,6 +469,100 @@ async function initPostgresSchema() {
           CREATE INDEX IF NOT EXISTS idx_notifications_queue_created ON notifications_queue(created_at DESC);
           CREATE INDEX IF NOT EXISTS idx_bitacora_updated ON bitacora_tecnica(updated_at DESC);
         `);
+
+        // Non-destructive one-time backfill of original_xlsx_buffer from sf-master-<id> or stored_file_id
+        await client.query(`
+          UPDATE uploaded_documents u
+          SET original_xlsx_buffer = sf.file_data
+          FROM stored_files sf
+          WHERE u.original_xlsx_buffer IS NULL
+            AND (u.data->>'type' IN ('excel', 'csv'))
+            AND sf.id = ('sf-master-' || u.id)
+            AND sf.file_data IS NOT NULL
+            AND octet_length(sf.file_data) > 0
+        `).catch(() => {});
+        await client.query(`
+          UPDATE uploaded_documents u
+          SET original_xlsx_buffer = sf.file_data
+          FROM stored_files sf
+          WHERE u.original_xlsx_buffer IS NULL
+            AND (u.data->>'type' IN ('excel', 'csv'))
+            AND u.stored_file_id IS NOT NULL
+            AND sf.id = u.stored_file_id
+            AND sf.file_data IS NOT NULL
+            AND octet_length(sf.file_data) > 0
+        `).catch(() => {});
+
+        // C1 Idempotent migration: reassign tasks assigned to "Alonso supervisor" -> "Ferney Alonso"
+        const ferneyUserQ = await client.query(`
+          SELECT id FROM users
+          WHERE LOWER(REGEXP_REPLACE(TRIM(TRANSLATE(COALESCE(data->>'displayName', data->>'name', ''), 'áéíóúÁÉÍÓÚüÜñÑ', 'aeiouAEIOUuUnN')), '\\s+', ' ', 'g')) = 'ferney alonso'
+          LIMIT 1
+        `).catch(() => null);
+        const ferneyUserId: string | null = ferneyUserQ?.rows?.[0]?.id ? String(ferneyUserQ.rows[0].id) : null;
+
+        const alonsoUserQ = await client.query(`
+          SELECT id FROM users
+          WHERE LOWER(REGEXP_REPLACE(TRIM(TRANSLATE(COALESCE(data->>'displayName', data->>'name', ''), 'áéíóúÁÉÍÓÚüÜñÑ', 'aeiouAEIOUuUnN')), '\\s+', ' ', 'g')) = 'alonso supervisor'
+          LIMIT 1
+        `).catch(() => null);
+        const alonsoUserId: string | null = alonsoUserQ?.rows?.[0]?.id ? String(alonsoUserQ.rows[0].id) : null;
+
+        const c1TasksQ = await client.query(`
+          SELECT id, data, assigned_to_ids, assigned_to_names
+          FROM tasks
+          WHERE LOWER(REGEXP_REPLACE(TRIM(TRANSLATE(COALESCE(data->>'assignedToName', ''), 'áéíóúÁÉÍÓÚüÜñÑ', 'aeiouAEIOUuUnN')), '\\s+', ' ', 'g')) LIKE '%alonso supervisor%'
+             OR EXISTS (
+               SELECT 1 FROM jsonb_array_elements_text(COALESCE(assigned_to_names, '[]'::jsonb)) AS nm
+               WHERE LOWER(REGEXP_REPLACE(TRIM(TRANSLATE(nm, 'áéíóúÁÉÍÓÚüÜñÑ', 'aeiouAEIOUuUnN')), '\\s+', ' ', 'g')) = 'alonso supervisor'
+             )
+             OR ($1::text IS NOT NULL AND assigned_to_ids @> to_jsonb(ARRAY[$1::text]))
+        `, [alonsoUserId]).catch(() => null);
+
+        if (c1TasksQ && c1TasksQ.rows && c1TasksQ.rows.length > 0) {
+          let migratedCount = 0;
+          for (const row of c1TasksQ.rows) {
+            const rawData = row.data && typeof row.data === 'object' ? { ...row.data } : {};
+            const isAlonsoName = (s: any) =>
+              String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim() === 'alonso supervisor';
+
+            const curNames: string[] = Array.isArray(rawData.assignedToNames)
+              ? rawData.assignedToNames
+              : (typeof rawData.assignedToName === 'string' && rawData.assignedToName.trim()
+                  ? rawData.assignedToName.split(',').map((s: string) => s.trim())
+                  : []);
+            const nextNames = Array.from(new Set(curNames.map((n) => (isAlonsoName(n) ? 'Ferney Alonso' : String(n).trim())).filter(Boolean)));
+            if (nextNames.length === 0) nextNames.push('Ferney Alonso');
+
+            const curIds: string[] = Array.isArray(rawData.assignedToIds)
+              ? rawData.assignedToIds.map((x: any) => String(x || '').trim()).filter(Boolean)
+              : (rawData.assignedToId ? [String(rawData.assignedToId).trim()] : []);
+            const nextIds = Array.from(
+              new Set(
+                curIds
+                  .map((uid) => (alonsoUserId && uid === alonsoUserId ? (ferneyUserId || '') : uid))
+                  .filter(Boolean)
+              )
+            );
+            if (ferneyUserId && nextNames.includes('Ferney Alonso') && !nextIds.includes(ferneyUserId)) {
+              nextIds.push(ferneyUserId);
+            }
+
+            rawData.assignedToNames = nextNames;
+            rawData.assignedToName = nextNames.join(', ');
+            rawData.assignedToIds = nextIds;
+            rawData.assignedToId = nextIds[0] || '';
+
+            await client.query(
+              `UPDATE tasks SET data = $2::jsonb, assigned_to_ids = $3::jsonb, assigned_to_names = $4::jsonb WHERE id = $1`,
+              [row.id, JSON.stringify(rawData), JSON.stringify(nextIds), JSON.stringify(nextNames)]
+            );
+            migratedCount++;
+          }
+          if (migratedCount > 0) {
+            console.log(`[PostgreSQL C1] Migradas ${migratedCount} tareas de "Alonso supervisor" -> "Ferney Alonso" sin alterar fechas/prioridades/estados.`);
+          }
+        }
       } catch (idxErr) {
         console.warn("[PostgreSQL] Notice creating additive performance indexes:", (idxErr as any)?.message || idxErr);
       }
@@ -1105,11 +1207,17 @@ function normalizeTaskAssigneesServer(task: any) {
     const low = s.toLowerCase();
     return !s || low.includes('todo el equipo') || low === 'todos' || low === 'general' || low === 'sin asignar';
   };
+  const mapLegacyAssigneeName = (s: string) => {
+    const trimmed = String(s || '').trim();
+    const norm = trimmed.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
+    if (norm === 'alonso supervisor') return 'Ferney Alonso';
+    return trimmed;
+  };
   const rawNames = Array.isArray(task.assignedToNames)
     ? task.assignedToNames
     : (task.assignedToName ? [task.assignedToName] : []);
   const assignedToNames = Array.from(
-    new Set(rawNames.map((x: any) => String(x || '').trim()).filter((x) => !isGeneralPlaceholder(x)))
+    new Set(rawNames.map((x: any) => mapLegacyAssigneeName(String(x || ''))).filter((x) => !isGeneralPlaceholder(x)))
   );
 
   const next = { ...task };
@@ -1117,6 +1225,7 @@ function normalizeTaskAssigneesServer(task: any) {
   next.assignedToNames = assignedToNames;
   next.assignedToId = assignedToIds[0] || '';
   next.assignedToName = assignedToNames.length > 0 ? assignedToNames.join(', ') : 'Todo el equipo (General)';
+  next.requirePhoto = Boolean(task.requirePhoto);
   return next;
 }
 
@@ -1168,6 +1277,67 @@ function isAdminUserServer(user: any): boolean {
   );
 }
 
+function isSupervisorUserServer(user: any): boolean {
+  if (!user || typeof user !== 'object') return false;
+  const roleNorm = normalizeExactFullNameServer(user.role);
+  const deptNorm = normalizeExactFullNameServer(user.department);
+  const nameNorm = normalizeExactFullNameServer(user.displayName || user.name);
+  return Boolean(
+    roleNorm === 'supervisor' ||
+    deptNorm.includes('supervisor') ||
+    nameNorm === 'ferney alonso' ||
+    nameNorm === 'supervisor' ||
+    user.permissions?.canApproveTasks
+  );
+}
+
+function isAdminOrSupervisorServer(user: any): boolean {
+  return isAdminUserServer(user) || isSupervisorUserServer(user);
+}
+
+function stripHeavyTaskDataUrisServer(task: any): any {
+  if (!task || typeof task !== 'object') return task;
+  const cleanPhotoArr = (arr: any) =>
+    Array.isArray(arr)
+      ? arr.filter((p: any) => typeof p === 'string' && !(p.startsWith('data:image/') && p.length > 1024))
+      : arr;
+  return {
+    ...task,
+    ...(Array.isArray(task.photos) ? { photos: cleanPhotoArr(task.photos) } : {}),
+    ...(Array.isArray(task.completionPhotos) ? { completionPhotos: cleanPhotoArr(task.completionPhotos) } : {})
+  };
+}
+
+async function getAuthoritativeTeamTechniciansFromSettingsServer(): Promise<Array<{ id: string; name: string; role: string }>> {
+  const store = getCachedData();
+  let settingsData: any = store.settings || {};
+  if (pgPool) {
+    try {
+      const q = await pgPool.query('SELECT data FROM settings WHERE id = $1 LIMIT 1', ['app_settings']);
+      if (q.rows?.[0]?.data && typeof q.rows[0].data === 'object') {
+        settingsData = q.rows[0].data;
+        store.settings = settingsData;
+      }
+    } catch {}
+  }
+  const rawList: any[] = Array.isArray(settingsData?.technicians) ? settingsData.technicians : [];
+  const out: Array<{ id: string; name: string; role: string }> = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    const rawName = typeof item === 'string' ? item : (item?.name || item?.displayName || '');
+    const trimmedName = String(rawName || '').trim();
+    const norm = normalizeExactFullNameServer(trimmedName);
+    if (!norm || norm === 'alonso supervisor' || isGeneralTeamLabelServer(trimmedName) || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push({
+      id: typeof item === 'object' && item?.id ? String(item.id) : norm,
+      name: trimmedName,
+      role: typeof item === 'object' && item?.role ? String(item.role) : 'técnico'
+    });
+  }
+  return out;
+}
+
 async function resolveAuthoritativeUserServer(userId?: string | null): Promise<any | null> {
   const cleanId = String(userId || '').trim();
   if (!cleanId) return null;
@@ -1187,7 +1357,7 @@ async function resolveAuthoritativeUserServer(userId?: string | null): Promise<a
 function isTaskVisibleToUserServer(task: any, user: any): boolean {
   if (!task) return false;
   if (!user) return true;
-  if (isAdminUserServer(user)) return true;
+  if (isAdminOrSupervisorServer(user)) return true;
 
   const userId = String(user.id || '').trim();
   const userEmail = String(user.email || '').toLowerCase().trim();
@@ -1315,11 +1485,17 @@ async function pgUpsert(table: string, id: string, data: any, clearDeletion: boo
         const startedAtDate = parseSqlTimestampServer(normalizedData?.startedAt);
         const closedAtDate = normalizedData?.status === 'completada' ? parseSqlTimestampServer(normalizedData?.completedAt) : null;
         const dueDateStr = normalizedData?.dueDate ? String(normalizedData.dueDate).trim() : null;
+        const requirePhotoVal = Boolean(normalizedData?.requirePhoto);
+        const reviewStatusVal = normalizedData?.reviewStatus ? String(normalizedData.reviewStatus) : null;
+        const reviewedByIdVal = normalizedData?.reviewedById ? String(normalizedData.reviewedById) : null;
+        const reviewedByNameVal = normalizedData?.reviewedByName ? String(normalizedData.reviewedByName) : null;
+        const reviewedAtDate = parseSqlTimestampServer(normalizedData?.reviewedAt);
+        const reviewCommentVal = normalizedData?.reviewComment ? String(normalizedData.reviewComment) : null;
         await pgPool.query(
-          `INSERT INTO tasks (id, data, status, assigned_to_ids, assigned_to_names, started_at, closed_at, due_date, updated_at)
-           VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, CURRENT_TIMESTAMP)
+          `INSERT INTO tasks (id, data, status, assigned_to_ids, assigned_to_names, started_at, closed_at, due_date, require_photo, review_status, reviewed_by_id, reviewed_by_name, reviewed_at, review_comment, updated_at)
+           VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13, $14, CURRENT_TIMESTAMP)
            ON CONFLICT (id)
-           DO UPDATE SET data = EXCLUDED.data, status = EXCLUDED.status, assigned_to_ids = EXCLUDED.assigned_to_ids, assigned_to_names = EXCLUDED.assigned_to_names, started_at = COALESCE(EXCLUDED.started_at, tasks.started_at), closed_at = EXCLUDED.closed_at, due_date = EXCLUDED.due_date, updated_at = CURRENT_TIMESTAMP`,
+           DO UPDATE SET data = EXCLUDED.data, status = EXCLUDED.status, assigned_to_ids = EXCLUDED.assigned_to_ids, assigned_to_names = EXCLUDED.assigned_to_names, started_at = COALESCE(EXCLUDED.started_at, tasks.started_at), closed_at = EXCLUDED.closed_at, due_date = EXCLUDED.due_date, require_photo = EXCLUDED.require_photo, review_status = EXCLUDED.review_status, reviewed_by_id = EXCLUDED.reviewed_by_id, reviewed_by_name = EXCLUDED.reviewed_by_name, reviewed_at = EXCLUDED.reviewed_at, review_comment = EXCLUDED.review_comment, updated_at = CURRENT_TIMESTAMP`,
           [
             id,
             payloadJson,
@@ -1328,7 +1504,13 @@ async function pgUpsert(table: string, id: string, data: any, clearDeletion: boo
             JSON.stringify(normalizedData.assignedToNames || []),
             startedAtDate,
             closedAtDate,
-            dueDateStr
+            dueDateStr,
+            requirePhotoVal,
+            reviewStatusVal,
+            reviewedByIdVal,
+            reviewedByNameVal,
+            reviewedAtDate,
+            reviewCommentVal
           ]
         );
       } else if (table === 'users') {
@@ -1681,10 +1863,10 @@ function mergePhotosWithClientIdsServer(
     for (const trimmed of list) {
       const identity = normalizePhotoIdentityServer(trimmed);
       const cid = cids[trimmed] || cids[identity] || undefined;
-      if (removedSet && (removedSet.has(trimmed) || removedSet.has(identity) || (cid && removedSet.has(cid)))) {
+      const contentKey = computePhotoContentKeyServer(trimmed);
+      if (removedSet && (removedSet.has(trimmed) || removedSet.has(identity) || removedSet.has(contentKey) || (cid && removedSet.has(cid)))) {
         continue;
       }
-      const contentKey = computePhotoContentKeyServer(trimmed);
 
       let matchedKey =
         (cid && keyByCid.get(cid)) ||
@@ -2609,7 +2791,7 @@ app.get("/api/data", async (req, res) => {
   let scopedNonAdminUser: any | null = null;
   if (reqUserId) {
     const resolvedU = await resolveAuthoritativeUserServer(reqUserId);
-    if (resolvedU && !isAdminUserServer(resolvedU)) {
+    if (resolvedU && !isAdminOrSupervisorServer(resolvedU)) {
       scopedNonAdminUser = resolvedU;
     }
   }
@@ -3180,7 +3362,7 @@ async function dispatchPushNotificationServer(params: {
     }
 
     if (category === 'tareas_cierre') {
-      if (!isAdminUser) return;
+      if (!isAdminUser && !isSupervisorUserServer(liveUser)) return;
       if (notifyTasks === false) return;
     }
 
@@ -3602,7 +3784,7 @@ async function insertTaskAuditLogServer(params: {
   taskId: string;
   userId?: string | null;
   userName?: string | null;
-  action: 'creada' | 'iniciada' | 'fecha_pospuesta' | 'cerrada' | 'reabierta' | 'editada';
+  action: 'creada' | 'iniciada' | 'fecha_pospuesta' | 'cerrada' | 'reabierta' | 'editada' | 'aprobada' | 'devuelta';
   details?: Record<string, any>;
   dbClient?: pg.PoolClient;
 }): Promise<any> {
@@ -4085,12 +4267,18 @@ app.post("/api/tasks", async (req, res) => {
         const startedAtDate = parseSqlTimestampServer(savedTask.startedAt);
         const closedAtDate = savedTask.status === 'completada' ? parseSqlTimestampServer(savedTask.completedAt) : null;
         const dueDateStr = savedTask.dueDate ? String(savedTask.dueDate).trim() : null;
+        const requirePhotoVal = Boolean(savedTask.requirePhoto);
+        const reviewStatusVal = savedTask.reviewStatus ? String(savedTask.reviewStatus) : null;
+        const reviewedByIdVal = savedTask.reviewedById ? String(savedTask.reviewedById) : null;
+        const reviewedByNameVal = savedTask.reviewedByName ? String(savedTask.reviewedByName) : null;
+        const reviewedAtDate = parseSqlTimestampServer(savedTask.reviewedAt);
+        const reviewCommentVal = savedTask.reviewComment ? String(savedTask.reviewComment) : null;
 
         await client.query(
-          `INSERT INTO tasks (id, data, status, assigned_to_ids, assigned_to_names, started_at, closed_at, due_date, updated_at)
-           VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, CURRENT_TIMESTAMP)
+          `INSERT INTO tasks (id, data, status, assigned_to_ids, assigned_to_names, started_at, closed_at, due_date, require_photo, review_status, reviewed_by_id, reviewed_by_name, reviewed_at, review_comment, updated_at)
+           VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13, $14, CURRENT_TIMESTAMP)
            ON CONFLICT (id)
-           DO UPDATE SET data = EXCLUDED.data, status = EXCLUDED.status, assigned_to_ids = EXCLUDED.assigned_to_ids, assigned_to_names = EXCLUDED.assigned_to_names, started_at = COALESCE(EXCLUDED.started_at, tasks.started_at), closed_at = EXCLUDED.closed_at, due_date = EXCLUDED.due_date, updated_at = CURRENT_TIMESTAMP`,
+           DO UPDATE SET data = EXCLUDED.data, status = EXCLUDED.status, assigned_to_ids = EXCLUDED.assigned_to_ids, assigned_to_names = EXCLUDED.assigned_to_names, started_at = COALESCE(EXCLUDED.started_at, tasks.started_at), closed_at = EXCLUDED.closed_at, due_date = EXCLUDED.due_date, require_photo = EXCLUDED.require_photo, review_status = EXCLUDED.review_status, reviewed_by_id = EXCLUDED.reviewed_by_id, reviewed_by_name = EXCLUDED.reviewed_by_name, reviewed_at = EXCLUDED.reviewed_at, review_comment = EXCLUDED.review_comment, updated_at = CURRENT_TIMESTAMP`,
           [
             savedTask.id,
             JSON.stringify(savedTask),
@@ -4099,7 +4287,13 @@ app.post("/api/tasks", async (req, res) => {
             JSON.stringify(savedTask.assignedToNames || []),
             startedAtDate,
             closedAtDate,
-            dueDateStr
+            dueDateStr,
+            requirePhotoVal,
+            reviewStatusVal,
+            reviewedByIdVal,
+            reviewedByNameVal,
+            reviewedAtDate,
+            reviewCommentVal
           ]
         );
 
@@ -4539,16 +4733,21 @@ app.post("/api/rounds/:id/checkpoint", async (req, res) => {
 
 function mergeIncomingRoundWithExistingServer(roundInput: any, existing: any) {
   const round = { ...roundInput };
-  const removedKeys = new Set<string>(
-    Array.isArray(round.removedPhotoKeys)
-      ? round.removedPhotoKeys.map((k: any) => normalizePhotoIdentityServer(String(k || ''))).filter(Boolean)
-      : []
-  );
-  if (Array.isArray(round.removedPhotoKeys)) {
-    for (const k of round.removedPhotoKeys) {
-      if (typeof k === 'string' && k.trim()) removedKeys.add(k.trim());
+  const removedKeys = new Set<string>();
+  const addRemovedTokens = (list: any) => {
+    if (!Array.isArray(list)) return;
+    for (const rawK of list) {
+      if (typeof rawK !== 'string') continue;
+      const trimmed = rawK.trim();
+      if (!trimmed) continue;
+      removedKeys.add(trimmed);
+      const norm = normalizePhotoIdentityServer(trimmed);
+      if (norm) removedKeys.add(norm);
     }
-  }
+  };
+  addRemovedTokens(round.removedPhotoKeys);
+  addRemovedTokens(existing?.deletedPhotoKeys);
+  const deletedPhotoKeysList = Array.from(removedKeys);
   const hasExplicitReopen = Boolean(
     round.isReopened === true ||
     (round.status === 'en_progreso' && (round.reopenedAt || round.completedAt === null || round.technicianSignature === null))
@@ -4576,6 +4775,11 @@ function mergeIncomingRoundWithExistingServer(roundInput: any, existing: any) {
   delete round.preserveServerPhotos;
   delete round.forceRestore;
   delete round.removedPhotoKeys;
+  if (deletedPhotoKeysList.length > 0) {
+    round.deletedPhotoKeys = deletedPhotoKeysList;
+  } else {
+    delete round.deletedPhotoKeys;
+  }
 
   if (!existing) {
     if (!round.meterReadings || typeof round.meterReadings !== 'object') {
@@ -4778,6 +4982,8 @@ function mergeIncomingRoundWithExistingServer(roundInput: any, existing: any) {
   const existingClosedTs = new Date(existing.completedAt || existing.lastUpdated || 0).getTime() || 0;
   const incomingReopenTs = new Date(round.reopenedAt || round.lastUpdated || 0).getTime() || 0;
 
+  const tombstonesPatch = deletedPhotoKeysList.length > 0 ? { deletedPhotoKeys: deletedPhotoKeysList } : {};
+
   if (hasExplicitReopen && (!isExistingCompleted || incomingReopenTs >= existingClosedTs || round.isReopened === true)) {
     const reopenedRound: any = {
       ...existing,
@@ -4787,6 +4993,7 @@ function mergeIncomingRoundWithExistingServer(roundInput: any, existing: any) {
       anomalies: mergedAnomalies,
       ...(mergedRootPhotosRes.photos.length > 0 ? { photos: mergedRootPhotosRes.photos } : {}),
       ...(mergedRootPhotosRes.photoClientIds ? { photoClientIds: mergedRootPhotosRes.photoClientIds } : {}),
+      ...tombstonesPatch,
       status: 'en_progreso',
       isReopened: true,
       reopenedAt: round.reopenedAt || new Date().toISOString()
@@ -4814,6 +5021,7 @@ function mergeIncomingRoundWithExistingServer(roundInput: any, existing: any) {
       anomalies: mergedAnomalies,
       ...(mergedRootPhotosRes.photos.length > 0 ? { photos: mergedRootPhotosRes.photos } : {}),
       ...(mergedRootPhotosRes.photoClientIds ? { photoClientIds: mergedRootPhotosRes.photoClientIds } : {}),
+      ...tombstonesPatch,
       status: 'completada',
       isReopened: false,
       compliancePercentage: 100,
@@ -4830,6 +5038,7 @@ function mergeIncomingRoundWithExistingServer(roundInput: any, existing: any) {
       anomalies: mergedAnomalies,
       ...(mergedRootPhotosRes.photos.length > 0 ? { photos: mergedRootPhotosRes.photos } : {}),
       ...(mergedRootPhotosRes.photoClientIds ? { photoClientIds: mergedRootPhotosRes.photoClientIds } : {}),
+      ...tombstonesPatch,
       status: 'completada',
       isReopened: false,
       compliancePercentage: 100,
@@ -4846,6 +5055,7 @@ function mergeIncomingRoundWithExistingServer(roundInput: any, existing: any) {
       anomalies: mergedAnomalies,
       ...(mergedRootPhotosRes.photos.length > 0 ? { photos: mergedRootPhotosRes.photos } : {}),
       ...(mergedRootPhotosRes.photoClientIds ? { photoClientIds: mergedRootPhotosRes.photoClientIds } : {}),
+      ...tombstonesPatch,
       status: 'en_progreso',
       isReopened: Boolean(round.isReopened || existing.isReopened)
     };
@@ -4860,7 +5070,8 @@ function mergeIncomingRoundWithExistingServer(roundInput: any, existing: any) {
     meterReadings: mergedMeters,
     anomalies: mergedAnomalies,
     ...(mergedRootPhotosRes.photos.length > 0 ? { photos: mergedRootPhotosRes.photos } : {}),
-    ...(mergedRootPhotosRes.photoClientIds ? { photoClientIds: mergedRootPhotosRes.photoClientIds } : {})
+    ...(mergedRootPhotosRes.photoClientIds ? { photoClientIds: mergedRootPhotosRes.photoClientIds } : {}),
+    ...tombstonesPatch
   };
 }
 
@@ -5570,6 +5781,232 @@ const handleUpdateRoundRoute = async (req: express.Request, res: express.Respons
 app.put("/api/rounds/:id", handleUpdateRoundRoute);
 app.patch("/api/rounds/:id", handleUpdateRoundRoute);
 
+app.delete("/api/rounds/:id/photos", async (req, res) => {
+  const { id } = req.params;
+  const { photoUrl, clientPhotoId, checkpointId, fieldIndex } = req.body || {};
+  const clientId = req.headers['x-client-id'] || null;
+  if (!id) return res.status(400).json({ error: "Round ID is required" });
+
+  const rawUrl = typeof photoUrl === 'string' ? photoUrl.trim() : '';
+  const rawCid = typeof clientPhotoId === 'string' ? clientPhotoId.trim() : '';
+  if (!rawUrl && !rawCid) {
+    return res.status(400).json({ error: "photoUrl or clientPhotoId is required" });
+  }
+
+  const targetKeys = new Set<string>();
+  if (rawUrl) {
+    targetKeys.add(rawUrl);
+    targetKeys.add(normalizePhotoIdentityServer(rawUrl));
+    try {
+      const ck = computePhotoContentKeyServer(rawUrl);
+      if (ck) targetKeys.add(ck);
+    } catch {}
+  }
+  if (rawCid) targetKeys.add(rawCid);
+
+  const shouldRemoveUrl = (u: any, cids?: Record<string, string> | null) => {
+    if (typeof u !== 'string') return false;
+    const t = u.trim();
+    if (!t) return true;
+    const norm = normalizePhotoIdentityServer(t);
+    const cid = cids?.[t] || cids?.[norm];
+    if (targetKeys.has(t) || targetKeys.has(norm) || (cid && targetKeys.has(cid))) return true;
+    try {
+      if (targetKeys.has(computePhotoContentKeyServer(t))) return true;
+    } catch {}
+    return false;
+  };
+
+  const stripFromBucket = (urls: any, singleUrl: any, cids: any) => {
+    const merged = mergeUniquePhotosServer(urls, singleUrl);
+    const nextPhotos: string[] = [];
+    const nextCids: Record<string, string> = {};
+    for (const u of merged) {
+      if (shouldRemoveUrl(u, cids)) {
+        const norm = normalizePhotoIdentityServer(u);
+        const matchedCid = cids?.[u] || cids?.[norm];
+        if (matchedCid) targetKeys.add(matchedCid);
+        continue;
+      }
+      nextPhotos.push(u);
+      const norm = normalizePhotoIdentityServer(u);
+      const cid = cids?.[u] || cids?.[norm];
+      if (cid) nextCids[u] = cid;
+    }
+    return {
+      photos: nextPhotos,
+      photoUrl: nextPhotos[nextPhotos.length - 1] || undefined,
+      photoClientIds: Object.keys(nextCids).length > 0 ? nextCids : undefined
+    };
+  };
+
+  const applyPhotoRemovalToRoundObj = (roundObj: any) => {
+    const next = { ...roundObj };
+    const existingTombstones = Array.isArray(next.deletedPhotoKeys) ? next.deletedPhotoKeys : [];
+
+    if (Array.isArray(next.checkpoints)) {
+      next.checkpoints = next.checkpoints.map((chk: any) => {
+        if (!chk) return chk;
+        const cRes = stripFromBucket(chk.photos, chk.photoUrl, chk.photoClientIds);
+        const outChk: any = { ...chk };
+        if (cRes.photos.length > 0) {
+          outChk.photos = cRes.photos;
+          outChk.photoUrl = cRes.photoUrl;
+        } else {
+          delete outChk.photos;
+          delete outChk.photoUrl;
+        }
+        if (cRes.photoClientIds) outChk.photoClientIds = cRes.photoClientIds;
+        else delete outChk.photoClientIds;
+
+        if (Array.isArray(chk.measurementFields)) {
+          outChk.measurementFields = chk.measurementFields.map((f: any) => {
+            if (!f) return f;
+            const fRes = stripFromBucket(f.photos, f.photoUrl, f.photoClientIds);
+            const outF: any = { ...f };
+            if (fRes.photos.length > 0) {
+              outF.photos = fRes.photos;
+              outF.photoUrl = fRes.photoUrl;
+            } else {
+              delete outF.photos;
+              delete outF.photoUrl;
+            }
+            if (fRes.photoClientIds) outF.photoClientIds = fRes.photoClientIds;
+            else delete outF.photoClientIds;
+            return outF;
+          });
+        }
+        return outChk;
+      });
+    }
+
+    if (next.meterReadings && typeof next.meterReadings === 'object') {
+      const mr = { ...next.meterReadings };
+      const wRes = stripFromBucket(mr.waterMeterPhotos, mr.waterMeterPhotoUrl, mr.waterPhotoClientIds);
+      if (wRes.photos.length > 0) { mr.waterMeterPhotos = wRes.photos; mr.waterMeterPhotoUrl = wRes.photoUrl; }
+      else { delete mr.waterMeterPhotos; delete mr.waterMeterPhotoUrl; }
+      if (wRes.photoClientIds) mr.waterPhotoClientIds = wRes.photoClientIds; else delete mr.waterPhotoClientIds;
+
+      const eRes = stripFromBucket(mr.electricMeterPhotos, mr.electricMeterPhotoUrl, mr.electricPhotoClientIds);
+      if (eRes.photos.length > 0) { mr.electricMeterPhotos = eRes.photos; mr.electricMeterPhotoUrl = eRes.photoUrl; }
+      else { delete mr.electricMeterPhotos; delete mr.electricMeterPhotoUrl; }
+      if (eRes.photoClientIds) mr.electricPhotoClientIds = eRes.photoClientIds; else delete mr.electricPhotoClientIds;
+
+      const gRes = stripFromBucket(mr.gasMeterPhotos, mr.gasMeterPhotoUrl, mr.gasPhotoClientIds);
+      if (gRes.photos.length > 0) { mr.gasMeterPhotos = gRes.photos; mr.gasMeterPhotoUrl = gRes.photoUrl; }
+      else { delete mr.gasMeterPhotos; delete mr.gasMeterPhotoUrl; }
+      if (gRes.photoClientIds) mr.gasPhotoClientIds = gRes.photoClientIds; else delete mr.gasPhotoClientIds;
+
+      if (mr.customMeters && typeof mr.customMeters === 'object') {
+        const nextCm: Record<string, any> = {};
+        for (const [k, v] of Object.entries(mr.customMeters) as [string, any][]) {
+          if (!v) continue;
+          const cmRes = stripFromBucket(v.photos, v.photoUrl, v.photoClientIds);
+          const outCm: any = { ...v };
+          if (cmRes.photos.length > 0) { outCm.photos = cmRes.photos; outCm.photoUrl = cmRes.photoUrl; }
+          else { delete outCm.photos; delete outCm.photoUrl; }
+          if (cmRes.photoClientIds) outCm.photoClientIds = cmRes.photoClientIds; else delete outCm.photoClientIds;
+          nextCm[k] = outCm;
+        }
+        mr.customMeters = nextCm;
+      }
+      next.meterReadings = mr;
+    }
+
+    if (Array.isArray(next.anomalies)) {
+      next.anomalies = next.anomalies.map((a: any) => {
+        if (!a) return a;
+        const aRes = stripFromBucket(a.photos, a.photoUrl, a.photoClientIds);
+        const outA: any = { ...a };
+        if (aRes.photos.length > 0) { outA.photos = aRes.photos; outA.photoUrl = aRes.photoUrl; }
+        else { delete outA.photos; delete outA.photoUrl; }
+        if (aRes.photoClientIds) outA.photoClientIds = aRes.photoClientIds; else delete outA.photoClientIds;
+        return outA;
+      });
+    }
+
+    if (Array.isArray(next.photos)) {
+      const rRes = stripFromBucket(next.photos, null, next.photoClientIds);
+      if (rRes.photos.length > 0) next.photos = rRes.photos; else delete next.photos;
+      if (rRes.photoClientIds) next.photoClientIds = rRes.photoClientIds; else delete next.photoClientIds;
+    }
+
+    next.deletedPhotoKeys = Array.from(new Set([...existingTombstones, ...Array.from(targetKeys)]));
+    next.lastUpdated = new Date().toISOString();
+    return next;
+  };
+
+  const store = getCachedData();
+  if (!Array.isArray(store.rounds)) store.rounds = [];
+  const idx = store.rounds.findIndex((r: any) => r && r.id === id);
+
+  if (pgPool) {
+    const client = await pgPool.connect();
+    try {
+      await client.query('BEGIN');
+      const existingRes = await client.query('SELECT data FROM rounds WHERE id = $1 FOR UPDATE', [id]);
+      const baseRound = existingRes.rows[0]?.data || (idx >= 0 ? store.rounds[idx] : null);
+      if (!baseRound) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: "Round not found" });
+      }
+      const updatedRound = applyPhotoRemovalToRoundObj(baseRound);
+
+      const sfMatch = rawUrl ? /^\/api\/files\/([^/?#]+)\/(?:view|content)/.exec(rawUrl) : null;
+      const targetSfId = sfMatch && sfMatch[1] ? sfMatch[1] : null;
+      await client.query(
+        `DELETE FROM round_photos
+         WHERE round_id = $1
+           AND (
+             ($2 <> '' AND client_photo_id = $2)
+             OR ($3 <> '' AND data_url = $3)
+             OR ($4 <> '' AND stored_file_id = $4)
+           )`,
+        [id, rawCid, rawUrl, targetSfId || '']
+      );
+
+      await client.query(
+        `UPDATE rounds SET data = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [id, JSON.stringify(updatedRound)]
+      );
+
+      if (Array.isArray(updatedRound.checkpoints)) {
+        for (let cIdx = 0; cIdx < updatedRound.checkpoints.length; cIdx++) {
+          const chk = updatedRound.checkpoints[cIdx];
+          if (checkpointId && String(chk?.id) !== String(checkpointId) && fieldIndex === undefined) continue;
+          await client.query(
+            `UPDATE round_checkpoints SET data = $3, updated_at = CURRENT_TIMESTAMP WHERE round_id = $1 AND checkpoint_index = $2`,
+            [id, cIdx, JSON.stringify(chk || {})]
+          );
+        }
+      }
+
+      await client.query('COMMIT');
+      if (idx >= 0) store.rounds[idx] = updatedRound;
+      else store.rounds.unshift(updatedRound);
+      scheduleSaveToDisk();
+      broadcastSse({ type: 'round_updated', round: updatedRound, clientId, time: Date.now() });
+      broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
+      return res.json({ success: true, status: 'deleted', round: updatedRound });
+    } catch (txErr: any) {
+      await client.query('ROLLBACK').catch(() => {});
+      console.error(`[PostgreSQL ROLLBACK] Error deleting round photo on ${id}:`, txErr?.message || txErr);
+      return res.status(503).json({ success: false, error: "PostgreSQL delete failed for round photo" });
+    } finally {
+      client.release();
+    }
+  }
+
+  const baseRound = idx >= 0 ? store.rounds[idx] : null;
+  if (!baseRound) return res.status(404).json({ error: "Round not found" });
+  const updatedRound = applyPhotoRemovalToRoundObj(baseRound);
+  store.rounds[idx] = updatedRound;
+  scheduleSaveToDisk();
+  broadcastSse({ type: 'round_updated', round: updatedRound, clientId, time: Date.now() });
+  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
+  return res.json({ success: true, status: 'deleted', round: updatedRound });
+});
+
 app.delete("/api/rounds/:id", async (req, res) => {
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
@@ -5639,13 +6076,7 @@ app.delete("/api/incidents/:id", async (req, res) => {
 app.delete("/api/users/:id", async (req, res) => {
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
-  registerDeletion(id);
-
   const store = getCachedData();
-  if (Array.isArray(store.users)) {
-    store.users = store.users.filter((u: any) => u.id !== id);
-  }
-
   if (pgPool) {
     try {
       await pgPool.query('DELETE FROM users WHERE id = $1', [id]);
@@ -5655,8 +6086,14 @@ app.delete("/api/users/:id", async (req, res) => {
       );
       console.log(`[PostgreSQL] User ${id} deleted from PostgreSQL users table.`);
     } catch (e) {
-      console.warn("[PostgreSQL] Error deleting user from DB:", e);
+      console.error("[PostgreSQL] Error deleting user from DB:", e);
+      return res.status(503).json({ error: "PostgreSQL delete failed for user" });
     }
+  }
+
+  registerDeletion(id);
+  if (Array.isArray(store.users)) {
+    store.users = store.users.filter((u: any) => u.id !== id);
   }
 
   scheduleSaveToDisk();
@@ -5763,7 +6200,7 @@ app.get("/api/uploaded-documents/:id", async (req, res) => {
   if (pgPool) {
     try {
       const q = await pgPool.query(
-        `SELECT u.id, u.data, u.stored_file_id, sf.file_data, sf.mime_type
+        `SELECT u.id, u.data, u.stored_file_id, u.original_xlsx_buffer, sf.file_data, sf.mime_type
          FROM uploaded_documents u
          LEFT JOIN stored_files sf ON sf.id = u.stored_file_id
          WHERE u.id = $1 LIMIT 1`,
@@ -5777,6 +6214,13 @@ app.get("/api/uploaded-documents/:id", async (req, res) => {
           const buf = Buffer.isBuffer(q.rows[0].file_data) ? q.rows[0].file_data : Buffer.from(q.rows[0].file_data);
           const mime = q.rows[0].mime_type || doc.mimeType || 'application/octet-stream';
           doc.rawBase64 = `data:${mime};base64,${buf.toString('base64')}`;
+        }
+        if (!doc.masterRawBase64 && q.rows[0].original_xlsx_buffer) {
+          const mbuf = Buffer.isBuffer(q.rows[0].original_xlsx_buffer) ? q.rows[0].original_xlsx_buffer : Buffer.from(q.rows[0].original_xlsx_buffer);
+          if (mbuf.length > 0) {
+            const mmime = doc.mimeType || q.rows[0].mime_type || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+            doc.masterRawBase64 = `data:${mmime};base64,${mbuf.toString('base64')}`;
+          }
         }
         if (!doc.masterRawBase64) {
           const mQ = await pgPool.query(`SELECT file_data, mime_type FROM stored_files WHERE id = $1 LIMIT 1`, [`sf-master-${id}`]).catch(() => null);
@@ -6303,14 +6747,16 @@ async function executeAtomicReplaceFileOrDoc(
 
       if (client) {
         await client.query(`DELETE FROM deleted_ids WHERE id = $1`, [docId]).catch(() => {});
+        const masterReplaceBuf = (docTypeLower === 'excel' || docTypeLower === 'csv') ? incoming.buffer : null;
         await client.query(
-          `INSERT INTO uploaded_documents (id, data, stored_file_id, updated_at)
-           VALUES ($1, $2::jsonb, $3, CURRENT_TIMESTAMP)
+          `INSERT INTO uploaded_documents (id, data, stored_file_id, original_xlsx_buffer, updated_at)
+           VALUES ($1, $2::jsonb, $3, $4, CURRENT_TIMESTAMP)
            ON CONFLICT (id) DO UPDATE SET
              data = EXCLUDED.data,
              stored_file_id = EXCLUDED.stored_file_id,
+             original_xlsx_buffer = COALESCE(EXCLUDED.original_xlsx_buffer, uploaded_documents.original_xlsx_buffer),
              updated_at = CURRENT_TIMESTAMP`,
-          [docId, JSON.stringify(updatedDoc), targetSfId]
+          [docId, JSON.stringify(updatedDoc), targetSfId, masterReplaceBuf]
         );
       }
       unregisterDeletion(docId);
@@ -6429,14 +6875,16 @@ app.post("/api/uploaded-documents/:id/binary", uploadMemory.single('file'), asyn
     delete updatedDoc.masterRawBase64;
 
     if (client) {
+      const isSpreadsheetMaster = isMasterInit && (resolvedMeta.ext === 'xlsx' || resolvedMeta.ext === 'xlsm' || resolvedMeta.ext === 'xls' || resolvedMeta.ext === 'csv' || existingDoc?.type === 'excel' || existingDoc?.type === 'csv');
       await client.query(
-        `INSERT INTO uploaded_documents (id, data, stored_file_id, updated_at)
-         VALUES ($1, $2::jsonb, $3, CURRENT_TIMESTAMP)
+        `INSERT INTO uploaded_documents (id, data, stored_file_id, original_xlsx_buffer, updated_at)
+         VALUES ($1, $2::jsonb, $3, $4, CURRENT_TIMESTAMP)
          ON CONFLICT (id) DO UPDATE SET
            data = uploaded_documents.data || $2::jsonb,
            stored_file_id = EXCLUDED.stored_file_id,
+           original_xlsx_buffer = COALESCE(uploaded_documents.original_xlsx_buffer, EXCLUDED.original_xlsx_buffer),
            updated_at = CURRENT_TIMESTAMP`,
-        [id, JSON.stringify(updatedDoc), targetSfId]
+        [id, JSON.stringify(updatedDoc), targetSfId, isSpreadsheetMaster ? incoming.buffer : null]
       );
       await client.query('COMMIT');
     }
@@ -6580,12 +7028,14 @@ const handleUpsertUploadedDocument = async (req: express.Request, res: express.R
         verifiedUpdatedAt = savedBin.updated_at;
       }
 
+      let masterBufferForPg: Buffer | null = null;
       if (cleanItem.masterRawBase64 && typeof cleanItem.masterRawBase64 === 'string') {
         const parsedMaster = dataUriToBufferServer(
           cleanItem.masterRawBase64,
           savedDoc.mimeType || 'application/octet-stream'
         );
         if (parsedMaster) {
+          masterBufferForPg = parsedMaster.buffer;
           await upsertStoredFileBinaryServer(
             `sf-master-${docId}`,
             parsedMaster.buffer,
@@ -6594,6 +7044,8 @@ const handleUpsertUploadedDocument = async (req: express.Request, res: express.R
             client || undefined
           );
         }
+      } else if (parsedBin && (savedDoc.type === 'excel' || savedDoc.type === 'csv') && !dbExisting) {
+        masterBufferForPg = parsedBin.buffer;
       }
 
       if (!savedDoc.rawBase64 && dbExisting?.rawBase64) {
@@ -6614,14 +7066,15 @@ const handleUpsertUploadedDocument = async (req: express.Request, res: express.R
           dbJsonDoc.hasRawBinary = true;
         }
         const docUpsertQ = await client.query(
-          `INSERT INTO uploaded_documents (id, data, stored_file_id, updated_at)
-           VALUES ($1, $2::jsonb, $3, CURRENT_TIMESTAMP)
+          `INSERT INTO uploaded_documents (id, data, stored_file_id, original_xlsx_buffer, updated_at)
+           VALUES ($1, $2::jsonb, $3, $4, CURRENT_TIMESTAMP)
            ON CONFLICT (id) DO UPDATE SET
              data = EXCLUDED.data,
              stored_file_id = COALESCE(EXCLUDED.stored_file_id, uploaded_documents.stored_file_id),
+             original_xlsx_buffer = COALESCE(uploaded_documents.original_xlsx_buffer, EXCLUDED.original_xlsx_buffer),
              updated_at = CURRENT_TIMESTAMP
            RETURNING updated_at`,
-          [docId, JSON.stringify(dbJsonDoc), persistedStoredFileId]
+          [docId, JSON.stringify(dbJsonDoc), persistedStoredFileId, masterBufferForPg]
         );
         if (docUpsertQ.rows?.[0]?.updated_at) {
           verifiedUpdatedAt = new Date(docUpsertQ.rows[0].updated_at).toISOString();
@@ -7403,7 +7856,7 @@ app.get("/api/tasks", async (req, res) => {
   const store = getCachedData();
   const reqUserId = String(req.query.userId || req.headers['x-user-id'] || '').trim();
   const resolvedU = reqUserId ? await resolveAuthoritativeUserServer(reqUserId) : null;
-  const scopedNonAdminUser = resolvedU && !isAdminUserServer(resolvedU) ? resolvedU : null;
+  const scopedNonAdminUser = resolvedU && !isAdminOrSupervisorServer(resolvedU) ? resolvedU : null;
 
   if (pgPool) {
     try {
@@ -7459,7 +7912,7 @@ app.get("/api/tasks", async (req, res) => {
 
       const qRes = await q;
       const pgTasks = (qRes.rows || [])
-        .map((r: any) => (r && r.data && typeof r.data === 'object') ? normalizeTaskAssigneesServer({ ...r.data, id: r.data.id || r.id }) : null)
+        .map((r: any) => (r && r.data && typeof r.data === 'object') ? stripHeavyTaskDataUrisServer(normalizeTaskAssigneesServer({ ...r.data, id: r.data.id || r.id })) : null)
         .filter(Boolean);
       if (!scopedNonAdminUser) {
         store.tasks = pgTasks;
@@ -7471,7 +7924,7 @@ app.get("/api/tasks", async (req, res) => {
     }
   }
   const deletedSet = new Set(store.deletedIds || []);
-  const allMem = (store.tasks || []).filter((t: any) => t && t.id && !deletedSet.has(t.id)).map(normalizeTaskAssigneesServer);
+  const allMem = (store.tasks || []).filter((t: any) => t && t.id && !deletedSet.has(t.id)).map((t: any) => stripHeavyTaskDataUrisServer(normalizeTaskAssigneesServer(t)));
   res.json(scopedNonAdminUser ? allMem.filter((t: any) => isTaskVisibleToUserServer(t, scopedNonAdminUser)) : allMem);
 });
 
@@ -7542,11 +7995,12 @@ app.get("/api/tasks/stats", async (req, res) => {
   const requesterUserId = String(req.query.requesterUserId || req.headers['x-user-id'] || '').trim();
 
   const resolvedRequester = requesterUserId ? await resolveAuthoritativeUserServer(requesterUserId) : null;
-  const scopedNonAdminUser = resolvedRequester && !isAdminUserServer(resolvedRequester) ? resolvedRequester : null;
+  const scopedNonAdminUser = resolvedRequester && !isAdminOrSupervisorServer(resolvedRequester) ? resolvedRequester : null;
 
   let allTasks: any[] = [];
   let allAuditLogs: any[] = [];
   const allUsers = await getAllUsersAuthoritativeServer();
+  const configuredTechs = await getAuthoritativeTeamTechniciansFromSettingsServer();
   const deletedSet = await getAuthoritativeDeletedIdsSet();
 
   if (pgPool) {
@@ -7556,7 +8010,7 @@ app.get("/api/tasks/stats", async (req, res) => {
         pgPool.query(`SELECT id, task_id, user_id, user_name, action, details, created_at FROM task_audit_logs ORDER BY created_at DESC LIMIT 1500`)
       ]);
       allTasks = (tQ.rows || [])
-        .map((r: any) => (r?.data && typeof r.data === 'object' ? normalizeTaskAssigneesServer({ ...r.data, id: r.data.id || r.id }) : null))
+        .map((r: any) => (r?.data && typeof r.data === 'object' ? stripHeavyTaskDataUrisServer(normalizeTaskAssigneesServer({ ...r.data, id: r.data.id || r.id })) : null))
         .filter((t: any) => t && !deletedSet.has(t.id));
       allAuditLogs = (lQ.rows || []).map((r: any) => ({
         id: r.id,
@@ -7572,7 +8026,7 @@ app.get("/api/tasks/stats", async (req, res) => {
     }
   } else {
     const store = getCachedData();
-    allTasks = (store.tasks || []).filter((t: any) => t && t.id && !deletedSet.has(t.id)).map(normalizeTaskAssigneesServer);
+    allTasks = (store.tasks || []).filter((t: any) => t && t.id && !deletedSet.has(t.id)).map((t: any) => stripHeavyTaskDataUrisServer(normalizeTaskAssigneesServer(t)));
     allAuditLogs = Array.isArray(store.taskAuditLogs) ? store.taskAuditLogs : [];
   }
 
@@ -7674,13 +8128,14 @@ app.get("/api/tasks/stats", async (req, res) => {
     return b;
   };
 
-  // Seed buckets with hotel maintenance/team users so 0-task technicians remain visible unless filtered out
+  // C2: Seed buckets EXCLUSIVELY from Configuraciones (settings.technicians), never login-only users
+  const configuredKeys = new Set<string>(configuredTechs.map((c) => normalizeExactFullNameServer(c.name)).filter(Boolean));
   if (!scopedNonAdminUser && !filterUserId && !filterTechNorm) {
-    for (const u of allUsers) {
-      if (!u || !u.id) continue;
-      const uName = String(u.displayName || u.name || u.email || 'Usuario').trim();
-      const norm = normalizeExactFullNameServer(uName) || u.id;
-      ensureBucket(norm, String(u.id), uName, String(u.role || 'técnico'));
+    for (const c of configuredTechs) {
+      const norm = normalizeExactFullNameServer(c.name);
+      if (!norm) continue;
+      const matchedUser = allUsers.find((u: any) => u && normalizeExactFullNameServer(u.displayName || u.name) === norm);
+      ensureBucket(norm, String(matchedUser?.id || c.id || norm), c.name, String(matchedUser?.role || c.role || 'técnico'));
     }
   }
 
@@ -7703,33 +8158,35 @@ app.get("/api/tasks/stats", async (req, res) => {
     else if (t.priority === 'media') summary.byPriority.media += 1;
     else if (t.priority === 'baja') summary.byPriority.baja += 1;
 
-    // Resolve assignees for per-person attribution
+    // Resolve assignees for per-person attribution (prioritizing Configuraciones names)
     const assigneeEntries: Array<{ key: string; userId: string; name: string; role: string }> = [];
     const seenPersonKey = new Set<string>();
     const tIds = Array.isArray(t.assignedToIds) ? t.assignedToIds : [];
     const tNames = Array.isArray(t.assignedToNames) ? t.assignedToNames : [];
 
-    for (const uid of tIds) {
-      const matched = allUsers.find((u: any) => u && u.id === uid);
-      const disp = matched ? String(matched.displayName || matched.name || uid).trim() : String(uid);
-      const pKey = normalizeExactFullNameServer(disp) || String(uid);
-      if (!seenPersonKey.has(pKey)) {
-        seenPersonKey.add(pKey);
-        assigneeEntries.push({ key: pKey, userId: String(uid), name: disp, role: String(matched?.role || 'técnico') });
-      }
-    }
     for (const nm of tNames) {
       if (!nm || isGeneralTeamLabelServer(nm)) continue;
       const pKey = normalizeExactFullNameServer(nm);
-      if (!pKey || seenPersonKey.has(pKey)) continue;
+      if (!pKey || pKey === 'alonso supervisor' || seenPersonKey.has(pKey)) continue;
+      const cfgMatch = configuredTechs.find((c) => normalizeExactFullNameServer(c.name) === pKey);
       const matched = allUsers.find((u: any) => u && normalizeExactFullNameServer(u.displayName || u.name) === pKey);
       seenPersonKey.add(pKey);
       assigneeEntries.push({
         key: pKey,
-        userId: String(matched?.id || pKey),
-        name: String(matched?.displayName || nm).trim(),
-        role: String(matched?.role || 'técnico')
+        userId: String(matched?.id || cfgMatch?.id || pKey),
+        name: String(cfgMatch?.name || matched?.displayName || nm).trim(),
+        role: String(matched?.role || cfgMatch?.role || 'técnico')
       });
+    }
+    for (const uid of tIds) {
+      const matched = allUsers.find((u: any) => u && u.id === uid);
+      const disp = matched ? String(matched.displayName || matched.name || uid).trim() : String(uid);
+      const pKey = normalizeExactFullNameServer(disp) || String(uid);
+      if (pKey === 'alonso supervisor' || seenPersonKey.has(pKey)) continue;
+      if (configuredKeys.size === 0 || configuredKeys.has(pKey)) {
+        seenPersonKey.add(pKey);
+        assigneeEntries.push({ key: pKey, userId: String(uid), name: disp, role: String(matched?.role || 'técnico') });
+      }
     }
     if (assigneeEntries.length === 0) {
       assigneeEntries.push({ key: 'todo_el_equipo', userId: 'general', name: 'Todo el equipo (General)', role: 'equipo' });
@@ -7756,7 +8213,7 @@ app.get("/api/tasks/stats", async (req, res) => {
   }
 
   const byPerson = Array.from(personBuckets.values())
-    .filter((b) => b.totalAssigned > 0 || (!filterStatus && !filterPriority && !overdueOnly && !filterUserId && !filterTechNorm && b.key !== 'todo_el_equipo'))
+    .filter((b) => (configuredKeys.size === 0 || configuredKeys.has(b.key) || b.totalAssigned > 0) && (b.totalAssigned > 0 || (!filterStatus && !filterPriority && !overdueOnly && !filterUserId && !filterTechNorm && b.key !== 'todo_el_equipo')))
     .sort((a, b) => b.totalAssigned - a.totalAssigned || b.vencidasTotal - a.vencidasTotal || a.name.localeCompare(b.name));
 
   const enrichedLogs = allAuditLogs
@@ -7873,9 +8330,25 @@ async function executeTaskMutationServer(params: {
     }
 
     if (forcedAction === 'close' || (!wasCompleted && mergedRaw.status === 'completada')) {
+      const notesStr = String(mergedRaw.completionNotes || '').trim();
+      const requiresPhotoOnClose = Boolean(mergedRaw.requirePhoto ?? existing?.requirePhoto);
+      const photosArr = Array.isArray(mergedRaw.completionPhotos) ? mergedRaw.completionPhotos.filter((p: any) => typeof p === 'string' && p.trim()) : [];
+      if (forcedAction === 'close') {
+        if (!notesStr) {
+          throw Object.assign(new Error('Debes ingresar un comentario técnico de cierre.'), { httpStatus: 400 });
+        }
+        if (requiresPhotoOnClose && photosArr.length === 0) {
+          throw Object.assign(new Error('Esta tarea exige adjuntar evidencia fotográfica obligatoria para cerrar.'), { httpStatus: 400 });
+        }
+      }
       mergedRaw.status = 'completada';
       mergedRaw.completedAt = mergedRaw.completedAt || nowIso;
       mergedRaw.completedBy = mergedRaw.completedBy || actorName;
+      mergedRaw.reviewStatus = 'pending_review';
+      delete mergedRaw.reviewedById;
+      delete mergedRaw.reviewedByName;
+      delete mergedRaw.reviewedAt;
+      delete mergedRaw.reviewComment;
     }
 
     if (isReopenRequest) {
@@ -7960,12 +8433,18 @@ async function executeTaskMutationServer(params: {
       const startedAtDate = parseSqlTimestampServer(item.startedAt);
       const closedAtDate = item.status === 'completada' ? parseSqlTimestampServer(item.completedAt) : null;
       const dueDateStr = item.dueDate ? String(item.dueDate).trim() : null;
+      const requirePhotoVal = Boolean(item.requirePhoto);
+      const reviewStatusVal = item.reviewStatus ? String(item.reviewStatus) : null;
+      const reviewedByIdVal = item.reviewedById ? String(item.reviewedById) : null;
+      const reviewedByNameVal = item.reviewedByName ? String(item.reviewedByName) : null;
+      const reviewedAtDate = parseSqlTimestampServer(item.reviewedAt);
+      const reviewCommentVal = item.reviewComment ? String(item.reviewComment) : null;
 
       await client.query(
-        `INSERT INTO tasks (id, data, status, assigned_to_ids, assigned_to_names, started_at, closed_at, due_date, updated_at)
-         VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, CURRENT_TIMESTAMP)
+        `INSERT INTO tasks (id, data, status, assigned_to_ids, assigned_to_names, started_at, closed_at, due_date, require_photo, review_status, reviewed_by_id, reviewed_by_name, reviewed_at, review_comment, updated_at)
+         VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13, $14, CURRENT_TIMESTAMP)
          ON CONFLICT (id)
-         DO UPDATE SET data = EXCLUDED.data, status = EXCLUDED.status, assigned_to_ids = EXCLUDED.assigned_to_ids, assigned_to_names = EXCLUDED.assigned_to_names, started_at = COALESCE(EXCLUDED.started_at, tasks.started_at), closed_at = EXCLUDED.closed_at, due_date = EXCLUDED.due_date, updated_at = CURRENT_TIMESTAMP`,
+         DO UPDATE SET data = EXCLUDED.data, status = EXCLUDED.status, assigned_to_ids = EXCLUDED.assigned_to_ids, assigned_to_names = EXCLUDED.assigned_to_names, started_at = COALESCE(EXCLUDED.started_at, tasks.started_at), closed_at = EXCLUDED.closed_at, due_date = EXCLUDED.due_date, require_photo = EXCLUDED.require_photo, review_status = EXCLUDED.review_status, reviewed_by_id = EXCLUDED.reviewed_by_id, reviewed_by_name = EXCLUDED.reviewed_by_name, reviewed_at = EXCLUDED.reviewed_at, review_comment = EXCLUDED.review_comment, updated_at = CURRENT_TIMESTAMP`,
         [
           id,
           JSON.stringify(item),
@@ -7974,7 +8453,13 @@ async function executeTaskMutationServer(params: {
           JSON.stringify(item.assignedToNames || []),
           startedAtDate,
           closedAtDate,
-          dueDateStr
+          dueDateStr,
+          requirePhotoVal,
+          reviewStatusVal,
+          reviewedByIdVal,
+          reviewedByNameVal,
+          reviewedAtDate,
+          reviewCommentVal
         ]
       );
 
@@ -7992,6 +8477,9 @@ async function executeTaskMutationServer(params: {
       await client.query('COMMIT');
     } catch (txErr: any) {
       await client.query('ROLLBACK').catch(() => {});
+      if (txErr?.httpStatus === 400) {
+        return { ok: false, status: 400, error: txErr.message };
+      }
       console.error(`[PostgreSQL ROLLBACK] Error updating task ${id}:`, txErr?.message || txErr);
       return { ok: false, status: 503, error: "PostgreSQL save failed" };
     } finally {
@@ -8001,7 +8489,11 @@ async function executeTaskMutationServer(params: {
     if (await isIdDeletedInServer(id)) return { ok: false, status: 410, error: "Deleted" };
     const idx = store.tasks.findIndex((t: any) => t && t.id === id);
     const existing = idx >= 0 ? store.tasks[idx] : null;
-    resultData = await applyTaskMutation(existing);
+    try {
+      resultData = await applyTaskMutation(existing);
+    } catch (valErr: any) {
+      return { ok: false, status: valErr?.httpStatus || 400, error: valErr?.message || 'Error de validación en tarea' };
+    }
     if (resultData.auditAction) {
       await insertTaskAuditLogServer({
         taskId: id,
@@ -8218,6 +8710,191 @@ app.post("/api/tasks/:id/postpone", async (req, res) => {
   });
   if (!r.ok) return res.status(r.status).json({ error: r.error });
   res.json({ status: "success", task: r.task });
+});
+
+app.post("/api/tasks/:id/review", async (req, res) => {
+  const { id } = req.params;
+  if (!id) return res.status(400).json({ error: "Task ID is required" });
+
+  const { decision, reviewComment } = req.body || {};
+  const actorId = String(req.body?.userId || req.body?.actorId || req.headers['x-user-id'] || '').trim();
+  const resolvedActor = actorId ? await resolveAuthoritativeUserServer(actorId) : null;
+
+  if (!resolvedActor || !isAdminOrSupervisorServer(resolvedActor)) {
+    return res.status(403).json({
+      error: "Solo Administradores o Supervisores autorizados pueden aprobar o devolver tareas."
+    });
+  }
+
+  if (decision !== 'approved' && decision !== 'rejected') {
+    return res.status(400).json({ error: "decision must be 'approved' or 'rejected'" });
+  }
+
+  const trimmedComment = String(reviewComment || '').trim();
+  if (decision === 'rejected' && !trimmedComment) {
+    return res.status(400).json({ error: "Debes indicar el motivo al devolver la tarea." });
+  }
+
+  const actorName = String(resolvedActor.displayName || resolvedActor.name || req.body?.actorName || 'Supervisor').trim();
+  const nowIso = new Date().toISOString();
+  const clientId = req.headers['x-client-id'] || null;
+  const store = getCachedData();
+  if (!Array.isArray(store.tasks)) store.tasks = [];
+
+  let updatedTask: any = null;
+
+  const buildReviewedTask = (existing: any) => {
+    const next: any = {
+      ...existing,
+      id,
+      reviewStatus: decision,
+      reviewedById: resolvedActor.id,
+      reviewedByName: actorName,
+      reviewedAt: nowIso,
+      reviewComment: trimmedComment || undefined,
+      updatedAt: monotonicUpdatedAt(existing)
+    };
+    if (decision === 'approved') {
+      next.status = 'completada';
+      next.completedAt = existing.completedAt || nowIso;
+    } else {
+      next.status = 'en_progreso';
+      next.reopenedAt = nowIso;
+      next.reopenedBy = actorName;
+      next.startedAt = existing.startedAt || nowIso;
+      delete next.completedAt;
+      delete next.completedBy;
+    }
+    return normalizeTaskAssigneesServer(next);
+  };
+
+  if (pgPool) {
+    const client = await pgPool.connect();
+    try {
+      await client.query('BEGIN');
+      const existingRes = await client.query('SELECT data FROM tasks WHERE id = $1 FOR UPDATE', [id]);
+      const idx = store.tasks.findIndex((t: any) => t && t.id === id);
+      const existing = existingRes.rows[0]?.data || (idx >= 0 ? store.tasks[idx] : null);
+      if (!existing) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: "Task not found" });
+      }
+      updatedTask = buildReviewedTask(existing);
+      const startedAtDate = parseSqlTimestampServer(updatedTask.startedAt);
+      const closedAtDate = updatedTask.status === 'completada' ? parseSqlTimestampServer(updatedTask.completedAt) : null;
+      const dueDateStr = updatedTask.dueDate ? String(updatedTask.dueDate).trim() : null;
+
+      await client.query(
+        `UPDATE tasks
+         SET data = $2::jsonb,
+             status = $3,
+             started_at = COALESCE($4, tasks.started_at),
+             closed_at = $5,
+             due_date = $6,
+             review_status = $7,
+             reviewed_by_id = $8,
+             reviewed_by_name = $9,
+             reviewed_at = $10,
+             review_comment = $11,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1`,
+        [
+          id,
+          JSON.stringify(updatedTask),
+          updatedTask.status,
+          startedAtDate,
+          closedAtDate,
+          dueDateStr,
+          updatedTask.reviewStatus,
+          updatedTask.reviewedById,
+          updatedTask.reviewedByName,
+          parseSqlTimestampServer(updatedTask.reviewedAt),
+          updatedTask.reviewComment || null
+        ]
+      );
+
+      await insertTaskAuditLogServer({
+        taskId: id,
+        userId: resolvedActor.id,
+        userName: actorName,
+        action: decision === 'approved' ? 'aprobada' : 'devuelta',
+        details: {
+          decision,
+          reviewComment: trimmedComment || '',
+          newStatus: updatedTask.status
+        },
+        dbClient: client
+      });
+
+      await client.query('COMMIT');
+    } catch (txErr: any) {
+      await client.query('ROLLBACK').catch(() => {});
+      console.error(`[PostgreSQL ROLLBACK] Error reviewing task ${id}:`, txErr?.message || txErr);
+      return res.status(503).json({ error: "PostgreSQL save failed for task review" });
+    } finally {
+      client.release();
+    }
+  } else {
+    const idx = store.tasks.findIndex((t: any) => t && t.id === id);
+    if (idx < 0) return res.status(404).json({ error: "Task not found" });
+    updatedTask = buildReviewedTask(store.tasks[idx]);
+    await insertTaskAuditLogServer({
+      taskId: id,
+      userId: resolvedActor.id,
+      userName: actorName,
+      action: decision === 'approved' ? 'aprobada' : 'devuelta',
+      details: {
+        decision,
+        reviewComment: trimmedComment || '',
+        newStatus: updatedTask.status
+      }
+    });
+  }
+
+  const idx = store.tasks.findIndex((t: any) => t && t.id === id);
+  if (idx >= 0) store.tasks[idx] = updatedTask;
+  else store.tasks.unshift(updatedTask);
+  scheduleSaveToDisk();
+
+  setImmediate(async () => {
+    try {
+      broadcastSse({ type: 'task_updated', task: updatedTask, clientId, time: Date.now() });
+      broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
+      const targetIds = await resolveTargetUserIdsForTaskServer(updatedTask, resolvedActor.id);
+      const defaultTaskUrl = `/?tab=tareas&taskId=${encodeURIComponent(id)}`;
+      const title = decision === 'approved'
+        ? `✅ Visto Bueno Aprobado: ${updatedTask.title}`
+        : `↩️ Tarea Devuelta: ${updatedTask.title}`;
+      const message = decision === 'approved'
+        ? `${actorName} dio visto bueno a tu tarea.${trimmedComment ? ` Nota: ${trimmedComment}` : ''}`
+        : `${actorName} devolvió la tarea a en progreso: ${trimmedComment}`;
+
+      if (targetIds.length > 0) {
+        await createNotificationsForUsersServer({
+          userIds: targetIds,
+          type: decision === 'approved' ? 'task_approved' : 'task_rejected',
+          title,
+          message,
+          referenceId: id,
+          sseClientId: clientId
+        });
+      }
+      dispatchPushNotificationServer({
+        category: 'tareas',
+        title,
+        body: message,
+        url: sanitizeRelativePushUrlServer(defaultTaskUrl, defaultTaskUrl),
+        tag: `task-review-${id}-${Date.now()}`,
+        targetUserId: updatedTask.assignedToId,
+        excludeUserId: resolvedActor.id,
+        data: updatedTask
+      }).catch(() => {});
+    } catch (bgErr) {
+      console.warn('[Async post-task-review warning]:', bgErr);
+    }
+  });
+
+  return res.json({ status: "success", task: updatedTask });
 });
 
 app.put("/api/tasks/:id", handleUpdateTaskRoute);
@@ -8513,14 +9190,8 @@ app.post("/api/users", async (req, res) => {
 
   const store = getCachedData();
   if (!Array.isArray(store.users)) store.users = [];
-  const idx = store.users.findIndex((u: any) => u.id === item.id || (u.email && item.email && u.email.toLowerCase().trim() === item.email.toLowerCase().trim()));
-  if (idx >= 0) {
-    store.users[idx] = { ...store.users[idx], ...item };
-  } else {
-    store.users.push(item);
-  }
 
-  // Direct SQL execution on PostgreSQL
+  // Direct SQL execution on PostgreSQL BEFORE committing to memory cache
   if (pgPool) {
     try {
       await pgPool.query(
@@ -8541,8 +9212,16 @@ app.post("/api/users", async (req, res) => {
       }
       console.log(`[PostgreSQL] User ${item.id} (${item.displayName}) created/saved in DB.`);
     } catch (pgErr) {
-      console.warn("[PostgreSQL] Error executing INSERT on users table:", (pgErr as any)?.message || pgErr);
+      console.error("[PostgreSQL] Error executing INSERT on users table:", (pgErr as any)?.message || pgErr);
+      return res.status(503).json({ error: "PostgreSQL save failed for user" });
     }
+  }
+
+  const idx = store.users.findIndex((u: any) => u.id === item.id || (u.email && item.email && u.email.toLowerCase().trim() === item.email.toLowerCase().trim()));
+  if (idx >= 0) {
+    store.users[idx] = { ...store.users[idx], ...item };
+  } else {
+    store.users.push(item);
   }
 
   if (item.forceRestore) {
@@ -8565,31 +9244,27 @@ const handleUpdateUserRoute = async (req: express.Request, res: express.Response
   const store = getCachedData();
   if (!Array.isArray(store.users)) store.users = [];
   const existingIdx = store.users.findIndex((u: any) => u.id === id);
+  const existingUser = existingIdx >= 0 ? store.users[existingIdx] : (pgPool ? await pgGet('users', id) : null);
   const nowIso = new Date().toISOString();
 
-  let finalUser: any;
-  if (existingIdx >= 0) {
-    finalUser = {
-      ...store.users[existingIdx],
-      ...updates,
-      id, // Preserve ID
-      updatedAt: nowIso
-    };
-    store.users[existingIdx] = finalUser;
-  } else {
-    finalUser = {
-      ...updates,
-      id,
-      createdAt: updates.createdAt || nowIso,
-      updatedAt: nowIso
-    };
-    store.users.push(finalUser);
-  }
+  const finalUser: any = existingUser
+    ? {
+        ...existingUser,
+        ...updates,
+        id,
+        updatedAt: nowIso
+      }
+    : {
+        ...updates,
+        id,
+        createdAt: updates.createdAt || nowIso,
+        updatedAt: nowIso
+      };
   if (finalUser.notificaciones_activas === undefined) {
     finalUser.notificaciones_activas = finalUser.permissions?.notificaciones_activas !== false;
   }
 
-  // Direct SQL execution on PostgreSQL (UPDATE WHERE id = $1, with UPSERT fallback)
+  // Direct SQL execution on PostgreSQL BEFORE committing to memory cache
   if (pgPool) {
     try {
       const updateResult = await pgPool.query(
@@ -8622,8 +9297,15 @@ const handleUpdateUserRoute = async (req: express.Request, res: express.Response
       }
       console.log(`[PostgreSQL] User ${id} (${finalUser.displayName}) updated in DB successfully.`);
     } catch (pgErr) {
-      console.warn("[PostgreSQL] Error executing UPDATE on users table:", (pgErr as any)?.message || pgErr);
+      console.error("[PostgreSQL] Error executing UPDATE on users table:", (pgErr as any)?.message || pgErr);
+      return res.status(503).json({ error: "PostgreSQL save failed for user update" });
     }
+  }
+
+  if (existingIdx >= 0) {
+    store.users[existingIdx] = finalUser;
+  } else {
+    store.users.push(finalUser);
   }
 
   scheduleSaveToDisk();

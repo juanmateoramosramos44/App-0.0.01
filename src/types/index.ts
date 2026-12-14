@@ -133,6 +133,7 @@ export interface DailyRound {
   anomalies: RoundAnomaly[];
   photos?: string[];
   photoClientIds?: Record<string, string>;
+  deletedPhotoKeys?: string[];
   meterReadings: {
     waterCubicMeters?: number;
     electricKwh?: number;
@@ -200,7 +201,7 @@ export interface DocumentFolder {
   updatedAt?: string;
 }
 
-export type UserRole = 'admin' | 'técnico' | 'housekeeping' | 'ayb' | 'sastra' | 'cocina';
+export type UserRole = 'admin' | 'supervisor' | 'técnico' | 'housekeeping' | 'ayb' | 'sastra' | 'cocina';
 export type UserStatus = 'active' | 'inactive';
 
 export interface UserPermissions {
@@ -418,6 +419,12 @@ export interface MaintenanceTask {
   photos?: string[];
   completionNotes?: string;
   completionPhotos?: string[];
+  requirePhoto?: boolean;
+  reviewStatus?: 'pending_review' | 'approved' | 'rejected' | null;
+  reviewedById?: string;
+  reviewedByName?: string;
+  reviewedAt?: string;
+  reviewComment?: string;
   completedAt?: string;
   completedBy?: string;
   startedAt?: string;
@@ -430,7 +437,7 @@ export interface MaintenanceTask {
 export interface TaskAuditLogEntry {
   id: number | string;
   taskId: string;
-  action: 'creada' | 'iniciada' | 'cerrada' | 'reabierta' | 'fecha_pospuesta' | 'editada' | string;
+  action: 'creada' | 'iniciada' | 'cerrada' | 'reabierta' | 'fecha_pospuesta' | 'editada' | 'aprobada' | 'devuelta' | string;
   userId?: string | null;
   userName?: string | null;
   details?: Record<string, any> | null;

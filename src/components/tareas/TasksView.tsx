@@ -53,7 +53,10 @@ import {
   CalendarClock,
   History,
   RefreshCw,
-  Eye
+  Eye,
+  ShieldCheck,
+  ThumbsUp,
+  Undo2
 } from 'lucide-react';
 import { 
   getLocalDateString, 
@@ -67,6 +70,7 @@ import { downloadTaskPdfReport } from '../../utils/taskPdfReport';
 import {
   normalizeExactFullName,
   isAdminUserRecord,
+  isAdminOrSupervisorUserRecord,
   extractTaskAssigneeNames,
   isTaskAssignedSpecificallyToUser,
   isTaskCreatedByExactUser,
@@ -429,6 +433,7 @@ export const TasksView: React.FC = () => {
     closeTask,
     reopenTask,
     postponeTask,
+    reviewTask,
     uploadFileBinaryToServer,
     toggleTaskChecklistItem,
     currentUser,
@@ -443,6 +448,7 @@ export const TasksView: React.FC = () => {
   const normalizeTechName = normalizeExactFullName;
 
   const isAdmin = Boolean(ctxIsAdmin || isAdminUserRecord(currentUser));
+  const isBossOrSupervisor = Boolean(isAdmin || isAdminOrSupervisorUserRecord(currentUser));
 
   const getTaskAssigneeNames = extractTaskAssigneeNames;
 
@@ -457,13 +463,13 @@ export const TasksView: React.FC = () => {
   );
 
   // Filtrado Estricto de Tareas por Usuario y Rol (cero coincidencias parciales por primer nombre):
-  // - Administrador: visibilidad total de todas las tareas.
+  // - Administrador / Supervisor: visibilidad total de todas las tareas.
   // - Técnico / Usuario: únicamente tareas asignadas por su ID/nombre completo exacto, creadas por él, o generales de equipo.
   const userAllowedTasks = useMemo(() => {
     const all = tasks || [];
-    if (isAdmin) return all;
+    if (isBossOrSupervisor) return all;
     return all.filter((task) => isTaskVisibleToUser(task, currentUser));
-  }, [tasks, isAdmin, currentUser]);
+  }, [tasks, isBossOrSupervisor, currentUser]);
 
   // Personal Técnico del Hotel configurado exclusivamente en Ajustes (Fuente única de verdad)
   const configuredCompanions = useMemo(() => {
@@ -568,6 +574,13 @@ export const TasksView: React.FC = () => {
   const [postponeReason, setPostponeReason] = useState('');
   const [postponeError, setPostponeError] = useState('');
   const [isSavingPostpone, setIsSavingPostpone] = useState(false);
+
+  // Boss / Supervisor "Visto Bueno" review modal
+  const [reviewingTask, setReviewingTask] = useState<MaintenanceTask | null>(null);
+  const [reviewDecision, setReviewDecision] = useState<'approved' | 'rejected'>('approved');
+  const [reviewComment, setReviewComment] = useState('');
+  const [reviewError, setReviewError] = useState('');
+  const [isSavingReview, setIsSavingReview] = useState(false);
 
   // Task detail modal (strictly read-only + PostgreSQL audit logs)
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
@@ -825,6 +838,7 @@ export const TasksView: React.FC = () => {
   const [formChecklist, setFormChecklist] = useState<{ id: string; text: string; completed: boolean }[]>([]);
   const [newChecklistInput, setNewChecklistInput] = useState('');
   const [formPhotos, setFormPhotos] = useState<string[]>([]);
+  const [formRequirePhoto, setFormRequirePhoto] = useState<boolean>(false);
   const [formError, setFormError] = useState('');
 
   // File upload & direct mobile camera input refs
@@ -918,6 +932,7 @@ export const TasksView: React.FC = () => {
     setFormChecklist([]);
     setNewChecklistInput('');
     setFormPhotos([]);
+    setFormRequirePhoto(false);
     setFormError('');
     setIsModalOpen(true);
   };
@@ -937,6 +952,7 @@ export const TasksView: React.FC = () => {
     setFormChecklist(task.checklist ? task.checklist.map(c => ({ ...c })) : []);
     setNewChecklistInput('');
     setFormPhotos(task.photos ? [...task.photos] : []);
+    setFormRequirePhoto(Boolean(task?.requirePhoto));
     setFormError('');
     setIsModalOpen(true);
   };
@@ -1008,6 +1024,7 @@ export const TasksView: React.FC = () => {
       estimatedMinutes: formEstimatedMinutes ? parseInt(formEstimatedMinutes, 10) : undefined,
       checklist: formChecklist,
       photos: persistedFormPhotos,
+      requirePhoto: formRequirePhoto,
       status: (editingTask ? editingTask.status : 'pendiente') as TaskStatus,
       createdById: editingTask ? editingTask.createdById : (currentUser?.id || 'usr-anon'),
       createdByName: editingTask ? editingTask.createdByName : (currentUser?.displayName || currentUser?.email || 'Compañero de Mantenimiento'),
@@ -1044,16 +1061,17 @@ export const TasksView: React.FC = () => {
 
     const trimmedNotes = completionNotes.trim();
     const hasPhotos = completionPhotos.length > 0;
+    const requiresPhoto = Boolean(completingTask.requirePhoto);
 
-    if (!hasPhotos && !trimmedNotes) {
-      const msg = 'Para cerrar la tarea es obligatorio capturar o adjuntar al menos 1 foto de evidencia y escribir el resumen del trabajo realizado.';
+    if (requiresPhoto && !hasPhotos && !trimmedNotes) {
+      const msg = 'Para cerrar esta tarea es obligatorio adjuntar al menos 1 foto de evidencia y escribir el resumen del trabajo realizado.';
       setCompletionError(msg);
       notify(`⚠️ ${msg}`);
       return;
     }
 
-    if (!hasPhotos) {
-      const msg = 'Para cerrar la tarea es obligatorio capturar o adjuntar al menos 1 foto de evidencia del trabajo terminado.';
+    if (requiresPhoto && !hasPhotos) {
+      const msg = 'Esta tarea exige al menos 1 foto de evidencia antes de cerrarla.';
       setCompletionError(msg);
       notify(`📷 ${msg}`);
       return;
@@ -1116,6 +1134,74 @@ export const TasksView: React.FC = () => {
     } finally {
       setIsSavingPostpone(false);
     }
+  };
+
+  const handleOpenReviewModal = (task: MaintenanceTask, decision: 'approved' | 'rejected') => {
+    setReviewingTask(task);
+    setReviewDecision(decision);
+    setReviewComment('');
+    setReviewError('');
+  };
+
+  const handleConfirmReview = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reviewingTask) return;
+    if (reviewDecision === 'rejected' && !reviewComment.trim()) {
+      setReviewError('Debes indicar el motivo por el cual se devuelve la tarea.');
+      return;
+    }
+    setIsSavingReview(true);
+    setReviewError('');
+    try {
+      const result = await reviewTask(reviewingTask.id, {
+        decision: reviewDecision,
+        reviewComment: reviewComment.trim() || undefined
+      });
+      if (result) {
+        setReviewingTask(null);
+      } else {
+        setReviewError('No se pudo guardar el visto bueno en PostgreSQL.');
+      }
+    } finally {
+      setIsSavingReview(false);
+    }
+  };
+
+  const getTaskReviewBadgeInfo = (task?: MaintenanceTask | null) => {
+    if (!task) return null;
+    const st = normalizeStatus(task.status);
+    if (st === 'completed') {
+      if (task.reviewStatus === 'approved') {
+        const revDate = task.reviewedAt ? formatTaskDateTimeReadable(task.reviewedAt) : '';
+        return {
+          status: 'approved' as const,
+          label: `Revisada y aprobada${task.reviewedByName ? ` por ${task.reviewedByName}` : ''}${revDate ? ` • ${revDate}` : ''}`,
+          shortLabel: 'Visto bueno ✓',
+          comment: task.reviewComment || '',
+          badgeClass: 'bg-emerald-100 text-emerald-900 border-emerald-300',
+          bannerClass: 'bg-emerald-50 border-emerald-200 text-emerald-900'
+        };
+      }
+      return {
+        status: 'pending_review' as const,
+        label: 'Pendiente de visto bueno',
+        shortLabel: 'Pendiente Visto Bueno',
+        comment: '',
+        badgeClass: 'bg-amber-100 text-amber-900 border-amber-300',
+        bannerClass: 'bg-amber-50 border-amber-200 text-amber-900'
+      };
+    }
+    if (task.reviewStatus === 'rejected') {
+      return {
+        status: 'rejected' as const,
+        label: `Devuelta por ${task.reviewedByName || 'Supervisor'}${task.reviewComment ? `: ${task.reviewComment}` : ''}`,
+        shortLabel: 'Devuelta',
+        comment: task.reviewComment || '',
+        badgeClass: 'bg-rose-100 text-rose-900 border-rose-300',
+        bannerClass: 'bg-rose-50 border-rose-200 text-rose-900'
+      };
+    }
+    return null;
   };
 
   const formatCommentTimestamp = (isoOrDateStr?: string) => {
@@ -1718,12 +1804,7 @@ export const TasksView: React.FC = () => {
                   className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
                 >
                   <option value="all">Todas las personas</option>
-                  {Array.from(
-                    new Set([
-                      ...configuredCompanions,
-                      ...(statsData?.byPerson || []).map((p) => p.name).filter((n) => n && n !== 'Todo el equipo (General)')
-                    ])
-                  ).map((personName) => (
+                  {configuredCompanions.map((personName) => (
                     <option key={personName} value={personName}>
                       {personName}
                     </option>
@@ -2298,6 +2379,49 @@ export const TasksView: React.FC = () => {
                       </button>
                     )}
 
+                    {(() => {
+                      const revInfo = getTaskReviewBadgeInfo(task);
+                      if (!revInfo) return null;
+                      return (
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-bold rounded-lg border ${revInfo.badgeClass}`}
+                          title={revInfo.label}
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate max-w-[200px]">{revInfo.shortLabel}</span>
+                        </span>
+                      );
+                    })()}
+
+                    {normStatus === 'completed' && isBossOrSupervisor && task.reviewStatus !== 'approved' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOpenReviewModal(task, 'approved');
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap"
+                          title="Dar visto bueno y aprobar tarea"
+                        >
+                          <ThumbsUp className="w-3 h-3" />
+                          <span>Visto Bueno</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOpenReviewModal(task, 'rejected');
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap"
+                          title="No se realizó / Devolver a En Progreso"
+                        >
+                          <Undo2 className="w-3 h-3" />
+                          <span>Devolver</span>
+                        </button>
+                      </>
+                    )}
+
                     {normStatus === 'completed' && (
                       <button
                         type="button"
@@ -2641,6 +2765,25 @@ export const TasksView: React.FC = () => {
                       </p>
                     </div>
                   )}
+
+                  {/* Visto Bueno / Review Banner */}
+                  {(() => {
+                    const revInfo = getTaskReviewBadgeInfo(task);
+                    if (!revInfo) return null;
+                    return (
+                      <div className={`p-2.5 rounded-xl border text-xs ${revInfo.bannerClass}`}>
+                        <div className="font-bold flex items-center gap-1.5">
+                          <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                          <span>{revInfo.label}</span>
+                        </div>
+                        {revInfo.status === 'approved' && revInfo.comment && (
+                          <p className="mt-1 text-[11px] opacity-90 whitespace-pre-line">
+                            Observación: {revInfo.comment}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Card Footer: Action Buttons */}
@@ -2771,6 +2914,34 @@ export const TasksView: React.FC = () => {
                           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                           <span>100% OK</span>
                         </span>
+                        {isBossOrSupervisor && task.reviewStatus !== 'approved' && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleOpenReviewModal(task, 'approved');
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0"
+                              title="Dar visto bueno / Aprobar"
+                            >
+                              <ThumbsUp className="w-3 h-3 shrink-0" />
+                              <span>Visto Bueno</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleOpenReviewModal(task, 'rejected');
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0"
+                              title="No se realizó / Devolver"
+                            >
+                              <Undo2 className="w-3 h-3 shrink-0" />
+                              <span>Devolver</span>
+                            </button>
+                          </>
+                        )}
                         <button
                           type="button"
                           onClick={(e) => {
@@ -3374,6 +3545,36 @@ export const TasksView: React.FC = () => {
                 )}
               </div>
 
+              {/* Opción de fotografía al cerrar (por defecto desactivada) */}
+              <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                    <Camera className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span>Foto obligatoria al cerrar</span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    {formRequirePhoto
+                      ? 'Activado: exigirá al menos 1 foto de evidencia para poder cerrar la tarea.'
+                      : 'Desactivado (predeterminado): la tarea se podrá cerrar con comentario sin foto obligatoria.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={formRequirePhoto}
+                  onClick={() => setFormRequirePhoto((prev) => !prev)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
+                    formRequirePhoto ? 'bg-emerald-600' : 'bg-slate-300'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                      formRequirePhoto ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
               {/* Form Buttons */}
               <div className="pt-4 border-t border-slate-100 flex items-center justify-end gap-2.5 flex-wrap shrink-0">
                 <button
@@ -3426,15 +3627,20 @@ export const TasksView: React.FC = () => {
                 <div>Área: {completingTask.area}</div>
               </div>
 
-              {/* Requisitos obligatorios para cerrar */}
+              {/* Requisitos para cerrar */}
               <div className="flex flex-wrap items-center gap-2 text-xs">
                 <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-bold border ${
                   completionPhotos.length > 0
                     ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
-                    : 'bg-amber-50 text-amber-900 border-amber-300'
+                    : completingTask.requirePhoto
+                      ? 'bg-amber-50 text-amber-900 border-amber-300'
+                      : 'bg-slate-50 text-slate-600 border-slate-200'
                 }`}>
                   {completionPhotos.length > 0 ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> : <Camera className="w-3.5 h-3.5 text-amber-600" />}
-                  <span>Foto de evidencia ({completionPhotos.length}) {completionPhotos.length > 0 ? '✓' : '• Obligatoria'}</span>
+                  <span>
+                    Foto de evidencia ({completionPhotos.length}){' '}
+                    {completionPhotos.length > 0 ? '✓' : (completingTask.requirePhoto ? '• Obligatoria' : '• Opcional')}
+                  </span>
                 </span>
                 <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-bold border ${
                   completionNotes.trim().length > 0
@@ -3478,7 +3684,12 @@ export const TasksView: React.FC = () => {
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <label className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
                     <Camera className="w-4 h-4 text-slate-500" />
-                    <span>Fotos de Evidencia Final ({completionPhotos.length}) <span className="text-rose-600">*</span></span>
+                    <span>
+                      Fotos de Evidencia Final ({completionPhotos.length}){' '}
+                      {completingTask.requirePhoto
+                        ? <span className="text-rose-600">*</span>
+                        : <span className="text-[11px] font-medium text-slate-400 normal-case">(Opcional)</span>}
+                    </span>
                   </label>
                 </div>
 
@@ -3539,17 +3750,19 @@ export const TasksView: React.FC = () => {
                   <div
                     onClick={() => completionCameraInputRef.current?.click()}
                     className={`border-2 border-dashed rounded-xl p-4 text-center cursor-pointer transition-colors ${
-                      completionError && completionPhotos.length === 0
+                      completionError && completingTask.requirePhoto && completionPhotos.length === 0
                         ? 'border-rose-400 bg-rose-50/70 hover:bg-rose-50'
                         : 'border-emerald-300 bg-emerald-50/40 hover:bg-emerald-50'
                     }`}
                   >
-                    <Camera className={`w-6 h-6 mx-auto mb-1 ${completionError && completionPhotos.length === 0 ? 'text-rose-600' : 'text-emerald-600'}`} />
+                    <Camera className={`w-6 h-6 mx-auto mb-1 ${completionError && completingTask.requirePhoto && completionPhotos.length === 0 ? 'text-rose-600' : 'text-emerald-600'}`} />
                     <span className="text-xs font-bold text-slate-700 block">
                       Toca aquí para abrir la cámara y capturar la evidencia
                     </span>
                     <span className="text-[11px] text-slate-500">
-                      Se requiere al menos 1 foto para poder cerrar la tarea
+                      {completingTask.requirePhoto
+                        ? 'Se requiere al menos 1 foto para poder cerrar esta tarea'
+                        : 'Opcional: puedes adjuntar fotos o cerrar directamente con tu resumen'}
                     </span>
                   </div>
                 )}
@@ -3570,7 +3783,7 @@ export const TasksView: React.FC = () => {
                   type="button"
                   onClick={handleConfirmComplete}
                   className={`px-6 py-2.5 text-white text-sm font-bold rounded-xl shadow-md transition-all cursor-pointer flex items-center gap-2 ${
-                    completionPhotos.length > 0 && completionNotes.trim().length > 0
+                    completionNotes.trim().length > 0 && (!completingTask.requirePhoto || completionPhotos.length > 0)
                       ? 'bg-emerald-600 hover:bg-emerald-700 active:scale-95'
                       : 'bg-slate-400 hover:bg-slate-500'
                   }`}
@@ -3971,6 +4184,47 @@ export const TasksView: React.FC = () => {
                 </div>
               )}
 
+              {/* Visto Bueno Status & Actions in Detail Modal */}
+              {(() => {
+                const revInfo = getTaskReviewBadgeInfo(activeTask);
+                if (!revInfo) return null;
+                return (
+                  <div className={`p-4 rounded-2xl border space-y-2.5 ${revInfo.bannerClass}`}>
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2 text-xs font-bold">
+                        <ShieldCheck className="w-4 h-4 shrink-0" />
+                        <span>{revInfo.label}</span>
+                      </div>
+                      {isBossOrSupervisor && normalizeStatus(activeTask.status) === 'completed' && activeTask.reviewStatus !== 'approved' && (
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenReviewModal(activeTask, 'approved')}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold cursor-pointer"
+                          >
+                            <ThumbsUp className="w-3.5 h-3.5" />
+                            <span>Dar visto bueno / Aprobar</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenReviewModal(activeTask, 'rejected')}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold cursor-pointer"
+                          >
+                            <Undo2 className="w-3.5 h-3.5" />
+                            <span>No se realizó / Devolver</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    {revInfo.status === 'approved' && revInfo.comment && (
+                      <p className="text-xs whitespace-pre-line bg-white/70 p-2.5 rounded-xl border border-emerald-200/80">
+                        Observación: {revInfo.comment}
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
+
               {/* Read-Only Comments / Progress Notes */}
               <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs space-y-3">
                 <div className="flex items-center justify-between text-xs font-bold text-slate-800">
@@ -4074,6 +4328,11 @@ export const TasksView: React.FC = () => {
                               Cierre: {log.details.completionNotes}
                             </p>
                           )}
+                          {log.details?.reviewComment && (
+                            <p className="text-[11px] text-indigo-800 line-clamp-2">
+                              Revisión: {log.details.reviewComment}
+                            </p>
+                          )}
                         </div>
                         <span className="text-[10px] text-slate-400 whitespace-nowrap shrink-0 tabular-nums">
                           {formatTaskDateTimeReadable(log.createdAt) || log.createdAt}
@@ -4098,6 +4357,96 @@ export const TasksView: React.FC = () => {
                 Cerrar Ventana
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL: VISTO BUENO / DEVOLUCIÓN POR JEFE O SUPERVISOR */}
+      {/* ========================================================================= */}
+      {reviewingTask && (
+        <div className="fixed inset-0 z-[60] bg-slate-900/65 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto animate-fade-in">
+          <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full overflow-hidden border border-slate-200">
+            <div className={`px-5 py-4 text-white flex items-center justify-between ${reviewDecision === 'approved' ? 'bg-emerald-700' : 'bg-rose-700'}`}>
+              <div className="flex items-center gap-2.5">
+                <div className={`p-2 rounded-xl ${reviewDecision === 'approved' ? 'bg-emerald-800' : 'bg-rose-800'}`}>
+                  {reviewDecision === 'approved' ? <ThumbsUp className="w-5 h-5" /> : <Undo2 className="w-5 h-5" />}
+                </div>
+                <div>
+                  <h2 className="text-base font-bold">
+                    {reviewDecision === 'approved' ? 'Dar Visto Bueno / Aprobar' : 'Devolver Tarea (No se realizó)'}
+                  </h2>
+                  <p className="text-[11px] opacity-90 truncate max-w-[240px]">
+                    {reviewingTask.title}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReviewingTask(null)}
+                className="p-1.5 rounded-lg hover:bg-black/15 transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmReview} className="p-5 space-y-4 text-slate-900">
+              {reviewError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold rounded-xl flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{reviewError}</span>
+                </div>
+              )}
+
+              <p className="text-xs text-slate-600">
+                {reviewDecision === 'approved'
+                  ? 'La tarea quedará marcada como revisada y aprobada definitivamente con tu nombre y fecha.'
+                  : 'La tarea regresará a estado "En Progreso", se notificará al técnico asignado y quedará registrado en la auditoría.'}
+              </p>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                  {reviewDecision === 'approved' ? 'Observación (opcional)' : 'Motivo de devolución *'}
+                </label>
+                <textarea
+                  rows={3}
+                  value={reviewComment}
+                  onChange={(e) => {
+                    setReviewComment(e.target.value);
+                    if (reviewError && e.target.value.trim()) setReviewError('');
+                  }}
+                  placeholder={
+                    reviewDecision === 'approved'
+                      ? 'Ej: Trabajo verificado en sitio, conforme.'
+                      : 'Obligatorio: describe qué faltó o qué debe corregirse...'
+                  }
+                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white"
+                  required={reviewDecision === 'rejected'}
+                />
+              </div>
+
+              <div className="pt-2 border-t border-slate-100 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setReviewingTask(null)}
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingReview}
+                  className={`px-5 py-2 text-white text-xs font-bold rounded-xl shadow-sm transition-all cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-60 ${
+                    reviewDecision === 'approved'
+                      ? 'bg-emerald-600 hover:bg-emerald-700'
+                      : 'bg-rose-600 hover:bg-rose-700'
+                  }`}
+                >
+                  {isSavingReview ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : (reviewDecision === 'approved' ? <ThumbsUp className="w-3.5 h-3.5" /> : <Undo2 className="w-3.5 h-3.5" />)}
+                  <span>{reviewDecision === 'approved' ? 'Confirmar Visto Bueno' : 'Devolver a En Progreso'}</span>
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

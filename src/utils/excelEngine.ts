@@ -592,7 +592,10 @@ function parseFlexibleDateToUtcDate(rawVal: string, numFmt?: string): Date | nul
         slashMatch[5] ? Number(slashMatch[5]) : 0,
         slashMatch[6] ? Number(slashMatch[6]) : 0
       ));
-      return isNaN(dt.getTime()) ? null : dt;
+      if (!isNaN(dt.getTime()) && dt.getUTCFullYear() === y && dt.getUTCMonth() === month && dt.getUTCDate() === day) {
+        return dt;
+      }
+      return null;
     }
   }
   const monthTextMatch = /^(\d{1,2})[\s\-\/]([a-zA-Z]{3,})[\s\-\/](\d{2,4})(?:\s+(\d{1,2}):(\d{2}))?$/.exec(trimmed);
@@ -615,7 +618,10 @@ function parseFlexibleDateToUtcDate(rawVal: string, numFmt?: string): Date | nul
         monthTextMatch[5] ? Number(monthTextMatch[5]) : 0,
         0
       ));
-      return isNaN(dt.getTime()) ? null : dt;
+      if (!isNaN(dt.getTime()) && dt.getUTCFullYear() === y && dt.getUTCMonth() === month && dt.getUTCDate() === day) {
+        return dt;
+      }
+      return null;
     }
   }
   return null;
@@ -862,13 +868,248 @@ function parseRfc4180CsvRows(text: string): string[][] {
   return rows;
 }
 
+interface RawDrawingAnchorInfo {
+  buffer: Uint8Array;
+  extension: 'png' | 'jpeg' | 'gif';
+  dataUrl: string;
+  fromCol: number;
+  fromColOffEmu: number;
+  fromRow: number;
+  fromRowOffEmu: number;
+  toCol?: number;
+  toColOffEmu?: number;
+  toRow?: number;
+  toRowOffEmu?: number;
+  extCxEmu?: number;
+  extCyEmu?: number;
+  editAs?: string;
+  naturalWidth?: number;
+  naturalHeight?: number;
+}
+
+function readNaturalImageSize(bytes: Uint8Array, ext: 'png' | 'jpeg' | 'gif'): { width?: number; height?: number } {
+  try {
+    if (ext === 'png' && bytes.length >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50) {
+      const w = (bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19];
+      const h = (bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23];
+      if (w > 0 && h > 0) return { width: w >>> 0, height: h >>> 0 };
+    }
+    if (ext === 'gif' && bytes.length >= 10 && bytes[0] === 0x47 && bytes[1] === 0x49) {
+      const w = bytes[6] | (bytes[7] << 8);
+      const h = bytes[8] | (bytes[9] << 8);
+      if (w > 0 && h > 0) return { width: w, height: h };
+    }
+    if (ext === 'jpeg' && bytes.length > 4) {
+      let i = 2;
+      while (i + 9 < bytes.length) {
+        if (bytes[i] !== 0xff) break;
+        const marker = bytes[i + 1];
+        const segLen = (bytes[i + 2] << 8) | bytes[i + 3];
+        if (segLen < 2) break;
+        if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+          const h = (bytes[i + 5] << 8) | bytes[i + 6];
+          const w = (bytes[i + 7] << 8) | bytes[i + 8];
+          if (w > 0 && h > 0) return { width: w, height: h };
+        }
+        i += 2 + segLen;
+      }
+    }
+  } catch {}
+  return {};
+}
+
+function resolveZipRelativePath(baseDir: string, target: string): string {
+  const cleanTarget = String(target || '').replace(/\\/g, '/');
+  if (cleanTarget.startsWith('/')) return cleanTarget.replace(/^\/+/, '');
+  const parts = (baseDir ? `${baseDir}/${cleanTarget}` : cleanTarget).split('/');
+  const out: string[] = [];
+  for (const seg of parts) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') out.pop();
+    else out.push(seg);
+  }
+  return out.join('/');
+}
+
+function parseXmlTagNumber(block: string, tagName: string): number {
+  const rx = new RegExp(`<(?:[a-z0-9_]+:)?${tagName}\\b[^>]*>\\s*(-?\\d+)\\s*<\\/(?:[a-z0-9_]+:)?${tagName}>`, 'i');
+  const m = rx.exec(block);
+  return m ? Number(m[1]) : 0;
+}
+
+async function extractDrawingImagesFromXlsxBuffer(
+  buffer: ArrayBuffer
+): Promise<Record<number, RawDrawingAnchorInfo[]>> {
+  const bySheetIdx: Record<number, RawDrawingAnchorInfo[]> = {};
+  try {
+    const zip = await JSZip.loadAsync(buffer);
+    const wbXmlFile = zip.file('xl/workbook.xml');
+    const wbRelsFile = zip.file('xl/_rels/workbook.xml.rels');
+    if (!wbXmlFile || !wbRelsFile) return bySheetIdx;
+
+    const wbXml = await wbXmlFile.async('string');
+    const wbRelsXml = await wbRelsFile.async('string');
+
+    const wbRelMap = new Map<string, string>();
+    const relRx = /<Relationship\b([^>]+)\/?>/gi;
+    let relM: RegExpExecArray | null;
+    while ((relM = relRx.exec(wbRelsXml)) !== null) {
+      const attrs = relM[1];
+      const idM = /\bId=["']([^"']+)["']/i.exec(attrs);
+      const tgtM = /\bTarget=["']([^"']+)["']/i.exec(attrs);
+      if (idM && tgtM) {
+        wbRelMap.set(idM[1], resolveZipRelativePath('xl', tgtM[1]));
+      }
+    }
+
+    const sheetPaths: string[] = [];
+    const sheetRx = /<(?:[a-z0-9_]+:)?sheet\b([^>]+)\/?>/gi;
+    let shM: RegExpExecArray | null;
+    while ((shM = sheetRx.exec(wbXml)) !== null) {
+      const attrs = shM[1];
+      const rIdM = /\br:id=["']([^"']+)["']/i.exec(attrs);
+      if (rIdM && wbRelMap.has(rIdM[1])) {
+        sheetPaths.push(wbRelMap.get(rIdM[1])!);
+      }
+    }
+
+    for (let sIdx = 0; sIdx < sheetPaths.length; sIdx++) {
+      const sheetPath = sheetPaths[sIdx];
+      const lastSlash = sheetPath.lastIndexOf('/');
+      const sheetDir = lastSlash >= 0 ? sheetPath.slice(0, lastSlash) : 'xl/worksheets';
+      const sheetFile = lastSlash >= 0 ? sheetPath.slice(lastSlash + 1) : sheetPath;
+      const sheetRelsFile = zip.file(`${sheetDir}/_rels/${sheetFile}.rels`);
+      if (!sheetRelsFile) continue;
+
+      const sheetRelsXml = await sheetRelsFile.async('string');
+      const drawingPaths: string[] = [];
+      let sRelM: RegExpExecArray | null;
+      const sRelRx = /<Relationship\b([^>]+)\/?>/gi;
+      while ((sRelM = sRelRx.exec(sheetRelsXml)) !== null) {
+        const attrs = sRelM[1];
+        const typeM = /\bType=["']([^"']+)["']/i.exec(attrs);
+        const tgtM = /\bTarget=["']([^"']+)["']/i.exec(attrs);
+        if (typeM && tgtM && /\/drawing$/i.test(typeM[1])) {
+          drawingPaths.push(resolveZipRelativePath(sheetDir, tgtM[1]));
+        }
+      }
+      if (drawingPaths.length === 0) continue;
+
+      const sheetAnchors: RawDrawingAnchorInfo[] = [];
+      for (const drawingPath of drawingPaths) {
+        const drawingFile = zip.file(drawingPath);
+        if (!drawingFile) continue;
+        const dSlash = drawingPath.lastIndexOf('/');
+        const dDir = dSlash >= 0 ? drawingPath.slice(0, dSlash) : 'xl/drawings';
+        const dName = dSlash >= 0 ? drawingPath.slice(dSlash + 1) : drawingPath;
+        const dRelsFile = zip.file(`${dDir}/_rels/${dName}.rels`);
+        if (!dRelsFile) continue;
+
+        const dRelsXml = await dRelsFile.async('string');
+        const mediaByRid = new Map<string, string>();
+        let dRelM: RegExpExecArray | null;
+        const dRelRx = /<Relationship\b([^>]+)\/?>/gi;
+        while ((dRelM = dRelRx.exec(dRelsXml)) !== null) {
+          const attrs = dRelM[1];
+          const idM = /\bId=["']([^"']+)["']/i.exec(attrs);
+          const tgtM = /\bTarget=["']([^"']+)["']/i.exec(attrs);
+          if (idM && tgtM) {
+            mediaByRid.set(idM[1], resolveZipRelativePath(dDir, tgtM[1]));
+          }
+        }
+
+        const drawingXml = await drawingFile.async('string');
+        const anchorRx = /<(?:xdr:)?(twoCellAnchor|oneCellAnchor)\b([^>]*)>([\s\S]*?)<\/(?:xdr:)?\1>/gi;
+        let aM: RegExpExecArray | null;
+        while ((aM = anchorRx.exec(drawingXml)) !== null) {
+          const anchorKind = aM[1].toLowerCase();
+          const anchorAttrs = aM[2] || '';
+          const anchorBody = aM[3] || '';
+
+          const blipM = /<a:blip\b[^>]*\br:embed=["']([^"']+)["']/i.exec(anchorBody);
+          if (!blipM) continue;
+          const mediaPath = mediaByRid.get(blipM[1]);
+          if (!mediaPath) continue;
+          const mediaFile = zip.file(mediaPath);
+          if (!mediaFile) continue;
+
+          const extRaw = (mediaPath.split('.').pop() || 'png').toLowerCase();
+          const extension = normalizeImageExt(extRaw);
+          const bytes = await mediaFile.async('uint8array');
+          const dataUrl = toBase64ImageDataUrl(bytes, extension);
+          if (!dataUrl) continue;
+
+          const fromBlock = /<(?:xdr:)?from\b[^>]*>([\s\S]*?)<\/(?:xdr:)?from>/i.exec(anchorBody)?.[1] || '';
+          const toBlock = /<(?:xdr:)?to\b[^>]*>([\s\S]*?)<\/(?:xdr:)?to>/i.exec(anchorBody)?.[1] || '';
+          const extMatch = /<(?:xdr:)?ext\b([^>]+)\/?>/i.exec(anchorBody);
+
+          const fromCol = parseXmlTagNumber(fromBlock, 'col');
+          const fromColOffEmu = parseXmlTagNumber(fromBlock, 'colOff');
+          const fromRow = parseXmlTagNumber(fromBlock, 'row');
+          const fromRowOffEmu = parseXmlTagNumber(fromBlock, 'rowOff');
+
+          const toCol = toBlock ? parseXmlTagNumber(toBlock, 'col') : undefined;
+          const toColOffEmu = toBlock ? parseXmlTagNumber(toBlock, 'colOff') : undefined;
+          const toRow = toBlock ? parseXmlTagNumber(toBlock, 'row') : undefined;
+          const toRowOffEmu = toBlock ? parseXmlTagNumber(toBlock, 'rowOff') : undefined;
+
+          let extCxEmu: number | undefined;
+          let extCyEmu: number | undefined;
+          if (extMatch) {
+            const cxM = /\bcx=["'](\d+)["']/i.exec(extMatch[1]);
+            const cyM = /\bcy=["'](\d+)["']/i.exec(extMatch[1]);
+            if (cxM) extCxEmu = Number(cxM[1]);
+            if (cyM) extCyEmu = Number(cyM[1]);
+          }
+
+          const editAsM = /\beditAs=["']([^"']+)["']/i.exec(anchorAttrs);
+          const natural = readNaturalImageSize(bytes, extension);
+
+          sheetAnchors.push({
+            buffer: bytes,
+            extension,
+            dataUrl,
+            fromCol,
+            fromColOffEmu,
+            fromRow,
+            fromRowOffEmu,
+            ...(anchorKind === 'twocellanchor' && toCol !== undefined ? { toCol, toColOffEmu, toRow, toRowOffEmu } : {}),
+            ...(extCxEmu ? { extCxEmu } : {}),
+            ...(extCyEmu ? { extCyEmu } : {}),
+            ...(editAsM ? { editAs: editAsM[1] } : {}),
+            ...(natural.width ? { naturalWidth: natural.width, naturalHeight: natural.height } : {})
+          });
+        }
+      }
+
+      if (sheetAnchors.length > 0) {
+        bySheetIdx[sIdx] = sheetAnchors;
+      }
+    }
+  } catch {
+    // Non-fatal fallback to ExcelJS getImages()
+  }
+  return bySheetIdx;
+}
+
+function cloneStyleObj<T>(val: T): T {
+  if (val === null || val === undefined || typeof val !== 'object') return val;
+  if (typeof structuredClone === 'function') {
+    try {
+      return structuredClone(val);
+    } catch {}
+  }
+  return JSON.parse(JSON.stringify(val));
+}
+
 function extractSheetSnapshotFromWorksheet(
   ws: ExcelJS.Worksheet,
   workbook: ExcelJS.Workbook,
   wbDate1904: boolean,
   themeColors: string[],
   sheetIndex: number,
-  includeImages: boolean = true
+  includeImages: boolean = true,
+  rawXmlImages?: RawDrawingAnchorInfo[]
 ): UploadedDocumentSheet {
   const actualRows = Math.max(ws.rowCount || 0, 1);
   let maxColCount = Math.max(ws.columnCount || 0, 1);
@@ -895,19 +1136,28 @@ function extractSheetSnapshotFromWorksheet(
 
   const rawWsImages: any[] = typeof (ws as any).getImages === 'function' ? ((ws as any).getImages() || []) : [];
   const imageBoundRowsCols: Array<{ maxRow: number; maxCol: number }> = [];
-  for (const imgRef of rawWsImages) {
-    const rng = imgRef?.range;
-    if (!rng) continue;
-    const tlCol = normalizeAnchorCoord(rng.tl, 'col');
-    const tlRow = normalizeAnchorCoord(rng.tl, 'row');
-    const brCol = rng.br ? normalizeAnchorCoord(rng.br, 'col') : tlCol + 2;
-    const brRow = rng.br ? normalizeAnchorCoord(rng.br, 'row') : tlRow + 4;
-    imageBoundRowsCols.push({
-      maxRow: Math.ceil(Math.max(tlRow, brRow)) + 1,
-      maxCol: Math.ceil(Math.max(tlCol, brCol)) + 1
-    });
-    if (Math.ceil(brCol) + 1 > maxColCount) {
-      maxColCount = Math.ceil(brCol) + 1;
+  if (rawXmlImages && rawXmlImages.length > 0) {
+    for (const xmlImg of rawXmlImages) {
+      const maxR = Math.max(xmlImg.fromRow, xmlImg.toRow ?? xmlImg.fromRow + 3) + 1;
+      const maxC = Math.max(xmlImg.fromCol, xmlImg.toCol ?? xmlImg.fromCol + 2) + 1;
+      imageBoundRowsCols.push({ maxRow: maxR, maxCol: maxC });
+      if (maxC > maxColCount) maxColCount = maxC;
+    }
+  } else {
+    for (const imgRef of rawWsImages) {
+      const rng = imgRef?.range;
+      if (!rng) continue;
+      const tlCol = normalizeAnchorCoord(rng.tl, 'col');
+      const tlRow = normalizeAnchorCoord(rng.tl, 'row');
+      const brCol = rng.br ? normalizeAnchorCoord(rng.br, 'col') : tlCol + 2;
+      const brRow = rng.br ? normalizeAnchorCoord(rng.br, 'row') : tlRow + 4;
+      imageBoundRowsCols.push({
+        maxRow: Math.ceil(Math.max(tlRow, brRow)) + 1,
+        maxCol: Math.ceil(Math.max(tlCol, brCol)) + 1
+      });
+      if (Math.ceil(brCol) + 1 > maxColCount) {
+        maxColCount = Math.ceil(brCol) + 1;
+      }
     }
   }
 
@@ -1137,56 +1387,164 @@ function extractSheetSnapshotFromWorksheet(
 
   const extractedImages: ExcelSheetImage[] = [];
   if (includeImages) {
-    for (let imgIdx = 0; imgIdx < rawWsImages.length; imgIdx++) {
-      const imgRef = rawWsImages[imgIdx];
-      try {
-        const media = workbook.getImage(Number(imgRef.imageId));
-        if (!media || !media.buffer) continue;
-        const extName = normalizeImageExt((media as any).extension);
-        const dataUrl = toBase64ImageDataUrl(media.buffer, extName);
-        if (!dataUrl) continue;
+    if (rawXmlImages && rawXmlImages.length > 0) {
+      for (let imgIdx = 0; imgIdx < rawXmlImages.length; imgIdx++) {
+        const xmlImg = rawXmlImages[imgIdx];
+        try {
+          const fromColStartPx = getColAnchorPx(xmlImg.fromCol, colWidths);
+          const fromRowStartPx = getRowAnchorPx(xmlImg.fromRow, rowHeights);
+          const fromOffXPx = (xmlImg.fromColOffEmu || 0) / 9525;
+          const fromOffYPx = (xmlImg.fromRowOffEmu || 0) / 9525;
+          let left = Math.max(0, Math.round(fromColStartPx + fromOffXPx));
+          let top = Math.max(0, Math.round(fromRowStartPx + fromOffYPx));
 
-        const rng = imgRef.range || {};
-        const tlCol = normalizeAnchorCoord(rng.tl, 'col');
-        const tlRow = normalizeAnchorCoord(rng.tl, 'row');
-        const left = Math.max(0, Math.round(getColAnchorPx(tlCol, colWidths)));
-        const top = Math.max(0, Math.round(getRowAnchorPx(tlRow, rowHeights)));
+          const fromColW = colWidths[xmlImg.fromCol] ?? DEFAULT_SHEET_COL_PX;
+          const fromRowH = rowHeights[xmlImg.fromRow] ?? defaultRowHeightPx;
+          const tlCol = xmlImg.fromCol + Math.min(0.99, Math.max(0, fromOffXPx / Math.max(1, fromColW)));
+          const tlRow = xmlImg.fromRow + Math.min(0.99, Math.max(0, fromOffYPx / Math.max(1, fromRowH)));
 
-        let brCol: number | undefined;
-        let brRow: number | undefined;
-        let width = 160;
-        let height = 80;
+          let brCol: number | undefined;
+          let brRow: number | undefined;
+          let rawBoxW = 160;
+          let rawBoxH = 80;
 
-        if (rng.br) {
-          brCol = normalizeAnchorCoord(rng.br, 'col');
-          brRow = normalizeAnchorCoord(rng.br, 'row');
-          const brLeft = getColAnchorPx(brCol, colWidths);
-          const brTop = getRowAnchorPx(brRow, rowHeights);
-          width = Math.max(20, Math.round(brLeft - left));
-          height = Math.max(20, Math.round(brTop - top));
-        } else if (rng.ext && (rng.ext.width || rng.ext.height)) {
-          const rawW = Number(rng.ext.width || 160);
-          const rawH = Number(rng.ext.height || 80);
-          width = Math.max(20, Math.round(rawW > 5000 ? rawW / 9525 : rawW));
-          height = Math.max(20, Math.round(rawH > 5000 ? rawH / 9525 : rawH));
+          if (typeof xmlImg.toCol === 'number' && typeof xmlImg.toRow === 'number') {
+            const toColStartPx = getColAnchorPx(xmlImg.toCol, colWidths);
+            const toRowStartPx = getRowAnchorPx(xmlImg.toRow, rowHeights);
+            const toOffXPx = (xmlImg.toColOffEmu || 0) / 9525;
+            const toOffYPx = (xmlImg.toRowOffEmu || 0) / 9525;
+            const right = toColStartPx + toOffXPx;
+            const bottom = toRowStartPx + toOffYPx;
+            const toColW = colWidths[xmlImg.toCol] ?? DEFAULT_SHEET_COL_PX;
+            const toRowH = rowHeights[xmlImg.toRow] ?? defaultRowHeightPx;
+            brCol = xmlImg.toCol + Math.min(0.99, Math.max(0, toOffXPx / Math.max(1, toColW)));
+            brRow = xmlImg.toRow + Math.min(0.99, Math.max(0, toOffYPx / Math.max(1, toRowH)));
+            rawBoxW = Math.max(20, Math.round(right - left));
+            rawBoxH = Math.max(20, Math.round(bottom - top));
+          } else if (xmlImg.extCxEmu || xmlImg.extCyEmu) {
+            rawBoxW = Math.max(20, Math.round((xmlImg.extCxEmu || 1524000) / 9525));
+            rawBoxH = Math.max(20, Math.round((xmlImg.extCyEmu || 762000) / 9525));
+          }
+
+          let finalW = rawBoxW;
+          let finalH = rawBoxH;
+
+          // Center proportionally (object-contain) inside an encompassing header merge when image lives inside merged area
+          const anchorEndCol = typeof xmlImg.toCol === 'number' ? xmlImg.toCol : xmlImg.fromCol;
+          const anchorEndRow = typeof xmlImg.toRow === 'number' ? xmlImg.toRow : xmlImg.fromRow;
+          const enclosingMerge = parsedMerges.find(
+            (m) =>
+              xmlImg.fromRow >= m.startRow &&
+              anchorEndRow <= m.endRow &&
+              xmlImg.fromCol >= m.startCol &&
+              anchorEndCol <= m.endCol
+          );
+
+          if (enclosingMerge && xmlImg.naturalWidth && xmlImg.naturalHeight) {
+            const mergeLeft = getColAnchorPx(enclosingMerge.startCol, colWidths);
+            const mergeTop = getRowAnchorPx(enclosingMerge.startRow, rowHeights);
+            const mergeRight = getColAnchorPx(enclosingMerge.endCol + 1, colWidths);
+            const mergeBottom = getRowAnchorPx(enclosingMerge.endRow + 1, rowHeights);
+            const mergeW = Math.max(24, mergeRight - mergeLeft);
+            const mergeH = Math.max(24, mergeBottom - mergeTop);
+
+            const natRatio = xmlImg.naturalWidth / xmlImg.naturalHeight;
+            const maxAllowedW = Math.min(rawBoxW, Math.max(20, mergeW - 8));
+            const maxAllowedH = Math.min(rawBoxH, Math.max(20, mergeH - 6));
+
+            if (maxAllowedW / Math.max(1, maxAllowedH) > natRatio) {
+              finalH = Math.round(maxAllowedH);
+              finalW = Math.max(20, Math.round(finalH * natRatio));
+            } else {
+              finalW = Math.round(maxAllowedW);
+              finalH = Math.max(20, Math.round(finalW / natRatio));
+            }
+
+            left = Math.max(0, Math.round(mergeLeft + (mergeW - finalW) / 2));
+            top = Math.max(0, Math.round(mergeTop + (mergeH - finalH) / 2));
+          } else if (xmlImg.naturalWidth && xmlImg.naturalHeight) {
+            const natRatio = xmlImg.naturalWidth / xmlImg.naturalHeight;
+            if (rawBoxW / Math.max(1, rawBoxH) > natRatio) {
+              finalH = rawBoxH;
+              finalW = Math.max(20, Math.round(finalH * natRatio));
+              left = Math.max(0, Math.round(left + (rawBoxW - finalW) / 2));
+            } else {
+              finalW = rawBoxW;
+              finalH = Math.max(20, Math.round(finalW / natRatio));
+              top = Math.max(0, Math.round(top + (rawBoxH - finalH) / 2));
+            }
+          }
+
+          extractedImages.push({
+            id: `img_${sheetIndex}_${imgIdx}`,
+            src: xmlImg.dataUrl,
+            extension: xmlImg.extension,
+            left,
+            top,
+            width: finalW,
+            height: finalH,
+            tlCol,
+            tlRow,
+            brCol,
+            brRow,
+            editAs: xmlImg.editAs || 'oneCell'
+          });
+        } catch (imgErr) {
+          console.warn('No se pudo calcular anclaje XML de imagen Excel:', imgErr);
         }
+      }
+    } else {
+      for (let imgIdx = 0; imgIdx < rawWsImages.length; imgIdx++) {
+        const imgRef = rawWsImages[imgIdx];
+        try {
+          const media = workbook.getImage(Number(imgRef.imageId));
+          if (!media || !media.buffer) continue;
+          const extName = normalizeImageExt((media as any).extension);
+          const dataUrl = toBase64ImageDataUrl(media.buffer, extName);
+          if (!dataUrl) continue;
 
-        extractedImages.push({
-          id: `img_${sheetIndex}_${imgIdx}_${String(imgRef.imageId)}`,
-          src: dataUrl,
-          extension: extName,
-          left,
-          top,
-          width,
-          height,
-          tlCol,
-          tlRow,
-          brCol,
-          brRow,
-          editAs: rng.editAs ? String(rng.editAs) : undefined
-        });
-      } catch (imgErr) {
-        console.warn('No se pudo extraer una imagen incrustada del Excel:', imgErr);
+          const rng = imgRef.range || {};
+          const tlCol = normalizeAnchorCoord(rng.tl, 'col');
+          const tlRow = normalizeAnchorCoord(rng.tl, 'row');
+          const left = Math.max(0, Math.round(getColAnchorPx(tlCol, colWidths)));
+          const top = Math.max(0, Math.round(getRowAnchorPx(tlRow, rowHeights)));
+
+          let brCol: number | undefined;
+          let brRow: number | undefined;
+          let width = 160;
+          let height = 80;
+
+          if (rng.br) {
+            brCol = normalizeAnchorCoord(rng.br, 'col');
+            brRow = normalizeAnchorCoord(rng.br, 'row');
+            const brLeft = getColAnchorPx(brCol, colWidths);
+            const brTop = getRowAnchorPx(brRow, rowHeights);
+            width = Math.max(20, Math.round(brLeft - left));
+            height = Math.max(20, Math.round(brTop - top));
+          } else if (rng.ext && (rng.ext.width || rng.ext.height)) {
+            const rawW = Number(rng.ext.width || 160);
+            const rawH = Number(rng.ext.height || 80);
+            width = Math.max(20, Math.round(rawW > 5000 ? rawW / 9525 : rawW));
+            height = Math.max(20, Math.round(rawH > 5000 ? rawH / 9525 : rawH));
+          }
+
+          extractedImages.push({
+            id: `img_${sheetIndex}_${imgIdx}_${String(imgRef.imageId)}`,
+            src: dataUrl,
+            extension: extName,
+            left,
+            top,
+            width,
+            height,
+            tlCol,
+            tlRow,
+            brCol,
+            brRow,
+            editAs: rng.editAs ? String(rng.editAs) : undefined
+          });
+        } catch (imgErr) {
+          console.warn('No se pudo extraer una imagen incrustada del Excel:', imgErr);
+        }
       }
     }
   }
@@ -1328,6 +1686,7 @@ export async function parseExcelFileToUploadedDocument(
   }
 
   const themeColors = await extractThemeColorsFromXlsxBuffer(workingBuffer);
+  const rawXmlImagesBySheet = await extractDrawingImagesFromXlsxBuffer(workingBuffer);
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(workingBuffer);
   const wbDate1904 = Boolean((workbook.properties as any)?.date1904);
@@ -1342,7 +1701,15 @@ export async function parseExcelFileToUploadedDocument(
 
   for (let sIdx = 0; sIdx < workbook.worksheets.length; sIdx++) {
     const ws = workbook.worksheets[sIdx];
-    const snap = extractSheetSnapshotFromWorksheet(ws, workbook, wbDate1904, themeColors, sIdx, true);
+    const snap = extractSheetSnapshotFromWorksheet(
+      ws,
+      workbook,
+      wbDate1904,
+      themeColors,
+      sIdx,
+      true,
+      rawXmlImagesBySheet[sIdx]
+    );
     if ((snap.totalColumns || 0) > maxColsGlobal) maxColsGlobal = snap.totalColumns || 0;
     totalRowsGlobal += snap.totalRows || snap.rows.length;
     extractedSheets.push(snap);
@@ -1625,10 +1992,10 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
           const entry: typeof templateColStyle[number] = {};
           if (tplSt.numFmt) entry.numFmt = tplSt.numFmt;
           if (wsTplCell.border && (wsTplCell.border.top || wsTplCell.border.bottom || wsTplCell.border.left || wsTplCell.border.right)) {
-            entry.border = { ...wsTplCell.border };
+            entry.border = cloneStyleObj(wsTplCell.border);
           }
-          if (wsTplCell.alignment) entry.alignment = { ...wsTplCell.alignment };
-          if (wsTplCell.font) entry.font = { ...wsTplCell.font };
+          if (wsTplCell.alignment) entry.alignment = cloneStyleObj(wsTplCell.alignment);
+          if (wsTplCell.font) entry.font = cloneStyleObj(wsTplCell.font);
           templateColStyle[cIdx] = entry;
           break;
         }
@@ -1822,7 +2189,7 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
           (newSt?.fontSize || 0) !== (origSt?.fontSize || 0) ||
           (newSt?.fontFamily || '') !== (origSt?.fontFamily || '');
         if (fontChanged && newSt) {
-          const nextFont: Partial<ExcelJS.Font> = { ...(tplDefault?.font || cell.font || {}) };
+          const nextFont: Partial<ExcelJS.Font> = cloneStyleObj(tplDefault?.font || cell.font || {});
           if ((newSt.fontFamily || '') !== (origSt?.fontFamily || '')) nextFont.name = newSt.fontFamily || 'Calibri';
           if ((newSt.fontSize || 0) !== (origSt?.fontSize || 0) && newSt.fontSize) nextFont.size = newSt.fontSize;
           if (Boolean(newSt.bold) !== Boolean(origSt?.bold)) nextFont.bold = Boolean(newSt.bold);
@@ -1834,7 +2201,7 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
           }
           cell.font = nextFont;
         } else if (tplDefault?.font && rawVal !== null && rawVal !== undefined && rawVal !== '' && !newSt?.textColor && !newSt?.bold && !newSt?.italic && !newSt?.fontSize && !newSt?.fontFamily) {
-          cell.font = { ...tplDefault.font };
+          cell.font = cloneStyleObj(tplDefault.font);
         }
 
         const effectiveNewAlign =
@@ -1846,7 +2213,7 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
           (newSt?.valign || '') !== (origSt?.valign || '') ||
           Boolean(newSt?.wrapText) !== Boolean(origSt?.wrapText);
         if (alignChanged) {
-          const nextAlign: Partial<ExcelJS.Alignment> = { ...(tplDefault?.alignment || cell.alignment || {}) };
+          const nextAlign: Partial<ExcelJS.Alignment> = cloneStyleObj(tplDefault?.alignment || cell.alignment || {});
           if (effectiveNewAlign !== (origSt?.align || '')) {
             nextAlign.horizontal = effectiveNewAlign ? (effectiveNewAlign as ExcelJS.Alignment['horizontal']) : undefined;
           }
@@ -1854,9 +2221,9 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
           if (Boolean(newSt?.wrapText) !== Boolean(origSt?.wrapText)) nextAlign.wrapText = Boolean(newSt?.wrapText);
           cell.alignment = nextAlign;
         } else if (!existedInRaw && newSt && !cell.alignment?.vertical) {
-          cell.alignment = { ...(cell.alignment || {}), vertical: 'middle' };
+          cell.alignment = { ...(cloneStyleObj(cell.alignment || {})), vertical: 'middle' };
         } else if (tplDefault?.alignment && rawVal !== null && rawVal !== undefined && rawVal !== '' && !newSt?.align && !newSt?.valign && !newSt?.wrapText) {
-          cell.alignment = { ...tplDefault.alignment };
+          cell.alignment = cloneStyleObj(tplDefault.alignment);
         }
 
         const topChanged = (newSt?.borderTop || '') !== (origSt?.borderTop || '');
@@ -1865,14 +2232,14 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
         const leftChanged = (newSt?.borderLeft || '') !== (origSt?.borderLeft || '');
         if (topChanged || rightChanged || bottomChanged || leftChanged) {
           cell.border = {
-            ...(tplDefault?.border || cell.border || {}),
+            ...cloneStyleObj(tplDefault?.border || cell.border || {}),
             ...(topChanged ? { top: parseSide(newSt?.borderTop) } : {}),
             ...(rightChanged ? { right: parseSide(newSt?.borderRight) } : {}),
             ...(bottomChanged ? { bottom: parseSide(newSt?.borderBottom) } : {}),
             ...(leftChanged ? { left: parseSide(newSt?.borderLeft) } : {})
           };
         } else if (tplDefault?.border && rawVal !== null && rawVal !== undefined && rawVal !== '' && !newSt?.borderTop && !newSt?.borderRight && !newSt?.borderBottom && !newSt?.borderLeft) {
-          cell.border = { ...tplDefault.border };
+          cell.border = cloneStyleObj(tplDefault.border);
         }
       }
     }
@@ -1904,25 +2271,39 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
         const r2 = m.endRow + rowOffset;
         const c2 = m.endCol + 1;
         const refRange = `${getExcelColLetter(m.startCol)}${r1}:${getExcelColLetter(m.endCol)}${r2}`;
+        const masterCoord = `${m.startRow}-${m.startCol}`;
         const isNewMerge = !existedInRaw || !existingMergesSet.has(refRange);
+        const masterStyleEdited = Boolean(editedStyleCoordsSet?.has(masterCoord));
         if (isNewMerge) {
           try {
             ws.mergeCells(r1, c1, r2, c2);
           } catch {}
-          const masterSt = sheet.cellStyles?.[`${m.startRow}-${m.startCol}`];
-          if (masterSt && (masterSt.borderTop || masterSt.borderRight || masterSt.borderBottom || masterSt.borderLeft)) {
-            const topSide = parseSide(masterSt.borderTop);
-            const rightSide = parseSide(masterSt.borderRight);
-            const bottomSide = parseSide(masterSt.borderBottom);
-            const leftSide = parseSide(masterSt.borderLeft);
-            for (let mr = r1; mr <= r2; mr++) {
-              for (let mc = c1; mc <= c2; mc++) {
-                const mCell = ws.getRow(mr).getCell(mc);
-                const nextBorder: Partial<ExcelJS.Borders> = { ...(mCell.border || {}) };
-                if (mr === r1 && topSide) nextBorder.top = topSide;
-                if (mr === r2 && bottomSide) nextBorder.bottom = bottomSide;
-                if (mc === c1 && leftSide) nextBorder.left = leftSide;
-                if (mc === c2 && rightSide) nextBorder.right = rightSide;
+        }
+        if (isNewMerge || masterStyleEdited) {
+          const masterCell = ws.getRow(r1).getCell(c1);
+          const masterSt = sheet.cellStyles?.[masterCoord];
+          const topSide = masterSt?.borderTop ? parseSide(masterSt.borderTop) : masterCell.border?.top;
+          const rightSide = masterSt?.borderRight ? parseSide(masterSt.borderRight) : masterCell.border?.right;
+          const bottomSide = masterSt?.borderBottom ? parseSide(masterSt.borderBottom) : masterCell.border?.bottom;
+          const leftSide = masterSt?.borderLeft ? parseSide(masterSt.borderLeft) : masterCell.border?.left;
+          const masterFill = masterCell.fill ? cloneStyleObj(masterCell.fill) : undefined;
+          const masterAlign = masterCell.alignment ? cloneStyleObj(masterCell.alignment) : undefined;
+
+          for (let mr = r1; mr <= r2; mr++) {
+            for (let mc = c1; mc <= c2; mc++) {
+              const mCell = ws.getRow(mr).getCell(mc);
+              if (masterFill && (mr !== r1 || mc !== c1)) {
+                mCell.fill = cloneStyleObj(masterFill);
+              }
+              if (masterAlign && (mr !== r1 || mc !== c1)) {
+                mCell.alignment = cloneStyleObj(masterAlign);
+              }
+              if (topSide || rightSide || bottomSide || leftSide) {
+                const nextBorder: Partial<ExcelJS.Borders> = cloneStyleObj(mCell.border || {});
+                if (mr === r1 && topSide) nextBorder.top = cloneStyleObj(topSide);
+                if (mr === r2 && bottomSide) nextBorder.bottom = cloneStyleObj(bottomSide);
+                if (mc === c1 && leftSide) nextBorder.left = cloneStyleObj(leftSide);
+                if (mc === c2 && rightSide) nextBorder.right = cloneStyleObj(rightSide);
                 mCell.border = nextBorder;
               }
             }
