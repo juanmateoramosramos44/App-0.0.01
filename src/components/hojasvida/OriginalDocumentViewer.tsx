@@ -1,8 +1,5 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { Workbook, type WorkbookInstance } from '@fortune-sheet/react';
-import type { Op, Sheet as FortuneSheet } from '@fortune-sheet/core';
-import '@fortune-sheet/react/dist/index.css';
 import { renderAsync as renderDocxAsync } from 'docx-preview';
 import JSZip from 'jszip';
 import DOMPurify from 'dompurify';
@@ -25,16 +22,13 @@ import {
   FolderOpen,
   ChevronRight,
   ChevronDown,
-  ExternalLink,
   Edit3,
-  FolderInput,
   Check,
   FilePlus2,
   Loader2,
   Database,
   AlertCircle,
   X,
-  AlignCenter,
   LayoutGrid,
   List,
   Printer,
@@ -54,9 +48,9 @@ import {
   ArrowDown,
   Save,
   Download,
+  RefreshCw,
   ZoomIn,
   ZoomOut,
-  RotateCcw,
   RotateCw,
   Scan,
   Film,
@@ -67,9 +61,7 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { UploadedDocument, DocumentFolder, UploadedDocumentSheet } from '../../types';
 import {
   openDocumentInComputerExcel,
-  rebuildWorkbookBase64FromDocOffThread,
-  rebuildWorkbookBufferFromDoc,
-  arrayBufferToBase64DataUrl,
+  parseExcelFileToUploadedDocument,
   formatNumberWithExcelNumFmt,
   inferMimeFromFile
 } from '../../utils/excelEngine';
@@ -81,10 +73,7 @@ import {
   invalidateCachedDocumentBinary
 } from '../../utils/documentBinaryCache';
 import { PdfCanvasViewer } from './PdfCanvasViewer';
-import {
-  uploadedDocToFortuneSheets,
-  fortuneSheetsToUploadedSheets
-} from '../../utils/fortuneSheetAdapter';
+import { ReadOnlyExcelViewer } from './ReadOnlyExcelViewer';
 import {
   WindowsViewMode,
   ExplorerSortField,
@@ -132,8 +121,6 @@ const formatFileSize = (bytes?: number): string => {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 };
-
-type SaveBadgeStatus = 'idle' | 'saving' | 'saved' | 'error';
 
 type DocVisualType = 'spreadsheet' | 'pdf' | 'image' | 'svg' | 'word' | 'text' | 'video' | 'audio' | 'other';
 
@@ -187,155 +174,12 @@ const base64ToArrayBufferSafe = (raw: string): ArrayBuffer => {
   return bytes.buffer;
 };
 
-const NON_MUTATING_OP_ROOTS = new Set([
-  'luckysheet_select_save',
-  'luckysheet_selection_range',
-  'luckysheet_alternateformat_save',
-  'visibledatarow',
-  'visibledatacolumn',
-  'ch_width',
-  'rh_height',
-  'scrollLeft',
-  'scrollTop',
-  'zoomRatio',
-  'status',
-  'order',
-  'calcChain',
-  'filter_select'
-]);
-
-const isRealSheetMutationOp = (op: Op): boolean => {
-  if (!op || typeof op !== 'object') return false;
-  if (
-    op.op === 'insertRowCol' ||
-    op.op === 'deleteRowCol' ||
-    op.op === 'addSheet' ||
-    op.op === 'deleteSheet'
-  ) {
-    return true;
-  }
-  const rootKey = op.path && op.path.length > 0 ? String(op.path[0]) : '';
-  if (NON_MUTATING_OP_ROOTS.has(rootKey)) return false;
-  return (
-    rootKey === 'data' ||
-    rootKey === 'celldata' ||
-    rootKey === 'config' ||
-    rootKey === 'images' ||
-    rootKey === 'defaultRowHeight' ||
-    rootKey === 'defaultColWidth' ||
-    rootKey === 'row' ||
-    rootKey === 'column' ||
-    rootKey === 'name' ||
-    rootKey === 'frozen' ||
-    rootKey === 'showGridLines' ||
-    rootKey === 'hyperlink'
-  );
-};
-
-const computeSheetsContentSignature = (sheets?: UploadedDocumentSheet[]): string => {
-  if (!Array.isArray(sheets) || sheets.length === 0) return '[]';
-  try {
-    return JSON.stringify(
-      sheets.map((s) => ({
-        n: s.name,
-        tc: s.tabColor || null,
-        r: s.rows,
-        f: s.cellFormulas || null,
-        st: s.cellStyles || null,
-        dv: s.cellDisplayValues || null,
-        im: s.images ? s.images.map((img) => ({ id: img.id, l: img.left, t: img.top, w: img.width, h: img.height })) : null,
-        m: s.merges || null,
-        cw: s.colWidths || null,
-        rh: s.rowHeights || null,
-        gl: s.showGridLines ?? true,
-        fr: s.frozenRows || 0,
-        fc: s.frozenCols || 0
-      }))
-    );
-  } catch {
-    return String(Date.now());
-  }
-};
-
-const AUTOSAVE_DEBOUNCE_MS = 1500;
-const SCROLL_IDLE_COOLDOWN_MS = 220;
-const SAVED_DISPLAY_DURATION_MS = 2000;
-const AUTO_CENTER_STORAGE_KEY = 'hdv_excel_auto_center';
 const WIN_VIEW_MODE_KEY = 'hdv_win_view_mode';
 const WIN_SORT_FIELD_KEY = 'hdv_win_sort_field';
 const WIN_SORT_DIR_KEY = 'hdv_win_sort_dir';
 const WIN_GROUP_FIELD_KEY = 'hdv_win_group_field';
 const WIN_DETAILS_PANE_KEY = 'hdv_win_details_pane';
 const WIN_PREVIEW_PANE_KEY = 'hdv_win_preview_pane';
-
-// Memoized FortuneSheet wrapper so parent UI/status changes never force grid re-renders during scrolling
-const MemoizedFortuneWorkbook = React.memo<{
-  workbookRef: React.RefObject<WorkbookInstance | null>;
-  sessionKey: string;
-  seedSheets: FortuneSheet[];
-  hooks: { afterUpdateCell?: (row: number, column: number, oldValue: any, newValue: any) => void };
-  onOp: (ops: Op[]) => void;
-  onChange: (sheets: FortuneSheet[]) => void;
-}>(
-  ({ workbookRef, sessionKey, seedSheets, hooks, onOp, onChange }) => (
-    <Workbook
-      ref={workbookRef}
-      key={sessionKey}
-      data={seedSheets}
-      hooks={hooks}
-      onOp={onOp}
-      onChange={onChange}
-      showToolbar
-      showFormulaBar
-      showSheetTabs
-      lang="es"
-    />
-  ),
-  (prev, next) =>
-    prev.sessionKey === next.sessionKey &&
-    prev.seedSheets === next.seedSheets &&
-    prev.hooks === next.hooks &&
-    prev.onOp === next.onOp &&
-    prev.onChange === next.onChange
-);
-
-// Centered header indicator subscribed via ref so typing/autosave never shifts headers or causes screen flicker
-const SaveStatusBadge: React.FC<{
-  subscribe: (fn: (status: SaveBadgeStatus) => void) => () => void;
-  initialStatus: SaveBadgeStatus;
-}> = React.memo(({ subscribe, initialStatus }) => {
-  const [status, setStatus] = useState<SaveBadgeStatus>(initialStatus);
-  useEffect(() => subscribe(setStatus), [subscribe]);
-
-  return (
-    <div
-      className={`pointer-events-none select-none inline-flex items-center justify-center transition-opacity duration-200 ${
-        status === 'idle' ? 'opacity-0' : 'opacity-100'
-      }`}
-      aria-live="polite"
-      aria-hidden={status === 'idle'}
-    >
-      {status === 'saving' ? (
-        <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold text-sky-900 bg-sky-50/95 border border-sky-200 shadow-xs whitespace-nowrap">
-          <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-600" />
-          <span>Guardando cambios...</span>
-        </div>
-      ) : status === 'saved' ? (
-        <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold text-emerald-900 bg-emerald-50/95 border border-emerald-200 shadow-xs whitespace-nowrap">
-          <Check className="w-3.5 h-3.5 text-emerald-600" />
-          <span>Guardado en PostgreSQL</span>
-        </div>
-      ) : status === 'error' ? (
-        <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold text-rose-900 bg-rose-50/95 border border-rose-200 shadow-xs whitespace-nowrap">
-          <AlertCircle className="w-3.5 h-3.5 text-rose-600" />
-          <span>Error al guardar en PostgreSQL</span>
-        </div>
-      ) : (
-        <span className="h-[26px]" />
-      )}
-    </div>
-  );
-});
 
 type PrintPayload =
   | { kind: 'spreadsheet'; title: string; sheets: UploadedDocumentSheet[] }
@@ -372,21 +216,43 @@ const PrintableDocumentOverlay: React.FC<{ payload: PrintPayload | null }> = Rea
               ...rows.map(r => (Array.isArray(r) ? r.length : 0)),
               1
             );
-            const mergeOriginMap = new Map<string, { rowSpan: number; colSpan: number }>();
+            const defaultColPx = Math.max(16, sheet.defaultColWidthPx || 83);
+            const colWidths = Array.from({ length: numCols }, (_, c) => {
+              const w = sheet.colWidths?.[c];
+              return typeof w === 'number' && w > 0 ? Math.max(16, w) : defaultColPx;
+            });
+            const totalTableWidth = colWidths.reduce((sum, w) => sum + w, 0);
+            const cellStyles = sheet.cellStyles || {};
+
+            const mergeOriginMap = new Map<
+              string,
+              { startRow: number; startCol: number; endRow: number; endCol: number; rowSpan: number; colSpan: number }
+            >();
             const coveredSet = new Set<string>();
             for (const m of sheet.merges || []) {
-              const rs = Math.max(1, m.endRow - m.startRow + 1);
-              const cs = Math.max(1, m.endCol - m.startCol + 1);
-              mergeOriginMap.set(`${m.startRow}-${m.startCol}`, { rowSpan: rs, colSpan: cs });
-              for (let r = m.startRow; r <= m.endRow; r++) {
-                for (let c = m.startCol; c <= m.endCol; c++) {
-                  if (r !== m.startRow || c !== m.startCol) {
+              if (m.startRow >= rows.length || m.startCol >= numCols) continue;
+              const sr = Math.max(0, m.startRow);
+              const sc = Math.max(0, m.startCol);
+              const er = Math.min(Math.max(sr, m.endRow), Math.max(0, rows.length - 1));
+              const ec = Math.min(Math.max(sc, m.endCol), Math.max(0, numCols - 1));
+              const rs = Math.max(1, er - sr + 1);
+              const cs = Math.max(1, ec - sc + 1);
+              mergeOriginMap.set(`${sr}-${sc}`, {
+                startRow: sr,
+                startCol: sc,
+                endRow: er,
+                endCol: ec,
+                rowSpan: rs,
+                colSpan: cs
+              });
+              for (let r = sr; r <= er; r++) {
+                for (let c = sc; c <= ec; c++) {
+                  if (r !== sr || c !== sc) {
                     coveredSet.add(`${r}-${c}`);
                   }
                 }
               }
             }
-            const showGrid = sheet.showGridLines !== false;
 
             return (
               <div key={`${sheet.name}-${sIdx}`} className="hdv-print-sheet">
@@ -394,28 +260,33 @@ const PrintableDocumentOverlay: React.FC<{ payload: PrintPayload | null }> = Rea
                   <span>{payload.title} — {sheet.name || `Hoja ${sIdx + 1}`}</span>
                   <span>{rows.length} filas</span>
                 </div>
-                <div style={{ position: 'relative' }}>
+                <div style={{ position: 'relative', width: '100%' }}>
                   {Array.isArray(sheet.images) && sheet.images.length > 0 && (
-                    <div className="mb-2 flex items-center gap-3 flex-wrap">
+                    <div style={{ position: 'relative', height: 0, width: '100%', zIndex: 10 }}>
                       {sheet.images.map((img, iIdx) => (
                         <img
                           key={img.id || iIdx}
                           src={img.src}
                           alt={`Logo ${iIdx + 1}`}
                           draggable={false}
-                          onContextMenu={(e) => e.preventDefault()}
-                          onDragStart={(e) => e.preventDefault()}
-                          className="select-none pointer-events-none"
                           style={{
-                            maxWidth: `${Math.min(260, Math.max(48, img.width || 120))}px`,
-                            maxHeight: `${Math.min(110, Math.max(32, img.height || 60))}px`,
+                            position: 'absolute',
+                            left: `${Math.min(95, Math.max(0, ((Number(img.left) || 0) / Math.max(1, totalTableWidth)) * 100))}%`,
+                            top: `${Math.max(0, Number(img.top) || 0)}px`,
+                            width: `${Math.min(100, Math.max(2, ((Number(img.width) || 120) / Math.max(1, totalTableWidth)) * 100))}%`,
+                            maxHeight: `${Math.max(24, Number(img.height) || 60)}px`,
                             objectFit: 'contain'
                           }}
                         />
                       ))}
                     </div>
                   )}
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10px' }}>
+                  <table style={{ width: '100%', tableLayout: 'fixed', borderCollapse: 'collapse', fontSize: '9pt' }}>
+                    <colgroup>
+                      {colWidths.map((w, cIdx) => (
+                        <col key={cIdx} style={{ width: `${(w / Math.max(1, totalTableWidth)) * 100}%` }} />
+                      ))}
+                    </colgroup>
                     <tbody>
                       {rows.map((row, rIdx) => {
                         const rHeight = sheet.rowHeights?.[rIdx];
@@ -425,7 +296,16 @@ const PrintableDocumentOverlay: React.FC<{ payload: PrintPayload | null }> = Rea
                               const key = `${rIdx}-${cIdx}`;
                               if (coveredSet.has(key)) return null;
                               const merge = mergeOriginMap.get(key);
-                              const st = sheet.cellStyles?.[key];
+                              const baseSt = cellStyles[key];
+                              const st = merge
+                                ? {
+                                    ...(baseSt || {}),
+                                    borderTop: baseSt?.borderTop || cellStyles[`${merge.startRow}-${merge.endCol}`]?.borderTop,
+                                    borderBottom: baseSt?.borderBottom || cellStyles[`${merge.endRow}-${merge.startCol}`]?.borderBottom || cellStyles[`${merge.endRow}-${merge.endCol}`]?.borderBottom,
+                                    borderLeft: baseSt?.borderLeft || cellStyles[`${merge.endRow}-${merge.startCol}`]?.borderLeft,
+                                    borderRight: baseSt?.borderRight || cellStyles[`${merge.startRow}-${merge.endCol}`]?.borderRight || cellStyles[`${merge.endRow}-${merge.endCol}`]?.borderRight
+                                  }
+                                : baseSt;
                               const disp = sheet.cellDisplayValues?.[key];
                               const rawVal = Array.isArray(row) ? row[cIdx] : '';
                               const numFmtDisp =
@@ -438,25 +318,25 @@ const PrintableDocumentOverlay: React.FC<{ payload: PrintPayload | null }> = Rea
                                   : numFmtDisp !== undefined
                                     ? numFmtDisp
                                     : (rawVal !== null && rawVal !== undefined ? String(rawVal) : '');
-                              const colW = sheet.colWidths?.[cIdx];
-                              const defaultBorder = showGrid ? '1px solid #cbd5e1' : 'none';
                               const cellStyle: React.CSSProperties = {
-                                padding: '3px 5px',
+                                padding: '1px 4px',
                                 backgroundColor: st?.bgColor || undefined,
                                 color: st?.textColor || '#0f172a',
                                 fontWeight: st?.bold ? 700 : 400,
                                 fontStyle: st?.italic ? 'italic' : 'normal',
                                 textDecoration: [st?.underline ? 'underline' : '', st?.strike ? 'line-through' : ''].filter(Boolean).join(' ') || undefined,
-                                fontSize: st?.fontSize ? `${Math.max(8, st.fontSize)}px` : '10px',
-                                fontFamily: st?.fontFamily || undefined,
-                                textAlign: st?.align || undefined,
+                                fontSize: st?.fontSize ? `${Math.max(7, st.fontSize)}pt` : '9pt',
+                                lineHeight: 1.15,
+                                fontFamily: st?.fontFamily ? `"${st.fontFamily.replace(/["']/g, '')}", Arial, sans-serif` : undefined,
+                                textAlign: st?.align || (typeof rawVal === 'number' && disp === undefined ? 'right' : 'left'),
                                 verticalAlign: st?.valign || 'middle',
-                                whiteSpace: st?.wrapText ? 'pre-wrap' : 'nowrap',
-                                borderTop: st?.borderTop || defaultBorder,
-                                borderRight: st?.borderRight || defaultBorder,
-                                borderBottom: st?.borderBottom || defaultBorder,
-                                borderLeft: st?.borderLeft || defaultBorder,
-                                width: colW ? `${colW}px` : undefined
+                                whiteSpace: st?.wrapText ? 'pre-wrap' : 'pre',
+                                wordBreak: st?.wrapText ? 'break-word' : undefined,
+                                overflow: st?.wrapText ? 'visible' : 'hidden',
+                                borderTop: st?.borderTop || 'none',
+                                borderRight: st?.borderRight || 'none',
+                                borderBottom: st?.borderBottom || 'none',
+                                borderLeft: st?.borderLeft || 'none'
                               };
                               return (
                                 <td
@@ -542,8 +422,6 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   const {
     notify,
     ensureUploadedDocumentLoaded,
-    flushUploadedDocumentKeepalive,
-    selectedTab,
     currentUser,
     isAdmin,
     canDeleteRecords: ctxCanDeleteRecords
@@ -576,27 +454,11 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   // Drag & Drop state on viewer
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
-  // Optimistic / debounced autosave state for FortuneSheet (explícito en 'idle' al abrir)
   const [draftDoc, setDraftDoc] = useState<UploadedDocument | null>(null);
-  const saveStatusRef = useRef<SaveBadgeStatus>('idle');
-  const saveStatusListenersRef = useRef<Set<(status: SaveBadgeStatus) => void>>(new Set());
-  const subscribeSaveStatus = useCallback((fn: (status: SaveBadgeStatus) => void) => {
-    saveStatusListenersRef.current.add(fn);
-    return () => {
-      saveStatusListenersRef.current.delete(fn);
-    };
-  }, []);
-  const notifySaveStatus = useCallback((next: SaveBadgeStatus) => {
-    if (saveStatusRef.current === next) return;
-    saveStatusRef.current = next;
-    saveStatusListenersRef.current.forEach(fn => {
-      try { fn(next); } catch {}
-    });
-  }, []);
-
   const [isHydratingDoc, setIsHydratingDoc] = useState<boolean>(false);
-  const [workbookSessionKey, setWorkbookSessionKey] = useState<string>('');
-  const [workbookSeedSheets, setWorkbookSeedSheets] = useState<FortuneSheet[]>([]);
+  const [isUpdatingExcelId, setIsUpdatingExcelId] = useState<string | null>(null);
+  const replaceExcelInputRef = useRef<HTMLInputElement | null>(null);
+  const replaceExcelTargetRef = useRef<UploadedDocument | null>(null);
   const [docxHtml, setDocxHtml] = useState<string>('');
   const [docxRenderedOk, setDocxRenderedOk] = useState<boolean>(false);
   const docxBodyRef = useRef<HTMLDivElement>(null);
@@ -827,46 +689,8 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     setIsViewMenuOpen(false);
   }, []);
 
-  // Auto-Centrar texto toggle (persistido por preferencia local)
-  const [autoCenterEnabled, setAutoCenterEnabled] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(AUTO_CENTER_STORAGE_KEY) === 'true';
-    } catch {
-      return false;
-    }
-  });
-  const autoCenterRef = useRef<boolean>(autoCenterEnabled);
-  autoCenterRef.current = autoCenterEnabled;
-
-  const workbookRef = useRef<WorkbookInstance | null>(null);
-  const editorContainerRef = useRef<HTMLDivElement | null>(null);
   const latestDocRef = useRef<UploadedDocument | null>(null);
-  const latestFortuneSheetsRef = useRef<FortuneSheet[] | null>(null);
-  const userEditedStyleCoordsRef = useRef<Record<number, Set<string>>>({});
-  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const idleAutosaveHandleRef = useRef<number | null>(null);
-  const savedResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const bgBinarySyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastScrollAtRef = useRef<number>(0);
-  const saveSeqRef = useRef<number>(0);
-  const editVersionRef = useRef<number>(0);
-  const isDirtyRef = useRef<boolean>(false);
-  const hasUserEditedDocRef = useRef<boolean>(false);
   const isMountedRef = useRef<boolean>(true);
-  const workbookMountedAtRef = useRef<number>(0);
-  const lastSavedStampRef = useRef<string>('');
-  const lastSyncedSignatureRef = useRef<string>('');
-
-  const toggleAutoCenter = useCallback(() => {
-    setAutoCenterEnabled(prev => {
-      const next = !prev;
-      autoCenterRef.current = next;
-      try {
-        localStorage.setItem(AUTO_CENTER_STORAGE_KEY, String(next));
-      } catch {}
-      return next;
-    });
-  }, []);
 
   // Fast folder lookup & recursive tree helpers (infinite nesting depth)
   const folderMap = useMemo(() => {
@@ -1023,359 +847,24 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     return currentFolderDocuments[0];
   }, [currentFolderDocuments, activeDocId]);
 
-  // Persistencia PostgreSQL verificada (metadatos/hojas + binario .xlsx vía multipart FormData sin Base64 inflado)
-  const persistDocSnapshotToDb = useCallback(async (docSnapshot: UploadedDocument, options?: { syncBinaryNow?: boolean }) => {
-    if (!onUpdateDocument || !isMountedRef.current) return;
-    const seq = ++saveSeqRef.current;
-    const capturedEditVersion = editVersionRef.current;
-    if (savedResetTimerRef.current) {
-      clearTimeout(savedResetTimerRef.current);
-      savedResetTimerRef.current = null;
-    }
-    if (bgBinarySyncTimerRef.current) {
-      clearTimeout(bgBinarySyncTimerRef.current);
-      bgBinarySyncTimerRef.current = null;
-    }
-    notifySaveStatus('saving');
-
-    const uploadBinaryForm = async (targetDoc: UploadedDocument): Promise<{ saved: boolean; byte_size: number; updated_at?: string; storedFileId?: string; base64: string }> => {
-      const buf = await rebuildWorkbookBufferFromDoc(targetDoc);
-      if (!buf || buf.byteLength <= 0) {
-        throw new Error('El libro Excel reconstruido resultó vacío (0 bytes)');
-      }
-      const xlsxName = targetDoc.name.toLowerCase().endsWith('.xlsx')
-        ? targetDoc.name
-        : `${targetDoc.name.replace(/\.[a-z0-9]+$/i, '')}.xlsx`;
-      const blob = new Blob([buf], {
-        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-      });
-      const formData = new FormData();
-      formData.append('file', blob, xlsxName);
-      formData.append('name', xlsxName);
-      formData.append('mimeType', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-      const binRes = await fetch(`/api/uploaded-documents/${encodeURIComponent(targetDoc.id)}/binary`, {
-        method: 'POST',
-        body: formData
-      });
-      const binJson = await binRes.json().catch(() => null);
-      if (!binRes.ok || binJson?.saved !== true || !(Number(binJson?.byte_size) > 0)) {
-        throw new Error(binJson?.error || 'PostgreSQL no confirmó el guardado binario (.xlsx)');
-      }
-      return {
-        saved: true,
-        byte_size: Number(binJson.byte_size),
-        updated_at: binJson.updated_at,
-        storedFileId: binJson.storedFileId,
-        base64: arrayBufferToBase64DataUrl(buf)
-      };
-    };
-
-    try {
-      const isSpreadsheet = getDocVisualType(docSnapshot) === 'spreadsheet';
-      const syncBinaryNow = Boolean(options?.syncBinaryNow && isSpreadsheet);
-      const updatedStamp = new Date().toISOString();
-      const docToSave: UploadedDocument = {
-        ...docSnapshot,
-        masterRawBase64: docSnapshot.masterRawBase64 || docSnapshot.rawBase64,
-        sheetsModifiedAfterRaw: isSpreadsheet ? !syncBinaryNow : docSnapshot.sheetsModifiedAfterRaw,
-        updatedAt: updatedStamp
-      };
-      lastSavedStampRef.current = `${docToSave.id}:${updatedStamp}`;
-      lastSyncedSignatureRef.current = computeSheetsContentSignature(docToSave.sheets);
-
-      const tryUpdateOnce = async () => {
-        const updatePromise = Promise.resolve(
-          onUpdateDocument(docToSave, {
-            silent: true,
-            omitRawBase64: isSpreadsheet,
-            skipGlobalSyncBadge: true
-          })
-        );
-        const timeoutPromise = new Promise<boolean>((resolve) => {
-          setTimeout(() => resolve(false), 18000);
-        });
-        return (await Promise.race([updatePromise, timeoutPromise])) === true;
-      };
-
-      let confirmedOk = await tryUpdateOnce();
-      if (!confirmedOk && isMountedRef.current && saveSeqRef.current === seq) {
-        await new Promise((resolve) => setTimeout(resolve, 450));
-        if (isMountedRef.current && saveSeqRef.current === seq) {
-          confirmedOk = await tryUpdateOnce();
-        }
-      }
-
-      if (confirmedOk && syncBinaryNow) {
-        const binResult = await uploadBinaryForm(docToSave);
-        docToSave.sizeBytes = binResult.byte_size;
-        docToSave.sheetsModifiedAfterRaw = false;
-        docToSave.rawBase64 = binResult.base64;
-        if (binResult.storedFileId) docToSave.storedFileId = binResult.storedFileId;
-        if (binResult.updated_at) docToSave.updatedAt = binResult.updated_at;
-        invalidateCachedDocumentBinary(docToSave.id);
-      }
-
-      if (!isMountedRef.current) return;
-      if (latestDocRef.current && latestDocRef.current.id !== docToSave.id) {
-        return;
-      }
-
-      if (confirmedOk) {
-        lastSyncedSignatureRef.current = computeSheetsContentSignature(docToSave.sheets);
-
-        const hasNewerUnflushedEdit = editVersionRef.current !== capturedEditVersion;
-        if (hasNewerUnflushedEdit) {
-          if (!autosaveTimerRef.current && latestDocRef.current && latestDocRef.current.id === docToSave.id) {
-            void persistDocSnapshotToDb(latestDocRef.current);
-          }
-          return;
-        }
-
-        if (saveSeqRef.current === seq) {
-          isDirtyRef.current = false;
-          hasUserEditedDocRef.current = false;
-          latestDocRef.current = docToSave;
-          notifySaveStatus('saved');
-          savedResetTimerRef.current = setTimeout(() => {
-            if (!isMountedRef.current) return;
-            if (saveSeqRef.current === seq && !isDirtyRef.current) {
-              notifySaveStatus('idle');
-            }
-          }, SAVED_DISPLAY_DURATION_MS);
-
-          if (isSpreadsheet && !syncBinaryNow) {
-            const targetId = docToSave.id;
-            const targetSig = lastSyncedSignatureRef.current;
-            bgBinarySyncTimerRef.current = setTimeout(() => {
-              void (async () => {
-                if (!isMountedRef.current || isDirtyRef.current || latestDocRef.current?.id !== targetId) return;
-                if ((Date.now() - lastScrollAtRef.current) < SCROLL_IDLE_COOLDOWN_MS) return;
-                try {
-                  if (computeSheetsContentSignature(latestDocRef.current?.sheets) !== targetSig) return;
-                  const binResult = await uploadBinaryForm(docToSave);
-                  if (!isMountedRef.current || latestDocRef.current?.id !== targetId) return;
-                  invalidateCachedDocumentBinary(targetId);
-                  const syncedMeta: UploadedDocument = {
-                    ...docToSave,
-                    rawBase64: binResult.base64,
-                    sizeBytes: binResult.byte_size,
-                    sheetsModifiedAfterRaw: false,
-                    ...(binResult.storedFileId ? { storedFileId: binResult.storedFileId } : {}),
-                    updatedAt: binResult.updated_at || new Date().toISOString()
-                  };
-                  lastSavedStampRef.current = `${syncedMeta.id}:${syncedMeta.updatedAt}`;
-                  latestDocRef.current = syncedMeta;
-                } catch (bgErr: any) {
-                  console.warn('Error sincronizando binario .xlsx en segundo plano:', bgErr?.message || bgErr);
-                }
-              })();
-            }, 2200);
-          }
-        }
-      } else if (saveSeqRef.current === seq) {
-        notifySaveStatus('error');
-        notify('❌ No se pudo confirmar el guardado en PostgreSQL. Tus cambios locales siguen pendientes.');
-      }
-    } catch (err: any) {
-      console.error('Error guardando cambios en PostgreSQL:', err);
-      if (isMountedRef.current && saveSeqRef.current === seq && latestDocRef.current?.id === docSnapshot.id) {
-        notifySaveStatus('error');
-        notify(`❌ Error al guardar en PostgreSQL: ${err?.message || 'Error de conexión'}`);
-      }
-    }
-  }, [onUpdateDocument, notifySaveStatus, notify]);
-
-  const captureLiveWorkbookSnapshot = useCallback((commitActiveCell: boolean): UploadedDocument | null => {
-    const baseDoc = latestDocRef.current;
-    if (!baseDoc) return null;
-    if (!hasUserEditedDocRef.current && !isDirtyRef.current) {
-      return null;
-    }
-
-    if (commitActiveCell && editorContainerRef.current) {
-      const activeEl = document.activeElement as HTMLElement | null;
-      if (activeEl && editorContainerRef.current.contains(activeEl) && typeof activeEl.blur === 'function') {
-        try {
-          activeEl.blur();
-        } catch {}
-      }
-    }
-
-    if (getDocVisualType(baseDoc) === 'spreadsheet' && workbookRef.current) {
-      try {
-        const liveSheets = workbookRef.current.getAllSheets();
-        if (Array.isArray(liveSheets) && liveSheets.length > 0) {
-          latestFortuneSheetsRef.current = liveSheets;
-          const mappedSheets = fortuneSheetsToUploadedSheets(
-            liveSheets,
-            baseDoc.sheets,
-            userEditedStyleCoordsRef.current
-          );
-          const nextSig = computeSheetsContentSignature(mappedSheets);
-          if (nextSig !== lastSyncedSignatureRef.current) {
-            const snapshotDoc: UploadedDocument = {
-              ...baseDoc,
-              sheets: mappedSheets,
-              masterRawBase64: baseDoc.masterRawBase64 || baseDoc.rawBase64,
-              totalRows: mappedSheets.reduce((acc, s) => acc + (s.rows?.length || 0), 0),
-              totalColumns: Math.max(...mappedSheets.map(s => s.headers?.length || 0), 1),
-              sheetsModifiedAfterRaw: true,
-              updatedAt: new Date().toISOString()
-            };
-            latestDocRef.current = snapshotDoc;
-            isDirtyRef.current = true;
-            return snapshotDoc;
-          } else {
-            isDirtyRef.current = false;
-            hasUserEditedDocRef.current = false;
-            if (saveStatusRef.current === 'saving') {
-              notifySaveStatus('idle');
-            }
-            return null;
-          }
-        }
-      } catch {}
-    }
-
-    return isDirtyRef.current ? baseDoc : null;
-  }, [notifySaveStatus]);
-
-  const flushPendingAutosave = useCallback(async (syncBinaryNow = false): Promise<UploadedDocument | null> => {
-    if (autosaveTimerRef.current) {
-      clearTimeout(autosaveTimerRef.current);
-      autosaveTimerRef.current = null;
-    }
-    if (idleAutosaveHandleRef.current !== null && typeof (window as any).cancelIdleCallback === 'function') {
-      try { (window as any).cancelIdleCallback(idleAutosaveHandleRef.current); } catch {}
-      idleAutosaveHandleRef.current = null;
-    }
-    if (syncBinaryNow && editorContainerRef.current) {
-      const activeEl = document.activeElement as HTMLElement | null;
-      if (activeEl && editorContainerRef.current.contains(activeEl) && typeof activeEl.blur === 'function') {
-        try {
-          activeEl.blur();
-          await new Promise<void>((resolve) => setTimeout(resolve, 60));
-        } catch {}
-      }
-    }
-    const liveSnap = captureLiveWorkbookSnapshot(true);
-    const snap = liveSnap || latestDocRef.current;
-    if (snap && (isDirtyRef.current || (syncBinaryNow && snap.sheetsModifiedAfterRaw)) && onUpdateDocument) {
-      await persistDocSnapshotToDb(snap, { syncBinaryNow });
-      return latestDocRef.current;
-    }
-    return snap;
-  }, [onUpdateDocument, persistDocSnapshotToDb, captureLiveWorkbookSnapshot]);
-
-  const handleCloseViewerModal = useCallback(async () => {
-    if (isDirtyRef.current || autosaveTimerRef.current) {
-      await flushPendingAutosave();
-    }
+  const handleCloseViewerModal = useCallback(() => {
     setIsFullscreen(false);
     setIsViewerModalOpen(false);
-  }, [flushPendingAutosave]);
+  }, []);
 
-  const flushOnLeaveKeepalive = useCallback(() => {
-    if (autosaveTimerRef.current) {
-      clearTimeout(autosaveTimerRef.current);
-      autosaveTimerRef.current = null;
-    }
-    if (idleAutosaveHandleRef.current !== null && typeof (window as any).cancelIdleCallback === 'function') {
-      try { (window as any).cancelIdleCallback(idleAutosaveHandleRef.current); } catch {}
-      idleAutosaveHandleRef.current = null;
-    }
-    const snap = captureLiveWorkbookSnapshot(true);
-    if (snap && isDirtyRef.current) {
-      isDirtyRef.current = false;
-      hasUserEditedDocRef.current = false;
-      flushUploadedDocumentKeepalive(snap, {
-        omitRawBase64: getDocVisualType(snap) === 'spreadsheet'
-      });
-    }
-  }, [captureLiveWorkbookSnapshot, flushUploadedDocumentKeepalive]);
-
-  // Persistencia absoluta al cerrar la app, cambiar de pestaña del navegador, ocultar o desmontar el componente
   useEffect(() => {
     isMountedRef.current = true;
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        flushOnLeaveKeepalive();
-      }
-    };
-    const handlePageExit = () => {
-      flushOnLeaveKeepalive();
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('pagehide', handlePageExit);
-    window.addEventListener('beforeunload', handlePageExit);
-
     return () => {
       isMountedRef.current = false;
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('pagehide', handlePageExit);
-      window.removeEventListener('beforeunload', handlePageExit);
-      if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
-      if (savedResetTimerRef.current) clearTimeout(savedResetTimerRef.current);
-      if (bgBinarySyncTimerRef.current) clearTimeout(bgBinarySyncTimerRef.current);
-      flushOnLeaveKeepalive();
     };
-  }, [flushOnLeaveKeepalive]);
+  }, []);
 
-  // Al cambiar entre módulos (manteniendo montado en DOM): guardar cambios pendientes al salir y recalcular layout al volver
-  useEffect(() => {
-    if (selectedTab !== 'hojas_vida') {
-      if (isDirtyRef.current || autosaveTimerRef.current) {
-        void flushPendingAutosave();
-      }
-    } else {
-      requestAnimationFrame(() => {
-        window.dispatchEvent(new Event('resize'));
-      });
-    }
-  }, [selectedTab, flushPendingAutosave]);
-
-  // Track passive scroll timestamps inside FortuneSheet container so autosave never pauses scrolling
-  useEffect(() => {
-    const el = editorContainerRef.current;
-    if (!el) return;
-    const markScrolling = () => {
-      lastScrollAtRef.current = Date.now();
-    };
-    el.addEventListener('scroll', markScrolling, { passive: true, capture: true });
-    el.addEventListener('wheel', markScrolling, { passive: true, capture: true });
-    return () => {
-      el.removeEventListener('scroll', markScrolling, true);
-      el.removeEventListener('wheel', markScrolling, true);
-    };
-  }, [workbookSessionKey]);
-
-  // Synchronize storeDoc -> FortuneSheet seed ONLY when switching documents, hydrating deferred content, or receiving a true remote change
+  // Synchronize storeDoc -> draftDoc (100% read-only for Excel; hydrates deferred sheets automatically)
   useEffect(() => {
     if (!storeDoc) {
-      if (autosaveTimerRef.current) {
-        clearTimeout(autosaveTimerRef.current);
-        autosaveTimerRef.current = null;
-      }
-      if (savedResetTimerRef.current) {
-        clearTimeout(savedResetTimerRef.current);
-        savedResetTimerRef.current = null;
-      }
-      if (bgBinarySyncTimerRef.current) {
-        clearTimeout(bgBinarySyncTimerRef.current);
-        bgBinarySyncTimerRef.current = null;
-      }
-      isDirtyRef.current = false;
-      hasUserEditedDocRef.current = false;
-      lastSyncedSignatureRef.current = '';
       latestDocRef.current = null;
-      latestFortuneSheetsRef.current = null;
       setDraftDoc(null);
       setIsHydratingDoc(false);
-      setWorkbookSessionKey('');
-      setWorkbookSeedSheets([]);
-      notifySaveStatus('idle');
       return;
     }
 
@@ -1385,7 +874,6 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         if (d.isDeferredPayload) return true;
         return Array.isArray(d.sheets) && d.sheets.some(s => Boolean(s?.isDeferred));
       }
-      // Binary documents (PDF, video, audio, images, Word, text, etc.) stream directly via /api/files/:id/content without Base64 JSON waits
       return !d.id && Boolean(d.hasRawBinary && !d.rawBase64);
     };
 
@@ -1393,25 +881,6 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     const isSwitchingDoc = prevId !== storeDoc.id;
 
     if (isSwitchingDoc) {
-      // Flush any unsaved edits from previous doc before switching cleanly
-      if (prevId && isDirtyRef.current && latestDocRef.current && onUpdateDocument) {
-        if (autosaveTimerRef.current) {
-          clearTimeout(autosaveTimerRef.current);
-          autosaveTimerRef.current = null;
-        }
-        const prevDocToFlush = latestDocRef.current;
-        void onUpdateDocument(
-          { ...prevDocToFlush, updatedAt: new Date().toISOString() },
-          { silent: true, omitRawBase64: getDocVisualType(prevDocToFlush) === 'spreadsheet', skipGlobalSyncBadge: true }
-        );
-      }
-      if (savedResetTimerRef.current) {
-        clearTimeout(savedResetTimerRef.current);
-        savedResetTimerRef.current = null;
-      }
-      isDirtyRef.current = false;
-      hasUserEditedDocRef.current = false;
-      userEditedStyleCoordsRef.current = {};
       setSheetZoom(1);
       if (storeDoc.rawBase64 && storeDoc.id && !getCachedDocumentBinary(storeDoc.id, storeDoc.updatedAt)) {
         try {
@@ -1425,13 +894,8 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       }
       latestDocRef.current = storeDoc;
       setDraftDoc(storeDoc);
-      notifySaveStatus('idle');
 
       if (docNeedsHydration(storeDoc)) {
-        lastSyncedSignatureRef.current = '';
-        latestFortuneSheetsRef.current = null;
-        setWorkbookSeedSheets([]);
-        setWorkbookSessionKey('');
         setIsHydratingDoc(true);
         const targetDocId = storeDoc.id;
         void ensureUploadedDocumentLoaded(targetDocId).finally(() => {
@@ -1443,23 +907,9 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       }
 
       setIsHydratingDoc(false);
-      lastSyncedSignatureRef.current = computeSheetsContentSignature(storeDoc.sheets);
-      if (getDocVisualType(storeDoc) === 'spreadsheet') {
-        const converted = uploadedDocToFortuneSheets(storeDoc);
-        latestFortuneSheetsRef.current = converted;
-        workbookMountedAtRef.current = Date.now();
-        setWorkbookSeedSheets(converted);
-        setWorkbookSessionKey(`${storeDoc.id}-${Date.now()}`);
-      } else {
-        latestFortuneSheetsRef.current = null;
-        workbookMountedAtRef.current = 0;
-        setWorkbookSeedSheets([]);
-        setWorkbookSessionKey(storeDoc.id);
-      }
       return;
     }
 
-    // Hydration finished for currently active document
     if (docNeedsHydration(storeDoc)) {
       if (!isHydratingDoc) {
         setIsHydratingDoc(true);
@@ -1473,31 +923,12 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       return;
     }
 
-    const incomingSig = computeSheetsContentSignature(storeDoc.sheets);
-    const awaitingInitialMount = getDocVisualType(storeDoc) === 'spreadsheet' && !workbookSessionKey;
-    if (awaitingInitialMount) {
-      setIsHydratingDoc(false);
-      lastSyncedSignatureRef.current = incomingSig;
+    setIsHydratingDoc(false);
+    if (storeDoc !== latestDocRef.current) {
       latestDocRef.current = storeDoc;
       setDraftDoc(storeDoc);
-      const converted = uploadedDocToFortuneSheets(storeDoc);
-      latestFortuneSheetsRef.current = converted;
-      workbookMountedAtRef.current = Date.now();
-      setWorkbookSeedSheets(converted);
-      setWorkbookSessionKey(`${storeDoc.id}-${Date.now()}`);
-      return;
     }
-
-    // Same document updated in store: NEVER remount Workbook while actively mounted on the same document (eliminates 100% of editor flicker/scroll jumps)
-    lastSyncedSignatureRef.current = incomingSig;
-    setIsHydratingDoc(false);
-    if (!isDirtyRef.current && storeDoc !== latestDocRef.current) {
-      latestDocRef.current = storeDoc;
-      if (getDocVisualType(storeDoc) !== 'spreadsheet') {
-        setDraftDoc(storeDoc);
-      }
-    }
-  }, [storeDoc, onUpdateDocument, persistDocSnapshotToDb, ensureUploadedDocumentLoaded, isHydratingDoc, workbookSessionKey, notifySaveStatus]);
+  }, [storeDoc, ensureUploadedDocumentLoaded, isHydratingDoc]);
 
   const currentDoc = draftDoc || storeDoc;
   const currentVisualType = useMemo(
@@ -1883,342 +1314,125 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     }
   }, [currentDoc, onUpdateDocument, notify]);
 
-  const recordEditedStyleCoord = useCallback((sheetIdx: number, r: number, c: number) => {
-    if (isNaN(sheetIdx) || sheetIdx < 0 || isNaN(r) || r < 0 || isNaN(c) || c < 0) return;
-    if (!userEditedStyleCoordsRef.current[sheetIdx]) {
-      userEditedStyleCoordsRef.current[sheetIdx] = new Set<string>();
-    }
-    userEditedStyleCoordsRef.current[sheetIdx].add(`${r}-${c}`);
-  }, []);
-
-  const getActiveSheetIndex = useCallback((): number => {
-    const sheets = latestFortuneSheetsRef.current;
-    if (Array.isArray(sheets) && sheets.length > 0) {
-      const activeIdx = sheets.findIndex((s) => Number(s?.status) === 1);
-      if (activeIdx >= 0) return activeIdx;
-    }
-    return 0;
-  }, []);
-
-  // Auto-centrado automático al escribir o pegar texto nuevo cuando el interruptor está activo
-  const applyAutoCenterToCoords = useCallback((coords: Array<{ r: number; c: number }>) => {
-    if (!autoCenterRef.current || !workbookRef.current || coords.length === 0) return;
-    queueMicrotask(() => {
-      const wb = workbookRef.current;
-      if (!wb || !autoCenterRef.current) return;
-      const activeIdx = getActiveSheetIndex();
-      const seen = new Set<string>();
-      for (const { r, c } of coords) {
-        if (isNaN(r) || isNaN(c) || r < 0 || c < 0) continue;
-        const key = `${r}-${c}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        try {
-          const val = wb.getCellValue(r, c, { type: 'v' });
-          const mVal = wb.getCellValue(r, c, { type: 'm' });
-          const fVal = wb.getCellValue(r, c, { type: 'f' });
-          const hasText =
-            (val !== undefined && val !== null && val !== '') ||
-            (mVal !== undefined && mVal !== null && mVal !== '') ||
-            Boolean(fVal);
-          if (!hasText) continue;
-          const currentHt = wb.getCellValue(r, c, { type: 'ht' });
-          if (currentHt !== 0 && String(currentHt) !== '0') {
-            hasUserEditedDocRef.current = true;
-            recordEditedStyleCoord(activeIdx, r, c);
-            wb.setCellFormat(r, c, 'ht', '0');
-          }
-        } catch {}
-      }
-    });
-  }, [getActiveSheetIndex, recordEditedStyleCoord]);
-
-  const handleAfterUpdateCell = useCallback((row: number, column: number, _oldValue: any, newValue: any) => {
-    hasUserEditedDocRef.current = true;
-    if (!autoCenterRef.current || !workbookRef.current) return;
-    const hasText =
-      newValue !== null &&
-      newValue !== undefined &&
-      ((typeof newValue === 'object' &&
-        ((newValue.v !== undefined && newValue.v !== null && newValue.v !== '') ||
-          (newValue.m !== undefined && newValue.m !== null && newValue.m !== '') ||
-          Boolean(newValue.f))) ||
-        (typeof newValue !== 'object' && String(newValue) !== ''));
-    if (!hasText) return;
-    const htVal = typeof newValue === 'object' ? newValue?.ht : undefined;
-    if (htVal !== 0 && String(htVal) !== '0') {
-      try {
-        recordEditedStyleCoord(getActiveSheetIndex(), row, column);
-        workbookRef.current.setCellFormat(row, column, 'ht', '0');
-      } catch {}
-    }
-  }, [getActiveSheetIndex, recordEditedStyleCoord]);
-
-  const workbookHooks = useMemo(
-    () => ({ afterUpdateCell: handleAfterUpdateCell }),
-    [handleAfterUpdateCell]
-  );
-
-  // Filtrar operaciones reales de edición del usuario (ignora montaje inicial, resize, foco y selección)
-  const handleFortuneSheetOp = useCallback((ops: Op[]) => {
-    if (!Array.isArray(ops) || ops.length === 0) return;
-    const withinMountSettle = workbookMountedAtRef.current > 0 && (Date.now() - workbookMountedAtRef.current) < 250;
-    const hasExplicitStructuralOp = ops.some(
-      (op) => op?.op === 'insertRowCol' || op?.op === 'deleteRowCol' || op?.op === 'addSheet' || op?.op === 'deleteSheet'
-    );
-    if (withinMountSettle && !hasExplicitStructuralOp) {
-      return;
-    }
-    if (ops.some(isRealSheetMutationOp)) {
-      hasUserEditedDocRef.current = true;
-    }
-
-    const activeIdx = getActiveSheetIndex();
-    const STYLE_OP_KEYS = new Set(['bg', 'fc', 'bl', 'it', 'un', 'cl', 'fs', 'ff', 'ht', 'vt', 'tb', 'ct']);
-    const hasStyleKeysInCellObj = (cellObj: any): boolean => {
-      if (cellObj === null) return true;
-      if (!cellObj || typeof cellObj !== 'object') return false;
-      for (const k of STYLE_OP_KEYS) {
-        if (k in cellObj) return true;
-      }
-      return false;
-    };
-    const coordsToCenter: Array<{ r: number; c: number }> = [];
-
-    for (const op of ops) {
-      if (!op) continue;
-      if (op.op === 'insertRowCol' || op.op === 'deleteRowCol') {
-        if (!userEditedStyleCoordsRef.current[activeIdx]) {
-          userEditedStyleCoordsRef.current[activeIdx] = new Set<string>();
-        }
-        userEditedStyleCoordsRef.current[activeIdx].add('*');
-        continue;
-      }
-      if (!Array.isArray(op.path) || op.path.length === 0) continue;
-      const rootKey = String(op.path[0]);
-
-      if (rootKey === 'zoomRatio' && typeof (op as any).value === 'number') {
-        const z = Math.min(2, Math.max(0.5, Number(((op as any).value).toFixed(2))));
-        setSheetZoom(z);
-        continue;
-      }
-
-      if (rootKey === 'data' && op.path.length >= 3) {
-        const r = Number(op.path[1]);
-        const c = Number(op.path[2]);
-        const subKey = op.path.length > 3 ? String(op.path[3]) : '';
-        if (!isNaN(r) && !isNaN(c)) {
-          if ((subKey && STYLE_OP_KEYS.has(subKey)) || (op.path.length === 3 && hasStyleKeysInCellObj((op as any).value))) {
-            recordEditedStyleCoord(activeIdx, r, c);
-          }
-          if (autoCenterRef.current && (op.path.length === 3 || subKey === 'v' || subKey === 'm' || subKey === 'ct')) {
-            coordsToCenter.push({ r, c });
-          }
-        }
-      } else if (rootKey === 'data' && op.path.length === 2 && Array.isArray((op as any).value)) {
-        const r = Number(op.path[1]);
-        if (!isNaN(r)) {
-          const rowArr = (op as any).value as any[];
-          for (let c = 0; c < rowArr.length; c++) {
-            const cellObj = rowArr[c];
-            if (hasStyleKeysInCellObj(cellObj)) {
-              recordEditedStyleCoord(activeIdx, r, c);
-            }
-            if (autoCenterRef.current && cellObj !== null && cellObj !== undefined) {
-              coordsToCenter.push({ r, c });
-            }
-          }
-        }
-      } else if (rootKey === 'config' && op.path[1] === 'merge') {
-        const valObj = (op as any).value;
-        const mergeEntries: any[] = [];
-        if (valObj && typeof valObj === 'object') {
-          if (typeof valObj.r === 'number' && typeof valObj.c === 'number') {
-            mergeEntries.push(valObj);
-          } else {
-            Object.values(valObj).forEach((entry) => {
-              if (entry && typeof entry === 'object' && typeof (entry as any).r === 'number' && typeof (entry as any).c === 'number') {
-                mergeEntries.push(entry);
-              }
-            });
-          }
-        }
-        if (op.path.length >= 3 && typeof op.path[2] === 'string' && op.path[2].includes('_')) {
-          const [mrStr, mcStr] = op.path[2].split('_');
-          const mr = Number(mrStr);
-          const mc = Number(mcStr);
-          if (!isNaN(mr) && !isNaN(mc)) {
-            recordEditedStyleCoord(activeIdx, mr, mc);
-          }
-        }
-        for (const mEntry of mergeEntries) {
-          const rs = Math.max(1, Number(mEntry.rs || 1));
-          const cs = Math.max(1, Number(mEntry.cs || 1));
-          for (let rr = mEntry.r; rr < mEntry.r + rs; rr++) {
-            for (let cc = mEntry.c; cc < mEntry.c + cs; cc++) {
-              recordEditedStyleCoord(activeIdx, rr, cc);
-            }
-          }
-        }
-      } else if (rootKey === 'config' && op.path[1] === 'borderInfo') {
-        const valObj = (op as any).value;
-        const borderItems = Array.isArray(valObj) ? valObj : valObj ? [valObj] : [];
-        for (const bItem of borderItems) {
-          if (!bItem || typeof bItem !== 'object') continue;
-          if (bItem.rangeType === 'cell' && bItem.value) {
-            recordEditedStyleCoord(activeIdx, Number(bItem.value.row_index), Number(bItem.value.col_index));
-          } else if (bItem.rangeType === 'range' && Array.isArray(bItem.range)) {
-            for (const rng of bItem.range) {
-              const r0 = rng.row?.[0] ?? 0;
-              const r1 = rng.row?.[1] ?? r0;
-              const c0 = rng.column?.[0] ?? 0;
-              const c1 = rng.column?.[1] ?? c0;
-              for (let rr = r0; rr <= r1; rr++) {
-                for (let cc = c0; cc <= c1; cc++) {
-                  recordEditedStyleCoord(activeIdx, rr, cc);
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
-    if (coordsToCenter.length > 0) {
-      applyAutoCenterToCoords(coordsToCenter);
-    }
-  }, [applyAutoCenterToCoords, getActiveSheetIndex, recordEditedStyleCoord]);
-
   const applySheetZoom = useCallback((nextZoomRaw: number) => {
     const clamped = Math.min(2, Math.max(0.5, Number(nextZoomRaw.toFixed(2))));
     setSheetZoom(clamped);
-    const wb = workbookRef.current;
-    if (wb) {
-      try {
-        const activeSheet = wb.getSheet?.();
-        const ops: Op[] = [{ op: 'replace', path: ['zoomRatio'], value: clamped }];
-        if (activeSheet?.id) {
-          ops.push({ id: activeSheet.id, op: 'replace', path: ['zoomRatio'], value: clamped });
-        }
-        wb.applyOp(ops);
-      } catch {}
-    }
   }, []);
 
-  // Detectar escritura activa dentro de cualquier celda o barra de fórmulas sin provocar re-renders en el padre
-  const handleEditorInputCapture = useCallback(() => {
-    if (!latestDocRef.current) return;
-    hasUserEditedDocRef.current = true;
-    isDirtyRef.current = true;
-    editVersionRef.current += 1;
-    if (savedResetTimerRef.current) {
-      clearTimeout(savedResetTimerRef.current);
-      savedResetTimerRef.current = null;
-    }
-    if (bgBinarySyncTimerRef.current) {
-      clearTimeout(bgBinarySyncTimerRef.current);
-      bgBinarySyncTimerRef.current = null;
-    }
-    notifySaveStatus('saving');
-  }, [notifySaveStatus]);
+  const triggerReplaceExcelPicker = useCallback((targetDoc: UploadedDocument) => {
+    if (!targetDoc?.id) return;
+    replaceExcelTargetRef.current = targetDoc;
+    replaceExcelInputRef.current?.click();
+  }, []);
 
-  // Al perder el foco del editor (onBlur), confirmar la celda activa y guardar inmediatamente en PostgreSQL
-  const handleEditorBlurCapture = useCallback((e: React.FocusEvent<HTMLDivElement>) => {
-    const nextFocused = e.relatedTarget as Node | null;
-    if (nextFocused && e.currentTarget.contains(nextFocused)) {
+  const handleReplaceExcelFile = useCallback(async (targetDoc: UploadedDocument, file: File) => {
+    if (!targetDoc?.id || !file) return;
+    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    if (!['xlsx', 'xls', 'xlsm', 'csv'].includes(ext)) {
+      notify('Selecciona un archivo Excel válido (.xlsx o .xls).');
       return;
     }
-    requestAnimationFrame(() => {
-      if (!isMountedRef.current) return;
-      if (isDirtyRef.current || autosaveTimerRef.current) {
-        void flushPendingAutosave();
-      }
-    });
-  }, [flushPendingAutosave]);
 
-  // Trigger deferred idle autosave without interrupting active scrolling or typing
-  const scheduleDeferredAutosave = useCallback(() => {
-    if (autosaveTimerRef.current) {
-      clearTimeout(autosaveTimerRef.current);
-    }
-    if (idleAutosaveHandleRef.current !== null && typeof (window as any).cancelIdleCallback === 'function') {
-      try { (window as any).cancelIdleCallback(idleAutosaveHandleRef.current); } catch {}
-      idleAutosaveHandleRef.current = null;
-    }
+    setIsUpdatingExcelId(targetDoc.id);
+    try {
+      const uploader = currentUser?.displayName || (isAdmin ? 'Administrador' : targetDoc.uploadedBy || 'Equipo Mantenimiento');
+      const parsedReplacement = await parseExcelFileToUploadedDocument(file, uploader, targetDoc.folderId);
+      const fileMime = file.type || inferMimeFromFile(file.name) || parsedReplacement.mimeType;
 
-    autosaveTimerRef.current = setTimeout(() => {
-      autosaveTimerRef.current = null;
-      if (!isMountedRef.current || !isDirtyRef.current) return;
-      const timeSinceScroll = Date.now() - lastScrollAtRef.current;
-      if (timeSinceScroll < SCROLL_IDLE_COOLDOWN_MS) {
-        scheduleDeferredAutosave();
-        return;
+      const formData = new FormData();
+      formData.append('file', file, file.name);
+      formData.append('name', file.name);
+      formData.append('mimeType', fileMime);
+      formData.append('originalExtension', ext);
+
+      const res = await fetch(`/api/uploaded-documents/${encodeURIComponent(targetDoc.id)}/replace-binary`, {
+        method: 'PUT',
+        body: formData
+      });
+      const payload = await res.json().catch(() => null);
+      if (!res.ok || payload?.saved !== true || !(Number(payload?.byte_size) > 0)) {
+        throw new Error(payload?.error || 'No se pudo reemplazar el archivo Excel en PostgreSQL.');
       }
 
-      const runSave = () => {
-        idleAutosaveHandleRef.current = null;
-        if (!isMountedRef.current || !isDirtyRef.current) return;
-        const snap = captureLiveWorkbookSnapshot(false);
-        if (snap && isDirtyRef.current) {
-          void persistDocSnapshotToDb(snap);
-        } else if (!isDirtyRef.current && saveStatusRef.current === 'saving') {
-          notifySaveStatus('idle');
-        }
+      invalidateCachedDocumentBinary(targetDoc.id);
+      if (targetDoc.storedFileId) {
+        invalidateCachedDocumentBinary(targetDoc.storedFileId);
+      }
+
+      try {
+        const rawBuf = await file.arrayBuffer();
+        setCachedDocumentBinary(
+          targetDoc.id,
+          rawBuf,
+          fileMime,
+          payload.updated_at || new Date().toISOString()
+        );
+      } catch {}
+
+      const updatedAtIso = payload.updated_at || payload.document?.updatedAt || new Date().toISOString();
+      const updatedDoc: UploadedDocument = {
+        ...targetDoc,
+        name: file.name,
+        type: parsedReplacement.type,
+        mimeType: fileMime,
+        originalExtension: ext,
+        sizeBytes: Number(payload.byte_size) || file.size || parsedReplacement.sizeBytes,
+        storedFileId: payload.storedFileId || payload.document?.storedFileId || targetDoc.storedFileId,
+        hasRawBinary: true,
+        isDeferredPayload: false,
+        sheetsModifiedAfterRaw: false,
+        sheets: parsedReplacement.sheets,
+        totalRows: parsedReplacement.totalRows,
+        totalColumns: parsedReplacement.totalColumns,
+        rawBase64: parsedReplacement.rawBase64,
+        masterRawBase64: parsedReplacement.masterRawBase64,
+        uploadedBy: uploader,
+        updatedAt: updatedAtIso
       };
 
-      if (typeof (window as any).requestIdleCallback === 'function') {
-        idleAutosaveHandleRef.current = (window as any).requestIdleCallback(runSave, { timeout: 300 });
-      } else {
-        setTimeout(runSave, 0);
+      if (latestDocRef.current?.id === targetDoc.id) {
+        latestDocRef.current = updatedDoc;
+        setDraftDoc(updatedDoc);
+        setSheetZoom(1);
       }
-    }, AUTOSAVE_DEBOUNCE_MS);
-  }, [captureLiveWorkbookSnapshot, persistDocSnapshotToDb, notifySaveStatus]);
 
-  // FortuneSheet live onChange: Cero conversión/serialización síncrona -> scroll e input ultra fluidos 60fps
-  const handleFortuneSheetChange = useCallback((nextSheets: FortuneSheet[]) => {
-    if (!latestDocRef.current || !Array.isArray(nextSheets) || nextSheets.length === 0) return;
+      if (onUpdateDocument) {
+        await onUpdateDocument(updatedDoc, {
+          silent: true,
+          omitRawBase64: true,
+          skipGlobalSyncBadge: true
+        });
+      }
 
-    latestFortuneSheetsRef.current = nextSheets;
-
-    // Si FortuneSheet disparó onChange sin una operación real de edición del usuario, ignorar completamente
-    if (!hasUserEditedDocRef.current) {
-      return;
+      notify(`✅ "${file.name}" actualizado correctamente.`);
+    } catch (err: any) {
+      console.error('Error actualizando archivo Excel:', err);
+      notify(`❌ ${err?.message || 'Error al actualizar el archivo Excel.'}`);
+    } finally {
+      setIsUpdatingExcelId(null);
+      replaceExcelTargetRef.current = null;
     }
-
-    isDirtyRef.current = true;
-    editVersionRef.current += 1;
-    if (savedResetTimerRef.current) {
-      clearTimeout(savedResetTimerRef.current);
-      savedResetTimerRef.current = null;
-    }
-    if (bgBinarySyncTimerRef.current) {
-      clearTimeout(bgBinarySyncTimerRef.current);
-      bgBinarySyncTimerRef.current = null;
-    }
-    notifySaveStatus('saving');
-    scheduleDeferredAutosave();
-  }, [notifySaveStatus, scheduleDeferredAutosave]);
+  }, [currentUser, isAdmin, onUpdateDocument, notify]);
 
   const handleOpenInComputerExcel = async (doc: UploadedDocument) => {
     try {
       let targetDoc = doc;
       if (latestDocRef.current && latestDocRef.current.id === doc.id) {
-        const flushed = await flushPendingAutosave(true);
-        if (flushed) targetDoc = flushed;
-        else if (getDocVisualType(latestDocRef.current) === 'spreadsheet') {
-          const rebuiltBase64 = await rebuildWorkbookBase64FromDocOffThread(latestDocRef.current);
-          targetDoc = { ...latestDocRef.current, rawBase64: rebuiltBase64, sheetsModifiedAfterRaw: false };
-        }
+        targetDoc = latestDocRef.current;
       }
       const isTargetSpreadsheet = getDocVisualType(targetDoc) === 'spreadsheet';
-      if (isTargetSpreadsheet && !targetDoc.rawBase64 && !targetDoc.masterRawBase64 && (targetDoc.isDeferredPayload || targetDoc.hasRawBinary)) {
+      if (
+        isTargetSpreadsheet &&
+        targetDoc.sheetsModifiedAfterRaw &&
+        (targetDoc.isDeferredPayload || targetDoc.sheets?.some((s) => s?.isDeferred))
+      ) {
         const hydrated = await ensureUploadedDocumentLoaded(targetDoc.id);
         if (hydrated) targetDoc = hydrated;
       }
       await openDocumentInComputerExcel(targetDoc);
     } catch (err) {
       console.error('Error abriendo archivo en computador:', err);
-      notify('No se pudo abrir el archivo en tu computador.');
+      notify('No se pudo descargar el archivo a tu computador.');
     }
   };
 
@@ -2261,11 +1475,11 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     }
 
     if (vType === 'spreadsheet') {
-      const liveSnap = captureLiveWorkbookSnapshot(true) || latestDocRef.current || currentDoc;
+      const targetDoc = latestDocRef.current?.id === currentDoc.id ? latestDocRef.current : currentDoc;
       setPrintPayload({
         kind: 'spreadsheet',
-        title: liveSnap.name,
-        sheets: liveSnap.sheets || []
+        title: targetDoc.name,
+        sheets: targetDoc.sheets || []
       });
       return;
     }
@@ -2299,7 +1513,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         text: structuredPreviewSections.map(s => `${s.title}\n${s.body}`).join('\n\n')
       });
     }
-  }, [currentDoc, previewBlobUrl, inlineDocumentViewUrl, docxHtml, structuredPreviewSections, textPreviewContent, captureLiveWorkbookSnapshot]);
+  }, [currentDoc, previewBlobUrl, inlineDocumentViewUrl, docxHtml, structuredPreviewSections, textPreviewContent]);
 
   useEffect(() => {
     if (!printPayload) return;
@@ -2363,6 +1577,22 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         isDraggingFiles ? 'ring-2 ring-emerald-500 rounded-2xl' : ''
       }`}
     >
+      <input
+        ref={replaceExcelInputRef}
+        type="file"
+        accept=".xlsx,.xls,.xlsm,.csv"
+        className="hidden"
+        onChange={async (e) => {
+          const picked = e.target.files?.[0];
+          e.target.value = '';
+          const targetDoc = replaceExcelTargetRef.current;
+          if (picked && targetDoc) {
+            await handleReplaceExcelFile(targetDoc, picked);
+          } else {
+            replaceExcelTargetRef.current = null;
+          }
+        }}
+      />
       {/* Top Action Header */}
       <div className="bg-white rounded-2xl p-4 border border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
@@ -3011,6 +2241,24 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                           <Download className="w-3 h-3" />
                           {!compact && <span>Descargar</span>}
                         </button>
+                        {getDocVisualType(entry.doc) === 'spreadsheet' && (
+                          <button
+                            type="button"
+                            disabled={isUpdatingExcelId === entry.id}
+                            onClick={() => triggerReplaceExcelPicker(entry.doc)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 text-emerald-800 border border-emerald-200 hover:border-emerald-300 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                            title="Actualizar este archivo Excel desde tu computador"
+                          >
+                            {isUpdatingExcelId === entry.id ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <RefreshCw className="w-3 h-3" />
+                            )}
+                            {!compact && (
+                              <span>{isUpdatingExcelId === entry.id ? 'Actualizando...' : 'Actualizar'}</span>
+                            )}
+                          </button>
+                        )}
                         {!compact && onMoveDocument && folders.length > 0 && (
                           <select
                             value={entry.doc.folderId || ''}
@@ -3374,7 +2622,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                         }}
                         className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer"
                       >
-                        {selectedExplorerEntry.kind === 'folder' ? 'Entrar' : 'Abrir / Editar'}
+                        {selectedExplorerEntry.kind === 'folder' ? 'Entrar' : 'Abrir'}
                       </button>
                     </div>
 
@@ -3765,17 +3013,19 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
             }`}
           >
             {/* Fixed Sticky Viewer Header Bar */}
-            <div className="relative p-3 sm:p-4 border-b border-slate-200 bg-slate-50/95 backdrop-blur-sm flex flex-col xl:grid xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] xl:items-center gap-2.5 shrink-0 sticky top-0 z-20">
+            <div className="relative p-3 sm:p-4 border-b border-slate-200 bg-slate-50/95 backdrop-blur-sm flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5 shrink-0 sticky top-0 z-20">
               <div className="min-w-0 flex items-start sm:items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => { void handleCloseViewerModal(); }}
-                  title="Volver a la carpeta sin perder la posición"
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 text-xs font-bold cursor-pointer shrink-0 transition-colors"
-                >
-                  <ArrowLeft className="w-3.5 h-3.5" />
-                  <span>Volver</span>
-                </button>
+                {currentVisualType !== 'spreadsheet' && (
+                  <button
+                    type="button"
+                    onClick={handleCloseViewerModal}
+                    title="Volver a la carpeta sin perder la posición"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 text-xs font-bold cursor-pointer shrink-0 transition-colors"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>Volver</span>
+                  </button>
+                )}
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <h4 className="text-sm font-bold text-slate-900 truncate max-w-[60vw] sm:max-w-md">{currentDoc.name}</h4>
@@ -3797,7 +3047,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                         <span>•</span>
                         <span>{currentDoc.totalRows || 0} Filas</span>
                         <span>•</span>
-                        <span>Autoguardado activo</span>
+                        <span>Solo lectura</span>
                       </>
                     ) : (
                       <>
@@ -3810,16 +3060,26 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                 </div>
               </div>
 
-              {/* Centered Empty Space Status Pill (zero overlap / zero layout shift) */}
-              <div className="pointer-events-none flex justify-center items-center xl:px-3 min-h-[26px]">
-                <SaveStatusBadge subscribe={subscribeSaveStatus} initialStatus={saveStatusRef.current} />
-              </div>
-
-              {/* Document Controls + Explicit Manual Download Button */}
-              <div className="flex items-center xl:justify-end gap-1.5 sm:gap-2 flex-wrap no-print">
-                {currentVisualType === 'spreadsheet' && (
+              {/* Minimalist 5-Control Header Bar for Excel vs Universal Controls for Other File Types */}
+              <div className="flex items-center lg:justify-end gap-1.5 sm:gap-2 flex-wrap no-print">
+                {currentVisualType === 'spreadsheet' ? (
                   <>
-                    <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white overflow-hidden shrink-0" title="Zoom de la hoja de cálculo (50% a 200%)">
+                    {/* 1. Imprimir */}
+                    <button
+                      type="button"
+                      onClick={handlePrintDocument}
+                      title="Imprimir documento Excel"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Printer className="w-3.5 h-3.5 text-slate-600" />
+                      <span>Imprimir</span>
+                    </button>
+
+                    {/* 2. Ampliar / Zoom */}
+                    <div
+                      className="inline-flex items-center rounded-lg border border-slate-200 bg-white overflow-hidden shrink-0"
+                      title="Zoom y ampliar vista del documento"
+                    >
                       <button
                         type="button"
                         onClick={() => applySheetZoom(sheetZoom - 0.1)}
@@ -3855,79 +3115,70 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                       >
                         <ZoomIn className="w-3.5 h-3.5" />
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsFullscreen(!isFullscreen)}
+                        title={isFullscreen ? 'Salir de pantalla completa' : 'Ampliar a pantalla completa'}
+                        className="px-2.5 py-1.5 hover:bg-slate-100 text-slate-700 border-l border-slate-200 inline-flex items-center gap-1 text-xs font-bold cursor-pointer"
+                      >
+                        {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                        <span className="hidden sm:inline">{isFullscreen ? 'Reducir' : 'Ampliar'}</span>
+                      </button>
                     </div>
 
+                    {/* 3. Descargar */}
                     <button
                       type="button"
-                      role="switch"
-                      aria-checked={autoCenterEnabled}
-                      onClick={toggleAutoCenter}
-                      title="Cuando está activo, todo texto nuevo que escribas o pegues se centrará automáticamente"
-                      className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                        autoCenterEnabled
-                          ? 'bg-emerald-50 border-emerald-400 text-emerald-800'
-                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                      }`}
+                      onClick={() => handleOpenInComputerExcel(currentDoc)}
+                      title="Descargar archivo Excel"
+                      aria-label="Descargar"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-slate-700 hover:text-emerald-800 hover:bg-emerald-50 border border-slate-200 hover:border-emerald-300 bg-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      <AlignCenter className={`w-3.5 h-3.5 ${autoCenterEnabled ? 'text-emerald-600' : 'text-slate-500'}`} />
-                      <span>Auto-centrar</span>
-                      <span
-                        className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
-                          autoCenterEnabled ? 'bg-emerald-600' : 'bg-slate-300'
-                        }`}
-                      >
-                        <span
-                          className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
-                            autoCenterEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
-                          }`}
-                        />
-                      </span>
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Descargar</span>
+                    </button>
+
+                    {/* 4. Actualizar (justo al lado de Descargar) */}
+                    <button
+                      type="button"
+                      disabled={isUpdatingExcelId === currentDoc.id}
+                      onClick={() => triggerReplaceExcelPicker(currentDoc)}
+                      title="Actualizar reemplazando este archivo Excel desde tu computador"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white border border-emerald-600 text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {isUpdatingExcelId === currentDoc.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      <span>{isUpdatingExcelId === currentDoc.id ? 'Actualizando...' : 'Actualizar'}</span>
+                    </button>
+
+                    {/* 5. Cerrar */}
+                    <button
+                      type="button"
+                      onClick={handleCloseViewerModal}
+                      title="Cerrar visor"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-slate-700 hover:text-rose-700 hover:bg-rose-50 border border-slate-200 hover:border-rose-200 bg-white text-xs font-bold cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                      <span>Cerrar</span>
                     </button>
                   </>
-                )}
-
-                {(currentVisualType === 'image' ||
-                  currentVisualType === 'svg' ||
-                  currentVisualType === 'word' ||
-                  currentVisualType === 'text') && (
-                  <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white overflow-hidden shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setMediaZoom((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))))}
-                      className="px-2 py-1.5 hover:bg-slate-100 text-slate-700 cursor-pointer"
-                      title="Alejar zoom"
-                    >
-                      <ZoomOut className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMediaZoom(1);
-                        setMediaRotation(0);
-                      }}
-                      className="px-2 py-1.5 text-[11px] font-bold text-slate-800 hover:bg-slate-100 border-x border-slate-200 tabular-nums cursor-pointer"
-                      title="Restablecer zoom al 100%"
-                    >
-                      {Math.round(mediaZoom * 100)}%
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setMediaZoom((z) => Math.min(3, Number((z + 0.15).toFixed(2))))}
-                      className="px-2 py-1.5 hover:bg-slate-100 text-slate-700 cursor-pointer"
-                      title="Acercar zoom"
-                    >
-                      <ZoomIn className="w-3.5 h-3.5" />
-                    </button>
-                    {(currentVisualType === 'image' || currentVisualType === 'svg') && (
-                      <>
+                ) : (
+                  <>
+                    {(currentVisualType === 'image' ||
+                      currentVisualType === 'svg' ||
+                      currentVisualType === 'word' ||
+                      currentVisualType === 'text') && (
+                      <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white overflow-hidden shrink-0">
                         <button
                           type="button"
-                          onClick={() => setMediaRotation((r) => (r + 90) % 360)}
-                          className="px-2 py-1.5 hover:bg-slate-100 text-slate-700 border-l border-slate-200 flex items-center gap-1 text-[11px] font-semibold cursor-pointer"
-                          title="Rotar 90°"
+                          onClick={() => setMediaZoom((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))))}
+                          className="px-2 py-1.5 hover:bg-slate-100 text-slate-700 cursor-pointer"
+                          title="Alejar zoom"
                         >
-                          <RotateCw className="w-3.5 h-3.5" />
-                          <span className="hidden sm:inline">Rotar</span>
+                          <ZoomOut className="w-3.5 h-3.5" />
                         </button>
                         <button
                           type="button"
@@ -3935,122 +3186,109 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                             setMediaZoom(1);
                             setMediaRotation(0);
                           }}
-                          className="px-2 py-1.5 hover:bg-slate-100 text-slate-700 border-l border-slate-200 flex items-center gap-1 text-[11px] font-semibold cursor-pointer"
-                          title="Ajustar imagen a la pantalla"
+                          className="px-2 py-1.5 text-[11px] font-bold text-slate-800 hover:bg-slate-100 border-x border-slate-200 tabular-nums cursor-pointer"
+                          title="Restablecer zoom al 100%"
                         >
-                          <Scan className="w-3.5 h-3.5" />
-                          <span className="hidden sm:inline">Ajustar</span>
+                          {Math.round(mediaZoom * 100)}%
                         </button>
-                      </>
+                        <button
+                          type="button"
+                          onClick={() => setMediaZoom((z) => Math.min(3, Number((z + 0.15).toFixed(2))))}
+                          className="px-2 py-1.5 hover:bg-slate-100 text-slate-700 cursor-pointer"
+                          title="Acercar zoom"
+                        >
+                          <ZoomIn className="w-3.5 h-3.5" />
+                        </button>
+                        {(currentVisualType === 'image' || currentVisualType === 'svg') && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setMediaRotation((r) => (r + 90) % 360)}
+                              className="px-2 py-1.5 hover:bg-slate-100 text-slate-700 border-l border-slate-200 flex items-center gap-1 text-[11px] font-semibold cursor-pointer"
+                              title="Rotar 90°"
+                            >
+                              <RotateCw className="w-3.5 h-3.5" />
+                              <span className="hidden sm:inline">Rotar</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMediaZoom(1);
+                                setMediaRotation(0);
+                              }}
+                              className="px-2 py-1.5 hover:bg-slate-100 text-slate-700 border-l border-slate-200 flex items-center gap-1 text-[11px] font-semibold cursor-pointer"
+                              title="Ajustar imagen a la pantalla"
+                            >
+                              <Scan className="w-3.5 h-3.5" />
+                              <span className="hidden sm:inline">Ajustar</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
                     )}
-                  </div>
+
+                    {currentVisualType !== 'other' &&
+                      currentVisualType !== 'video' &&
+                      currentVisualType !== 'audio' &&
+                      currentVisualType !== 'pdf' && (
+                      <button
+                        type="button"
+                        onClick={handlePrintDocument}
+                        title="Imprimir documento conservando formato limpio"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Printer className="w-3.5 h-3.5 text-slate-600" />
+                        <span>Imprimir</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => handleOpenInComputerExcel(currentDoc)}
+                      title="Descargar"
+                      aria-label="Descargar"
+                      className="p-1.5 rounded-lg text-slate-600 hover:text-emerald-700 hover:bg-emerald-50 border border-slate-200 bg-white transition-colors cursor-pointer shrink-0"
+                    >
+                      <Download className="w-4 h-4" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setIsFullscreen(!isFullscreen)}
+                      title={isFullscreen ? 'Salir de pantalla completa' : 'Pantalla completa'}
+                      className="p-1.5 rounded-lg text-slate-600 hover:bg-slate-200/80 border border-slate-200 bg-white cursor-pointer"
+                    >
+                      {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleCloseViewerModal}
+                      title="Cerrar visor interno"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-slate-700 hover:text-rose-700 hover:bg-rose-50 border border-slate-200 hover:border-rose-200 bg-white text-xs font-bold cursor-pointer transition-colors"
+                    >
+                      <X className="w-4 h-4" />
+                      <span className="hidden sm:inline">Cerrar</span>
+                    </button>
+                  </>
                 )}
-
-                {currentVisualType !== 'other' &&
-                  currentVisualType !== 'video' &&
-                  currentVisualType !== 'audio' &&
-                  currentVisualType !== 'pdf' && (
-                  <button
-                    type="button"
-                    onClick={handlePrintDocument}
-                    title="Imprimir documento conservando formato limpio"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Printer className="w-3.5 h-3.5 text-slate-600" />
-                    <span>Imprimir</span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => handleOpenInComputerExcel(currentDoc)}
-                  title="Descargar"
-                  aria-label="Descargar"
-                  className="p-1.5 rounded-lg text-slate-600 hover:text-emerald-700 hover:bg-emerald-50 border border-slate-200 bg-white transition-colors cursor-pointer shrink-0"
-                >
-                  <Download className="w-4 h-4" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setIsFullscreen(!isFullscreen)}
-                  title={isFullscreen ? 'Salir de pantalla completa' : 'Pantalla completa'}
-                  className="p-1.5 rounded-lg text-slate-600 hover:bg-slate-200/80 border border-slate-200 bg-white cursor-pointer"
-                >
-                  {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => { void handleCloseViewerModal(); }}
-                  title="Cerrar visor interno"
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-slate-700 hover:text-rose-700 hover:bg-rose-50 border border-slate-200 hover:border-rose-200 bg-white text-xs font-bold cursor-pointer transition-colors"
-                >
-                  <X className="w-4 h-4" />
-                  <span className="hidden sm:inline">Cerrar</span>
-                </button>
               </div>
             </div>
 
             {/* Interactive Renderer by File Type (100% Inside the App, Zero Forced Downloads) */}
             {currentVisualType === 'spreadsheet' ? (
-              <div
-                ref={editorContainerRef}
-                onInputCapture={handleEditorInputCapture}
-                onBlurCapture={handleEditorBlurCapture}
-                onContextMenuCapture={(e) => {
-                  const target = e.target as HTMLElement | null;
-                  if (
-                    target &&
-                    (target.tagName === 'IMG' ||
-                      Boolean(target.closest('#luckysheet-image-showBoxs, .luckysheet-modal-dialog-image, #luckysheet-modal-dialog-activeImage')))
-                  ) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                  }
-                }}
-                onDragStartCapture={(e) => {
-                  const target = e.target as HTMLElement | null;
-                  if (
-                    target &&
-                    (target.tagName === 'IMG' ||
-                      Boolean(target.closest('#luckysheet-image-showBoxs, .luckysheet-modal-dialog-image, #luckysheet-modal-dialog-activeImage')))
-                  ) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                  }
-                }}
-                onMouseDownCapture={(e) => {
-                  const target = e.target as HTMLElement | null;
-                  if (
-                    target &&
-                    (target.tagName === 'IMG' ||
-                      Boolean(target.closest('#luckysheet-image-showBoxs, .luckysheet-modal-dialog-image, #luckysheet-modal-dialog-activeImage')))
-                  ) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                  }
-                }}
-                className={`w-full relative z-0 isolate overflow-hidden bg-white excel-precision-scroll ${
-                  isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[460px]'
-                }`}
-              >
-                {!isHydratingDoc && workbookSessionKey && workbookSeedSheets.length > 0 ? (
-                  <MemoizedFortuneWorkbook
-                    workbookRef={workbookRef}
-                    sessionKey={workbookSessionKey}
-                    seedSheets={workbookSeedSheets}
-                    hooks={workbookHooks}
-                    onOp={handleFortuneSheetOp}
-                    onChange={handleFortuneSheetChange}
-                  />
-                ) : (
-                  <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
-                    <Loader2 className="w-5 h-5 animate-spin text-emerald-600" />
-                    <span>{isHydratingDoc ? 'Cargando hoja de cálculo desde PostgreSQL...' : 'Cargando hoja de cálculo...'}</span>
-                  </div>
-                )}
-              </div>
+              <ReadOnlyExcelViewer
+                docId={currentDoc.id}
+                docName={currentDoc.name}
+                sheets={currentDoc.sheets || []}
+                zoom={sheetZoom}
+                isFullscreen={isFullscreen}
+                isLoading={
+                  isHydratingDoc ||
+                  Boolean(currentDoc.isDeferredPayload) ||
+                  Boolean(currentDoc.sheets?.some((s) => Boolean(s?.isDeferred)))
+                }
+              />
             ) : currentVisualType === 'pdf' ? (
               <PdfCanvasViewer
                 docId={currentDoc.id}
