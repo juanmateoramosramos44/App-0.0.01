@@ -69,6 +69,7 @@ import {
   openDocumentInComputerExcel,
   rebuildWorkbookBase64FromDocOffThread,
   rebuildWorkbookBufferFromDoc,
+  arrayBufferToBase64DataUrl,
   formatNumberWithExcelNumFmt,
   inferMimeFromFile
 } from '../../utils/excelEngine';
@@ -1037,7 +1038,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     }
     notifySaveStatus('saving');
 
-    const uploadBinaryForm = async (targetDoc: UploadedDocument): Promise<{ saved: boolean; byte_size: number; updated_at?: string; storedFileId?: string }> => {
+    const uploadBinaryForm = async (targetDoc: UploadedDocument): Promise<{ saved: boolean; byte_size: number; updated_at?: string; storedFileId?: string; base64: string }> => {
       const buf = await rebuildWorkbookBufferFromDoc(targetDoc);
       if (!buf || buf.byteLength <= 0) {
         throw new Error('El libro Excel reconstruido resultó vacío (0 bytes)');
@@ -1064,7 +1065,8 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         saved: true,
         byte_size: Number(binJson.byte_size),
         updated_at: binJson.updated_at,
-        storedFileId: binJson.storedFileId
+        storedFileId: binJson.storedFileId,
+        base64: arrayBufferToBase64DataUrl(buf)
       };
     };
 
@@ -1107,6 +1109,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         const binResult = await uploadBinaryForm(docToSave);
         docToSave.sizeBytes = binResult.byte_size;
         docToSave.sheetsModifiedAfterRaw = false;
+        docToSave.rawBase64 = binResult.base64;
         if (binResult.storedFileId) docToSave.storedFileId = binResult.storedFileId;
         if (binResult.updated_at) docToSave.updatedAt = binResult.updated_at;
         invalidateCachedDocumentBinary(docToSave.id);
@@ -1154,6 +1157,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                   invalidateCachedDocumentBinary(targetId);
                   const syncedMeta: UploadedDocument = {
                     ...docToSave,
+                    rawBase64: binResult.base64,
                     sizeBytes: binResult.byte_size,
                     sheetsModifiedAfterRaw: false,
                     ...(binResult.storedFileId ? { storedFileId: binResult.storedFileId } : {}),
@@ -1982,7 +1986,15 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     const coordsToCenter: Array<{ r: number; c: number }> = [];
 
     for (const op of ops) {
-      if (!op || !Array.isArray(op.path) || op.path.length === 0) continue;
+      if (!op) continue;
+      if (op.op === 'insertRowCol' || op.op === 'deleteRowCol') {
+        if (!userEditedStyleCoordsRef.current[activeIdx]) {
+          userEditedStyleCoordsRef.current[activeIdx] = new Set<string>();
+        }
+        userEditedStyleCoordsRef.current[activeIdx].add('*');
+        continue;
+      }
+      if (!Array.isArray(op.path) || op.path.length === 0) continue;
       const rootKey = String(op.path[0]);
 
       if (rootKey === 'zoomRatio' && typeof (op as any).value === 'number') {

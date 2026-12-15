@@ -117,6 +117,56 @@ function fortuneVtToValign(vt?: number | string): CellStyleInfo['valign'] | unde
   return undefined;
 }
 
+const FORTUNE_FONT_ARRAY = [
+  'Times New Roman',
+  'Arial',
+  'Tahoma',
+  'Verdana',
+  'Microsoft YaHei',
+  'SimSun',
+  'SimHei',
+  'KaiTi',
+  'FangSong',
+  'NSimSun',
+  'STXinwei',
+  'STXingkai',
+  'STLiti'
+];
+
+function resolveFortuneFontFamily(ffVal: unknown, fallback?: string): string | undefined {
+  if (typeof ffVal === 'number' && Number.isFinite(ffVal)) {
+    const idx = Math.trunc(ffVal);
+    if (idx >= 0 && idx < FORTUNE_FONT_ARRAY.length) return FORTUNE_FONT_ARRAY[idx];
+    return fallback;
+  }
+  if (typeof ffVal === 'string') {
+    const trimmed = ffVal.trim();
+    if (!trimmed) return fallback;
+    if (/^\d+$/.test(trimmed)) {
+      const idx = Number(trimmed);
+      if (idx >= 0 && idx < FORTUNE_FONT_ARRAY.length) return FORTUNE_FONT_ARRAY[idx];
+    }
+    return trimmed;
+  }
+  return fallback;
+}
+
+function parseIsoUtcDate(val: string): Date | null {
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?Z?)?$/.exec(val.trim());
+  if (!m) return null;
+  const dt = new Date(
+    Date.UTC(
+      Number(m[1]),
+      Number(m[2]) - 1,
+      Number(m[3]),
+      m[4] ? Number(m[4]) : 0,
+      m[5] ? Number(m[5]) : 0,
+      m[6] ? Number(m[6]) : 0
+    )
+  );
+  return isNaN(dt.getTime()) ? null : dt;
+}
+
 function isTruthyStyleFlag(val: unknown): boolean {
   return val === 1 || val === '1' || val === true || val === 'true';
 }
@@ -303,16 +353,28 @@ export function uploadedDocToFortuneSheets(doc: UploadedDocument): Sheet[] {
             const normalizedRaw =
               (rawVal as unknown) instanceof Date ? formatUtcDateValue(rawVal as unknown as Date) : rawVal;
             cellObj.v = normalizedRaw as string | number | boolean;
+            const isDateStyleFmt = Boolean(st?.numFmt && isExcelDateNumFmt(st.numFmt));
+            const fallbackFormattedDate =
+              isDateStyleFmt && typeof normalizedRaw === 'number' && normalizedRaw >= 0 && normalizedRaw < 2958466
+                ? formatUtcDateWithNumFmt(excelSerialToUtcDate(normalizedRaw), st?.numFmt)
+                : isDateStyleFmt && typeof normalizedRaw === 'string'
+                  ? (() => {
+                      const isoDt = parseIsoUtcDate(normalizedRaw);
+                      return isoDt ? formatUtcDateWithNumFmt(isoDt, st?.numFmt) : undefined;
+                    })()
+                  : undefined;
             const fallbackFormattedNum =
-              typeof normalizedRaw === 'number' && st?.numFmt
+              !isDateStyleFmt && typeof normalizedRaw === 'number' && st?.numFmt
                 ? formatNumberWithExcelNumFmt(normalizedRaw, st.numFmt)
                 : undefined;
             cellObj.m =
               displayVal !== undefined && displayVal !== ''
                 ? displayVal
-                : fallbackFormattedNum !== undefined
-                  ? fallbackFormattedNum
-                  : String(normalizedRaw);
+                : fallbackFormattedDate !== undefined
+                  ? fallbackFormattedDate
+                  : fallbackFormattedNum !== undefined
+                    ? fallbackFormattedNum
+                    : String(normalizedRaw);
           }
           if (hasFormula && formula) {
             cellObj.f = formula.startsWith('=') ? formula : `=${formula}`;
@@ -412,18 +474,78 @@ export function uploadedDocToFortuneSheets(doc: UploadedDocument): Sheet[] {
       frozen = { type: 'rangeColumn', range: { row_focus: 0, column_focus: fCols - 1 } };
     }
 
+    const defaultColW = sheet.defaultColWidthPx || 83;
+    const defaultRowH = sheet.defaultRowHeightPx || 20;
+
+    const getFortuneColStartPx = (colFloat: number) => {
+      const whole = Math.max(0, Math.floor(colFloat));
+      const frac = Math.max(0, colFloat - whole);
+      let px = 0;
+      for (let c = 0; c < whole; c++) {
+        px += (columnlen[String(c)] ?? defaultColW) + 1;
+      }
+      px += frac * ((columnlen[String(whole)] ?? defaultColW) + 1);
+      return px;
+    };
+
+    const getFortuneRowStartPx = (rowFloat: number) => {
+      const whole = Math.max(0, Math.floor(rowFloat));
+      const frac = Math.max(0, rowFloat - whole);
+      let px = 0;
+      for (let r = 0; r < whole; r++) {
+        px += (rowlen[String(r)] ?? defaultRowH) + 1;
+      }
+      px += frac * ((rowlen[String(whole)] ?? defaultRowH) + 1);
+      return px;
+    };
+
     const images =
       Array.isArray(sheet.images) && sheet.images.length > 0
         ? sheet.images
             .filter((img) => Boolean(img && img.src))
-            .map((img, iIdx) => ({
-              id: img.id || `${doc.id}_s${sIdx}_img_${iIdx}`,
-              src: img.src,
-              left: Math.max(0, Math.round(img.left || 0)),
-              top: Math.max(0, Math.round((img.top || 0) + rowOffset * 24)),
-              width: Math.max(16, Math.round(img.width || 120)),
-              height: Math.max(16, Math.round(img.height || 60))
-            }))
+            .map((img, iIdx) => {
+              let leftPx = Math.max(0, Math.round(img.left || 0));
+              let topPx = Math.max(0, Math.round((img.top || 0) + rowOffset * (defaultRowH + 1)));
+              let widthPx = Math.max(16, Math.round(img.width || 120));
+              let heightPx = Math.max(16, Math.round(img.height || 60));
+
+              if (typeof img.tlCol === 'number' && typeof img.tlRow === 'number') {
+                leftPx = Math.max(0, Math.round(getFortuneColStartPx(img.tlCol)));
+                topPx = Math.max(0, Math.round(getFortuneRowStartPx(img.tlRow + rowOffset)));
+                if (typeof img.brCol === 'number' && typeof img.brRow === 'number') {
+                  const boxW = Math.max(16, Math.round(getFortuneColStartPx(img.brCol) - leftPx));
+                  const boxH = Math.max(16, Math.round(getFortuneRowStartPx(img.brRow + rowOffset) - topPx));
+                  if (img.width > 0 && img.height > 0) {
+                    const savedRatio = img.width / img.height;
+                    const boxRatio = boxW / boxH;
+                    if (Math.abs(boxRatio - savedRatio) / Math.max(0.01, savedRatio) > 0.08) {
+                      if (boxRatio > savedRatio) {
+                        heightPx = boxH;
+                        widthPx = Math.max(16, Math.round(heightPx * savedRatio));
+                      } else {
+                        widthPx = boxW;
+                        heightPx = Math.max(16, Math.round(widthPx / savedRatio));
+                      }
+                    } else {
+                      widthPx = boxW;
+                      heightPx = boxH;
+                    }
+                  } else {
+                    widthPx = boxW;
+                    heightPx = boxH;
+                  }
+                }
+              }
+
+              return {
+                id: img.id || `${doc.id}_s${sIdx}_img_${iIdx}`,
+                src: img.src,
+                left: leftPx,
+                top: topPx,
+                width: widthPx,
+                height: heightPx
+              };
+            })
         : undefined;
 
     return {
@@ -436,8 +558,8 @@ export function uploadedDocToFortuneSheets(doc: UploadedDocument): Sheet[] {
       row: minVisibleRows,
       column: minVisibleCols,
       showGridLines: sheet.showGridLines === false ? 0 : 1,
-      defaultColWidth: 110,
-      defaultRowHeight: sheet.defaultRowHeightPx || 24,
+      defaultColWidth: defaultColW,
+      defaultRowHeight: defaultRowH,
       celldata,
       images,
       luckysheet_select_save: [
@@ -575,11 +697,24 @@ export function fortuneSheetsToUploadedSheets(
             const c1 = rng.column?.[1] ?? c0;
             for (let r = r0; r <= r1; r++) {
               for (let c = c0; c <= c1; c++) {
-                if (bType === 'border-all' || bType === 'border-inside') {
+                if (bType === 'border-none') {
+                  bordersByCoord.delete(`${r}-${c}`);
+                } else if (bType === 'border-all') {
                   setBorderSide(r, c, 'top', css);
                   setBorderSide(r, c, 'right', css);
                   setBorderSide(r, c, 'bottom', css);
                   setBorderSide(r, c, 'left', css);
+                } else if (bType === 'border-inside') {
+                  if (r > r0) setBorderSide(r, c, 'top', css);
+                  if (r < r1) setBorderSide(r, c, 'bottom', css);
+                  if (c > c0) setBorderSide(r, c, 'left', css);
+                  if (c < c1) setBorderSide(r, c, 'right', css);
+                } else if (bType === 'border-horizontal') {
+                  if (r > r0) setBorderSide(r, c, 'top', css);
+                  if (r < r1) setBorderSide(r, c, 'bottom', css);
+                } else if (bType === 'border-vertical') {
+                  if (c > c0) setBorderSide(r, c, 'left', css);
+                  if (c < c1) setBorderSide(r, c, 'right', css);
                 } else {
                   if (bType === 'border-top' || (bType === 'border-outside' && r === r0)) setBorderSide(r, c, 'top', css);
                   if (bType === 'border-bottom' || (bType === 'border-outside' && r === r1)) setBorderSide(r, c, 'bottom', css);
@@ -744,7 +879,11 @@ export function fortuneSheetsToUploadedSheets(
             }
           }
           const ffVal = cell.ff ?? firstInlineRun?.ff;
-          if (typeof ffVal === 'string' && ffVal) { st.fontFamily = ffVal; hasStyle = true; }
+          const resolvedFf = resolveFortuneFontFamily(
+            ffVal,
+            !editedSet?.has(coord) ? prevStyle?.fontFamily : undefined
+          );
+          if (resolvedFf) { st.fontFamily = resolvedFf; hasStyle = true; }
           const align = fortuneHtToAlign(cell.ht);
           if (align) {
             st.align = align;
@@ -811,15 +950,32 @@ export function fortuneSheetsToUploadedSheets(
       Array.isArray(fs.images) && fs.images.length > 0
         ? fs.images.map((fi, iIdx) => {
             const prevMatch = prevImages.find((p) => p.id === fi.id) || prevImages[iIdx];
-            return {
+            const nextLeft = typeof fi.left === 'number' ? fi.left : prevMatch?.left || 0;
+            const nextTop = typeof fi.top === 'number' ? fi.top : prevMatch?.top || 0;
+            const nextWidth = typeof fi.width === 'number' ? fi.width : prevMatch?.width || 120;
+            const nextHeight = typeof fi.height === 'number' ? fi.height : prevMatch?.height || 60;
+            const wasMovedOrResized =
+              !prevMatch ||
+              Math.abs(nextLeft - (prevMatch.left || 0)) > 6 ||
+              Math.abs(nextTop - (prevMatch.top || 0)) > 6 ||
+              Math.abs(nextWidth - (prevMatch.width || 0)) > 6 ||
+              Math.abs(nextHeight - (prevMatch.height || 0)) > 6;
+            const baseImg: ExcelSheetImage = {
               ...(prevMatch || {}),
               id: fi.id || prevMatch?.id || `img_${sIdx}_${iIdx}`,
               src: fi.src || prevMatch?.src || '',
-              left: typeof fi.left === 'number' ? fi.left : prevMatch?.left || 0,
-              top: typeof fi.top === 'number' ? fi.top : prevMatch?.top || 0,
-              width: typeof fi.width === 'number' ? fi.width : prevMatch?.width || 120,
-              height: typeof fi.height === 'number' ? fi.height : prevMatch?.height || 60
+              left: nextLeft,
+              top: nextTop,
+              width: nextWidth,
+              height: nextHeight
             };
+            if (wasMovedOrResized && !prevMatch?.tlCol && !prevMatch?.tlRow) {
+              delete baseImg.tlCol;
+              delete baseImg.tlRow;
+              delete baseImg.brCol;
+              delete baseImg.brRow;
+            }
+            return baseImg;
           })
         : prevImages.length > 0
           ? prevImages
@@ -834,6 +990,7 @@ export function fortuneSheetsToUploadedSheets(
       colWidths,
       rowHeights,
       ...(prevSheet?.defaultRowHeightPx ? { defaultRowHeightPx: prevSheet.defaultRowHeightPx } : {}),
+      ...(prevSheet?.defaultColWidthPx ? { defaultColWidthPx: prevSheet.defaultColWidthPx } : {}),
       ...(mergedEditedStyleCoords !== undefined ? { editedStyleCoords: mergedEditedStyleCoords } : {}),
       merges,
       cellStyles,

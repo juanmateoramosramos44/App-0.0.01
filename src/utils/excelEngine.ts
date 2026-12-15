@@ -44,41 +44,62 @@ const INDEXED_COLORS: Record<number, string> = {
   64: '#000000', 65: '#FFFFFF'
 };
 
+interface WorkbookXlsxMeta {
+  themeColors: string[];
+  hasCustomFmt14: boolean;
+  hasCustomFmt22: boolean;
+}
+
 /**
- * Extracts actual workbook color scheme from xl/theme/theme1.xml using JSZip.
+ * Extracts actual workbook color scheme from xl/theme/theme1.xml and built-in numFmt overrides from xl/styles.xml using JSZip.
  * Uses XML regex parsing (no DOMParser) so it runs identically on both UI thread and Web Workers.
  */
-async function extractThemeColorsFromXlsxBuffer(buffer: ArrayBuffer): Promise<string[]> {
+async function extractWorkbookMetaFromXlsxBuffer(buffer: ArrayBuffer): Promise<WorkbookXlsxMeta> {
   const palette = [...OFFICE_THEME_COLORS];
+  let hasCustomFmt14 = false;
+  let hasCustomFmt22 = false;
   try {
     const zip = await JSZip.loadAsync(buffer);
     const themeFile =
       zip.file('xl/theme/theme1.xml') ||
       zip.file(/^xl\/theme\/theme\d+\.xml$/i)[0];
-    if (!themeFile) return palette;
-    const xml = await themeFile.async('string');
-    const schemeMatch = /<a:clrScheme\b[^>]*>([\s\S]*?)<\/a:clrScheme>/i.exec(xml);
-    const schemeBody = schemeMatch ? schemeMatch[1] : xml;
+    if (themeFile) {
+      const xml = await themeFile.async('string');
+      const schemeMatch = /<a:clrScheme\b[^>]*>([\s\S]*?)<\/a:clrScheme>/i.exec(xml);
+      const schemeBody = schemeMatch ? schemeMatch[1] : xml;
 
-    THEME_TAG_ORDER.forEach((tag, idx) => {
-      const tagRegex = new RegExp(`<a:${tag}\\b[^>]*>([\\s\\S]*?)<\\/a:${tag}>`, 'i');
-      const blockMatch = tagRegex.exec(schemeBody);
-      if (!blockMatch) return;
-      const inner = blockMatch[1];
-      const srgb = /<a:srgbClr\b[^>]*\bval=["']([0-9A-Fa-f]{6})["']/i.exec(inner);
-      if (srgb) {
-        palette[idx] = `#${srgb[1].toUpperCase()}`;
-        return;
-      }
-      const sys = /<a:sysClr\b[^>]*\blastClr=["']([0-9A-Fa-f]{6})["']/i.exec(inner);
-      if (sys) {
-        palette[idx] = `#${sys[1].toUpperCase()}`;
-      }
-    });
+      THEME_TAG_ORDER.forEach((tag, idx) => {
+        const tagRegex = new RegExp(`<a:${tag}\\b[^>]*>([\\s\\S]*?)<\\/a:${tag}>`, 'i');
+        const blockMatch = tagRegex.exec(schemeBody);
+        if (!blockMatch) return;
+        const inner = blockMatch[1];
+        const srgb = /<a:srgbClr\b[^>]*\bval=["']([0-9A-Fa-f]{6})["']/i.exec(inner);
+        if (srgb) {
+          palette[idx] = `#${srgb[1].toUpperCase()}`;
+          return;
+        }
+        const sys = /<a:sysClr\b[^>]*\blastClr=["']([0-9A-Fa-f]{6})["']/i.exec(inner);
+        if (sys) {
+          palette[idx] = `#${sys[1].toUpperCase()}`;
+        }
+      });
+    }
+
+    const stylesFile = zip.file('xl/styles.xml');
+    if (stylesFile) {
+      const stylesXml = await stylesFile.async('string');
+      hasCustomFmt14 = /<numFmt\b[^>]*\bnumFmtId=["']14["']/i.test(stylesXml);
+      hasCustomFmt22 = /<numFmt\b[^>]*\bnumFmtId=["']22["']/i.test(stylesXml);
+    }
   } catch {
     // Keep standard Office default palette
   }
-  return palette;
+  return { themeColors: palette, hasCustomFmt14, hasCustomFmt22 };
+}
+
+async function extractThemeColorsFromXlsxBuffer(buffer: ArrayBuffer): Promise<string[]> {
+  const meta = await extractWorkbookMetaFromXlsxBuffer(buffer);
+  return meta.themeColors;
 }
 
 /**
@@ -284,6 +305,22 @@ export function formatUtcDateValue(val: Date): string {
 }
 
 const SHORT_MONTHS_ES_EN = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
+const FULL_MONTHS_ES = [
+  'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
+  'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'
+];
+const FULL_WEEKDAYS_ES = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
+const SHORT_WEEKDAYS_ES = ['dom', 'lun', 'mar', 'mié', 'jue', 'vie', 'sáb'];
+
+function normalizeBuiltInExcelNumFmt(
+  fmt?: string,
+  meta?: Pick<WorkbookXlsxMeta, 'hasCustomFmt14' | 'hasCustomFmt22'>
+): string {
+  if (!fmt || fmt === 'General') return '';
+  if (!meta?.hasCustomFmt14 && fmt === 'mm-dd-yy') return 'dd/mm/yyyy';
+  if (!meta?.hasCustomFmt22 && (fmt === 'm/d/yy "h":mm' || fmt === 'm/d/yy h:mm')) return 'dd/mm/yyyy h:mm';
+  return fmt;
+}
 
 export function excelSerialToUtcDate(serial: number, isDate1904: boolean = false): Date {
   const epochMs = isDate1904 ? Date.UTC(1904, 0, 1) : Date.UTC(1899, 11, 30);
@@ -318,7 +355,20 @@ export function isExcelDateNumFmt(numFmt?: string): boolean {
     .replace(/s+\.0+/gi, 's');
   if (!cleaned || cleaned.toLowerCase() === 'general' || cleaned.includes('@')) return false;
   if (/[#?0]/.test(cleaned)) return false;
-  if (/[yd]/i.test(cleaned)) return true;
+  if (/[yda]/i.test(cleaned) && (/[yd]/i.test(cleaned) || /a{2,4}/i.test(cleaned))) return true;
+  return /h{1,2}:m{1,2}|m{1,2}:s{1,2}|\b(am\/pm|a\/p)\b/i.test(cleaned);
+}
+
+function isTimeOnlyNumFmt(numFmt?: string): boolean {
+  if (!numFmt || typeof numFmt !== 'string') return false;
+  const cleaned = numFmt
+    .split(';')[0]
+    .replace(/\[(?!h|m|s\])[^\]]*\]/gi, '')
+    .replace(/"[^"]*"/g, '')
+    .replace(/\\./g, '');
+  if (!cleaned || cleaned.toLowerCase() === 'general' || cleaned.includes('@')) return false;
+  if (/[#?0]/.test(cleaned)) return false;
+  if (/[yd]|a{2,4}/i.test(cleaned)) return false;
   return /h{1,2}:m{1,2}|m{1,2}:s{1,2}|\b(am\/pm|a\/p)\b/i.test(cleaned);
 }
 
@@ -342,6 +392,9 @@ export function formatUtcDateWithNumFmt(val: Date, numFmt?: string): string {
   const d = String(val.getUTCDate()).padStart(2, '0');
   const dNoPad = String(val.getUTCDate());
   const mmm = SHORT_MONTHS_ES_EN[val.getUTCMonth()] || m;
+  const mmmm = FULL_MONTHS_ES[val.getUTCMonth()] || mmm;
+  const dddd = FULL_WEEKDAYS_ES[val.getUTCDay()] || '';
+  const ddd = SHORT_WEEKDAYS_ES[val.getUTCDay()] || '';
   if (!numFmt || numFmt === 'General') {
     const isEpochOnlyTime = y <= 1900 && val.getUTCMonth() === 11 && (val.getUTCDate() === 30 || val.getUTCDate() === 31);
     if (isEpochOnlyTime) {
@@ -349,15 +402,25 @@ export function formatUtcDateWithNumFmt(val: Date, numFmt?: string): string {
     }
     return `${d}/${m}/${y}`;
   }
+  const hh = val.getUTCHours();
+  const mm = val.getUTCMinutes();
+  const ss = val.getUTCSeconds();
+
+  if (/\[\$-F800\]/i.test(numFmt)) {
+    return `${dddd}, ${dNoPad} de ${mmmm} de ${y}`;
+  }
+  if (/\[\$-F400\]/i.test(numFmt)) {
+    return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+  }
+
   const lower = numFmt
     .split(';')[0]
     .replace(/\[[^\]]*\]/g, '')
     .replace(/\\(.)/g, '$1')
     .replace(/"([^"]*)"/g, '$1')
-    .toLowerCase();
-  const hh = val.getUTCHours();
-  const mm = val.getUTCMinutes();
-  const ss = val.getUTCSeconds();
+    .toLowerCase()
+    .replace(/\baaaa\b/g, 'yyyy')
+    .replace(/\baa\b/g, 'yy');
   const wantsAmPm = /\b(am\/pm|a\/p)\b/i.test(lower);
   const wantsSeconds = /:s{1,2}/i.test(lower) || ss > 0;
   const formatClock = () => {
@@ -400,6 +463,23 @@ export function formatUtcDateWithNumFmt(val: Date, numFmt?: string): string {
   if (lower.includes('dd mmm yyyy')) return `${d} ${mmm} ${y}${timeSuffix}`;
   if (lower.includes('dd-mmm-yy') || lower.includes('d-mmm-yy')) return `${d}-${mmm}-${yy}${timeSuffix}`;
   if (lower.includes('dd/mmm/yy') || lower.includes('d/mmm/yy')) return `${d}/${mmm}/${yy}${timeSuffix}`;
+  if (lower.includes('dd-mmm') || lower.includes('d-mmm')) return `${d}-${mmm}${timeSuffix}`;
+  if (lower.includes('dd/mmm') || lower.includes('d/mmm')) return `${d}/${mmm}${timeSuffix}`;
+  if (lower.includes('mmmm-yyyy')) return `${mmmm}-${y}`;
+  if (lower.includes('mmmm yyyy')) return `${mmmm} ${y}`;
+  if (lower.includes('mmmm-yy')) return `${mmmm}-${yy}`;
+  if (lower.includes('mmm-yyyy')) return `${mmm}-${y}`;
+  if (lower.includes('mmm yyyy')) return `${mmm} ${y}`;
+  if (lower.includes('mmm-yy')) return `${mmm}-${yy}`;
+  if (lower.includes('dddd') && lower.includes('mmmm')) {
+    return `${dddd}, ${dNoPad} de ${mmmm} de ${y}${timeSuffix}`;
+  }
+  if (lower.includes('ddd') && lower.includes('mmm')) {
+    return `${ddd}, ${dNoPad} ${mmm} ${y}${timeSuffix}`;
+  }
+  if (lower.includes('mmmm') && lower.includes('d')) {
+    return `${dNoPad} de ${mmmm} de ${y}${timeSuffix}`;
+  }
   if (lower.includes('mm/dd/yy')) return `${m}/${d}/${yy}${timeSuffix}`;
   if (lower.includes('m/d/yy')) return `${mNoPad}/${dNoPad}/${yy}${timeSuffix}`;
   if (lower.includes('dd/mm/yy')) return `${d}/${m}/${yy}${timeSuffix}`;
@@ -409,7 +489,9 @@ export function formatUtcDateWithNumFmt(val: Date, numFmt?: string): string {
   if (lower.includes('d-m-yy')) return `${dNoPad}-${mNoPad}-${yy}${timeSuffix}`;
 
   try {
-    const ssfFmt = sanitizeNumFmtForSsf(numFmt);
+    const ssfFmt = sanitizeNumFmtForSsf(
+      numFmt.replace(/\baaaa\b/gi, 'yyyy').replace(/\baa\b/gi, 'yy')
+    );
     const serial = utcDateToExcelSerial(val, false);
     if (Number.isFinite(serial)) {
       const ssfFormatted = XLSX.SSF.format(ssfFmt, serial);
@@ -547,6 +629,24 @@ function isExplicitDateInputString(rawVal: string): boolean {
   );
 }
 
+function parseTimeOnlyToUtcDate(rawVal: string): Date | null {
+  const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(AM|PM))?$/i.exec(rawVal.trim());
+  if (!m) return null;
+  let hh = Number(m[1]);
+  const mm = Number(m[2]);
+  const ss = m[3] ? Number(m[3]) : 0;
+  const ampm = m[4] ? m[4].toUpperCase() : '';
+  if (mm < 0 || mm > 59 || ss < 0 || ss > 59) return null;
+  if (ampm) {
+    if (hh < 1 || hh > 12) return null;
+    if (ampm === 'AM' && hh === 12) hh = 0;
+    else if (ampm === 'PM' && hh < 12) hh += 12;
+  } else if (hh < 0 || hh > 23) {
+    return null;
+  }
+  return new Date(Date.UTC(1899, 11, 30, hh, mm, ss));
+}
+
 function parseFlexibleDateToUtcDate(rawVal: string, numFmt?: string): Date | null {
   const trimmed = rawVal.trim();
   const isoMatch = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(trimmed);
@@ -630,7 +730,8 @@ function parseFlexibleDateToUtcDate(rawVal: string, numFmt?: string): Date | nul
 function extractCellDisplayValue(
   cell: ExcelJS.Cell,
   isDate1904: boolean = false,
-  fallbackNumFmt?: string
+  fallbackNumFmt?: string,
+  fmtMeta?: Pick<WorkbookXlsxMeta, 'hasCustomFmt14' | 'hasCustomFmt22'>
 ): {
   value: string | number | boolean | null;
   displayText?: string;
@@ -639,9 +740,10 @@ function extractCellDisplayValue(
   const val: any = cell.value;
   if (val === null || val === undefined) return { value: '' };
 
-  const effectiveNumFmt =
+  const rawFmt =
     (typeof cell.numFmt === 'string' && cell.numFmt !== 'General' ? cell.numFmt : '') ||
     (fallbackNumFmt && fallbackNumFmt !== 'General' ? fallbackNumFmt : '');
+  const effectiveNumFmt = normalizeBuiltInExcelNumFmt(rawFmt, fmtMeta);
 
   if (typeof val === 'number') {
     if (effectiveNumFmt && isExcelDateNumFmt(effectiveNumFmt) && val >= 0 && val < 2958466) {
@@ -748,32 +850,62 @@ export function base64ToUint8Array(rawBase64: string): Uint8Array {
   return bytes;
 }
 
-const DEFAULT_SHEET_COL_PX = 110;
-const DEFAULT_SHEET_ROW_PX = 24;
+const DEFAULT_SHEET_COL_PX = 83;
+const DEFAULT_SHEET_ROW_PX = 20;
 
-function getColAnchorPx(colFloat: number, colWidths: number[]): number {
+function getColAnchorPx(
+  colFloat: number,
+  colWidths: number[],
+  defaultColPx: number = DEFAULT_SHEET_COL_PX,
+  gridBorderPx: number = 0
+): number {
   const whole = Math.max(0, Math.floor(colFloat));
   const frac = Math.max(0, colFloat - whole);
   let px = 0;
   for (let i = 0; i < whole; i++) {
-    px += colWidths[i] ?? DEFAULT_SHEET_COL_PX;
+    px += (colWidths[i] ?? defaultColPx) + gridBorderPx;
   }
-  px += frac * (colWidths[whole] ?? DEFAULT_SHEET_COL_PX);
+  px += frac * ((colWidths[whole] ?? defaultColPx) + gridBorderPx);
   return px;
 }
 
-function getRowAnchorPx(rowFloat: number, rowHeights: Record<number, number>): number {
+function getRowAnchorPx(
+  rowFloat: number,
+  rowHeights: Record<number, number>,
+  defaultRowPx: number = DEFAULT_SHEET_ROW_PX,
+  gridBorderPx: number = 0
+): number {
   const whole = Math.max(0, Math.floor(rowFloat));
   const frac = Math.max(0, rowFloat - whole);
   let px = 0;
   for (let i = 0; i < whole; i++) {
-    px += rowHeights[i] ?? DEFAULT_SHEET_ROW_PX;
+    px += (rowHeights[i] ?? defaultRowPx) + gridBorderPx;
   }
-  px += frac * (rowHeights[whole] ?? DEFAULT_SHEET_ROW_PX);
+  px += frac * ((rowHeights[whole] ?? defaultRowPx) + gridBorderPx);
   return px;
 }
 
-function normalizeAnchorCoord(anchor: any, axis: 'col' | 'row'): number {
+function pxOffsetToAnchorCoord(
+  targetPx: number,
+  sizes: number[] | Record<number, number>,
+  defaultSizePx: number
+): { idx: number; offPx: number } {
+  let acc = 0;
+  for (let i = 0; i < 500; i++) {
+    const s = Array.isArray(sizes) ? (sizes[i] ?? defaultSizePx) : (sizes[i] ?? defaultSizePx);
+    if (acc + s > targetPx || i === 499) {
+      return { idx: i, offPx: Math.max(0, targetPx - acc) };
+    }
+    acc += s;
+  }
+  return { idx: 0, offPx: 0 };
+}
+
+function normalizeAnchorCoord(
+  anchor: any,
+  axis: 'col' | 'row',
+  defaultPx: number = axis === 'col' ? DEFAULT_SHEET_COL_PX : DEFAULT_SHEET_ROW_PX
+): number {
   if (!anchor || typeof anchor !== 'object') return 0;
   const direct = axis === 'col' ? anchor.col : anchor.row;
   if (typeof direct === 'number' && !isNaN(direct)) return Math.max(0, direct);
@@ -781,8 +913,7 @@ function normalizeAnchorCoord(anchor: any, axis: 'col' | 'row'): number {
   const nativeOff = axis === 'col' ? anchor.nativeColOff : anchor.nativeRowOff;
   const base = typeof nativeWhole === 'number' && !isNaN(nativeWhole) ? nativeWhole : 0;
   const offPx = typeof nativeOff === 'number' && !isNaN(nativeOff) ? nativeOff / 9525 : 0;
-  const refPx = axis === 'col' ? DEFAULT_SHEET_COL_PX : DEFAULT_SHEET_ROW_PX;
-  return Math.max(0, base + offPx / refPx);
+  return Math.max(0, base + offPx / Math.max(1, defaultPx));
 }
 
 function normalizeImageExt(ext?: string): 'png' | 'jpeg' | 'gif' {
@@ -872,6 +1003,9 @@ interface RawDrawingAnchorInfo {
   buffer: Uint8Array;
   extension: 'png' | 'jpeg' | 'gif';
   dataUrl: string;
+  anchorKind?: 'twocellanchor' | 'onecellanchor' | 'absoluteanchor';
+  absPosXEmu?: number;
+  absPosYEmu?: number;
   fromCol: number;
   fromColOffEmu: number;
   fromRow: number;
@@ -1019,14 +1153,14 @@ async function extractDrawingImagesFromXlsxBuffer(
         }
 
         const drawingXml = await drawingFile.async('string');
-        const anchorRx = /<(?:xdr:)?(twoCellAnchor|oneCellAnchor)\b([^>]*)>([\s\S]*?)<\/(?:xdr:)?\1>/gi;
+        const anchorRx = /<(?:[a-z0-9_]+:)?(twoCellAnchor|oneCellAnchor|absoluteAnchor)\b([^>]*)>([\s\S]*?)<\/(?:[a-z0-9_]+:)?\1>/gi;
         let aM: RegExpExecArray | null;
         while ((aM = anchorRx.exec(drawingXml)) !== null) {
-          const anchorKind = aM[1].toLowerCase();
+          const anchorKind = aM[1].toLowerCase() as 'twocellanchor' | 'onecellanchor' | 'absoluteanchor';
           const anchorAttrs = aM[2] || '';
           const anchorBody = aM[3] || '';
 
-          const blipM = /<a:blip\b[^>]*\br:embed=["']([^"']+)["']/i.exec(anchorBody);
+          const blipM = /<(?:[a-z0-9_]+:)?blip\b[^>]*\b(?:r:)?(?:embed|link)=["']([^"']+)["']/i.exec(anchorBody);
           if (!blipM) continue;
           const mediaPath = mediaByRid.get(blipM[1]);
           if (!mediaPath) continue;
@@ -1039,14 +1173,26 @@ async function extractDrawingImagesFromXlsxBuffer(
           const dataUrl = toBase64ImageDataUrl(bytes, extension);
           if (!dataUrl) continue;
 
-          const fromBlock = /<(?:xdr:)?from\b[^>]*>([\s\S]*?)<\/(?:xdr:)?from>/i.exec(anchorBody)?.[1] || '';
-          const toBlock = /<(?:xdr:)?to\b[^>]*>([\s\S]*?)<\/(?:xdr:)?to>/i.exec(anchorBody)?.[1] || '';
-          const extMatch = /<(?:xdr:)?ext\b([^>]+)\/?>/i.exec(anchorBody);
+          const fromBlock = /<(?:[a-z0-9_]+:)?from\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9_]+:)?from>/i.exec(anchorBody)?.[1] || '';
+          const toBlock = /<(?:[a-z0-9_]+:)?to\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9_]+:)?to>/i.exec(anchorBody)?.[1] || '';
+          const posMatch = /<(?:[a-z0-9_]+:)?pos\b([^>]+)\/?>/i.exec(anchorBody);
+          const extMatch =
+            /<(?:xdr:)?ext\b([^>]+)\/?>/i.exec(anchorBody) ||
+            /<(?:[a-z0-9_]+:)?ext\b([^>]+)\/?>/i.exec(anchorBody);
 
-          const fromCol = parseXmlTagNumber(fromBlock, 'col');
-          const fromColOffEmu = parseXmlTagNumber(fromBlock, 'colOff');
-          const fromRow = parseXmlTagNumber(fromBlock, 'row');
-          const fromRowOffEmu = parseXmlTagNumber(fromBlock, 'rowOff');
+          const fromCol = fromBlock ? parseXmlTagNumber(fromBlock, 'col') : 0;
+          const fromColOffEmu = fromBlock ? parseXmlTagNumber(fromBlock, 'colOff') : 0;
+          const fromRow = fromBlock ? parseXmlTagNumber(fromBlock, 'row') : 0;
+          const fromRowOffEmu = fromBlock ? parseXmlTagNumber(fromBlock, 'rowOff') : 0;
+
+          let absPosXEmu: number | undefined;
+          let absPosYEmu: number | undefined;
+          if (anchorKind === 'absoluteanchor' && posMatch) {
+            const xM = /\bx=["'](-?\d+)["']/i.exec(posMatch[1]);
+            const yM = /\by=["'](-?\d+)["']/i.exec(posMatch[1]);
+            if (xM) absPosXEmu = Math.max(0, Number(xM[1]));
+            if (yM) absPosYEmu = Math.max(0, Number(yM[1]));
+          }
 
           const toCol = toBlock ? parseXmlTagNumber(toBlock, 'col') : undefined;
           const toColOffEmu = toBlock ? parseXmlTagNumber(toBlock, 'colOff') : undefined;
@@ -1069,6 +1215,8 @@ async function extractDrawingImagesFromXlsxBuffer(
             buffer: bytes,
             extension,
             dataUrl,
+            anchorKind,
+            ...(absPosXEmu !== undefined ? { absPosXEmu, absPosYEmu } : {}),
             fromCol,
             fromColOffEmu,
             fromRow,
@@ -1102,6 +1250,33 @@ function cloneStyleObj<T>(val: T): T {
   return JSON.parse(JSON.stringify(val));
 }
 
+function isolateCellStyle(cell: ExcelJS.Cell): void {
+  try {
+    const cur = (cell as any).style;
+    (cell as any).style = cur && typeof cur === 'object' ? cloneStyleObj(cur) : {};
+  } catch {}
+}
+
+function normalizeColorHexCompare(val?: string): string {
+  if (!val || typeof val !== 'string') return '';
+  const trimmed = val.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('#')) {
+    const clean = trimmed.slice(1);
+    if (/^[0-9A-Fa-f]{3}$/.test(clean)) {
+      return `#${clean[0]}${clean[0]}${clean[1]}${clean[1]}${clean[2]}${clean[2]}`.toUpperCase();
+    }
+    if (/^[0-9A-Fa-f]{6}$/.test(clean)) return `#${clean.toUpperCase()}`;
+    if (/^[0-9A-Fa-f]{8}$/.test(clean)) return `#${clean.slice(0, 6).toUpperCase()}`;
+  }
+  return trimmed.toUpperCase();
+}
+
+function normalizeBorderCssCompare(val?: string): string {
+  if (!val || typeof val !== 'string') return '';
+  return val.trim().replace(/#[0-9A-Fa-f]{3,8}/g, (m) => m.toUpperCase());
+}
+
 function extractSheetSnapshotFromWorksheet(
   ws: ExcelJS.Worksheet,
   workbook: ExcelJS.Workbook,
@@ -1109,7 +1284,8 @@ function extractSheetSnapshotFromWorksheet(
   themeColors: string[],
   sheetIndex: number,
   includeImages: boolean = true,
-  rawXmlImages?: RawDrawingAnchorInfo[]
+  rawXmlImages?: RawDrawingAnchorInfo[],
+  fmtMeta?: Pick<WorkbookXlsxMeta, 'hasCustomFmt14' | 'hasCustomFmt22'>
 ): UploadedDocumentSheet {
   const actualRows = Math.max(ws.rowCount || 0, 1);
   let maxColCount = Math.max(ws.columnCount || 0, 1);
@@ -1214,10 +1390,11 @@ function extractSheetSnapshotFromWorksheet(
     typeof (ws.properties as any)?.defaultColWidth === 'number' && (ws.properties as any).defaultColWidth > 0
       ? (ws.properties as any).defaultColWidth
       : 10;
+  const defaultColWidthPx = Math.max(16, Math.min(720, Math.round(defaultColWidthChars * 7.5 + 8)));
   const defaultRowHeightPt =
     typeof (ws.properties as any)?.defaultRowHeight === 'number' && (ws.properties as any).defaultRowHeight > 0
       ? (ws.properties as any).defaultRowHeight
-      : 18;
+      : 15;
   const defaultRowHeightPx = Math.max(12, Math.round(defaultRowHeightPt * 1.333));
 
   const headers: string[] = [];
@@ -1257,7 +1434,7 @@ function extractSheetSnapshotFromWorksheet(
         // Never duplicate master values into covered cells so columns never shift or duplicate!
         rowArr.push('');
       } else {
-        const extracted = extractCellDisplayValue(cell, wbDate1904, rowFallbackFmt || colFallbackFmt);
+        const extracted = extractCellDisplayValue(cell, wbDate1904, rowFallbackFmt || colFallbackFmt, fmtMeta);
         rowArr.push(extracted.value);
         if (extracted.formula) {
           cellFormulas[`${rIdx}-${cIdx}`] = extracted.formula;
@@ -1365,10 +1542,11 @@ function extractSheetSnapshotFromWorksheet(
         if (bl) { styleInfo.borderLeft = bl; hasStyle = true; }
       }
 
-      const effectiveCellNumFmt =
+      const rawCellNumFmt =
         (cell.numFmt && cell.numFmt !== 'General' ? String(cell.numFmt) : '') ||
         (rowFallbackFmt && rowFallbackFmt !== 'General' ? String(rowFallbackFmt) : '') ||
         (colFallbackFmt && colFallbackFmt !== 'General' ? String(colFallbackFmt) : '');
+      const effectiveCellNumFmt = normalizeBuiltInExcelNumFmt(rawCellNumFmt, fmtMeta);
 
       if (effectiveCellNumFmt) {
         styleInfo.numFmt = effectiveCellNumFmt;
@@ -1391,17 +1569,31 @@ function extractSheetSnapshotFromWorksheet(
       for (let imgIdx = 0; imgIdx < rawXmlImages.length; imgIdx++) {
         const xmlImg = rawXmlImages[imgIdx];
         try {
-          const fromColStartPx = getColAnchorPx(xmlImg.fromCol, colWidths);
-          const fromRowStartPx = getRowAnchorPx(xmlImg.fromRow, rowHeights);
-          const fromOffXPx = (xmlImg.fromColOffEmu || 0) / 9525;
-          const fromOffYPx = (xmlImg.fromRowOffEmu || 0) / 9525;
-          let left = Math.max(0, Math.round(fromColStartPx + fromOffXPx));
-          let top = Math.max(0, Math.round(fromRowStartPx + fromOffYPx));
+          let left = 0;
+          let top = 0;
+          let tlCol = 0;
+          let tlRow = 0;
 
-          const fromColW = colWidths[xmlImg.fromCol] ?? DEFAULT_SHEET_COL_PX;
-          const fromRowH = rowHeights[xmlImg.fromRow] ?? defaultRowHeightPx;
-          const tlCol = xmlImg.fromCol + Math.min(0.99, Math.max(0, fromOffXPx / Math.max(1, fromColW)));
-          const tlRow = xmlImg.fromRow + Math.min(0.99, Math.max(0, fromOffYPx / Math.max(1, fromRowH)));
+          if (xmlImg.anchorKind === 'absoluteanchor' && xmlImg.absPosXEmu !== undefined && xmlImg.absPosYEmu !== undefined) {
+            left = Math.max(0, Math.round(xmlImg.absPosXEmu / 9525));
+            top = Math.max(0, Math.round(xmlImg.absPosYEmu / 9525));
+            const colPos = pxOffsetToAnchorCoord(left, colWidths, defaultColWidthPx);
+            const rowPos = pxOffsetToAnchorCoord(top, rowHeights, defaultRowHeightPx);
+            tlCol = colPos.idx + Math.min(0.999, colPos.offPx / Math.max(1, colWidths[colPos.idx] ?? defaultColWidthPx));
+            tlRow = rowPos.idx + Math.min(0.999, rowPos.offPx / Math.max(1, rowHeights[rowPos.idx] ?? defaultRowHeightPx));
+          } else {
+            const fromColStartPx = getColAnchorPx(xmlImg.fromCol, colWidths, defaultColWidthPx);
+            const fromRowStartPx = getRowAnchorPx(xmlImg.fromRow, rowHeights, defaultRowHeightPx);
+            const fromOffXPx = (xmlImg.fromColOffEmu || 0) / 9525;
+            const fromOffYPx = (xmlImg.fromRowOffEmu || 0) / 9525;
+            left = Math.max(0, Math.round(fromColStartPx + fromOffXPx));
+            top = Math.max(0, Math.round(fromRowStartPx + fromOffYPx));
+
+            const fromColW = colWidths[xmlImg.fromCol] ?? defaultColWidthPx;
+            const fromRowH = rowHeights[xmlImg.fromRow] ?? defaultRowHeightPx;
+            tlCol = xmlImg.fromCol + Math.min(0.999, Math.max(0, fromOffXPx / Math.max(1, fromColW)));
+            tlRow = xmlImg.fromRow + Math.min(0.999, Math.max(0, fromOffYPx / Math.max(1, fromRowH)));
+          }
 
           let brCol: number | undefined;
           let brRow: number | undefined;
@@ -1409,69 +1601,45 @@ function extractSheetSnapshotFromWorksheet(
           let rawBoxH = 80;
 
           if (typeof xmlImg.toCol === 'number' && typeof xmlImg.toRow === 'number') {
-            const toColStartPx = getColAnchorPx(xmlImg.toCol, colWidths);
-            const toRowStartPx = getRowAnchorPx(xmlImg.toRow, rowHeights);
+            const toColStartPx = getColAnchorPx(xmlImg.toCol, colWidths, defaultColWidthPx);
+            const toRowStartPx = getRowAnchorPx(xmlImg.toRow, rowHeights, defaultRowHeightPx);
             const toOffXPx = (xmlImg.toColOffEmu || 0) / 9525;
             const toOffYPx = (xmlImg.toRowOffEmu || 0) / 9525;
             const right = toColStartPx + toOffXPx;
             const bottom = toRowStartPx + toOffYPx;
-            const toColW = colWidths[xmlImg.toCol] ?? DEFAULT_SHEET_COL_PX;
+            const toColW = colWidths[xmlImg.toCol] ?? defaultColWidthPx;
             const toRowH = rowHeights[xmlImg.toRow] ?? defaultRowHeightPx;
-            brCol = xmlImg.toCol + Math.min(0.99, Math.max(0, toOffXPx / Math.max(1, toColW)));
-            brRow = xmlImg.toRow + Math.min(0.99, Math.max(0, toOffYPx / Math.max(1, toRowH)));
-            rawBoxW = Math.max(20, Math.round(right - left));
-            rawBoxH = Math.max(20, Math.round(bottom - top));
+            brCol = xmlImg.toCol + Math.min(0.999, Math.max(0, toOffXPx / Math.max(1, toColW)));
+            brRow = xmlImg.toRow + Math.min(0.999, Math.max(0, toOffYPx / Math.max(1, toRowH)));
+            rawBoxW = Math.max(16, Math.round(right - left));
+            rawBoxH = Math.max(16, Math.round(bottom - top));
           } else if (xmlImg.extCxEmu || xmlImg.extCyEmu) {
-            rawBoxW = Math.max(20, Math.round((xmlImg.extCxEmu || 1524000) / 9525));
-            rawBoxH = Math.max(20, Math.round((xmlImg.extCyEmu || 762000) / 9525));
+            rawBoxW = Math.max(16, Math.round((xmlImg.extCxEmu || 1524000) / 9525));
+            rawBoxH = Math.max(16, Math.round((xmlImg.extCyEmu || 762000) / 9525));
+            const endColPos = pxOffsetToAnchorCoord(left + rawBoxW, colWidths, defaultColWidthPx);
+            const endRowPos = pxOffsetToAnchorCoord(top + rawBoxH, rowHeights, defaultRowHeightPx);
+            brCol = endColPos.idx + Math.min(0.999, endColPos.offPx / Math.max(1, colWidths[endColPos.idx] ?? defaultColWidthPx));
+            brRow = endRowPos.idx + Math.min(0.999, endRowPos.offPx / Math.max(1, rowHeights[endRowPos.idx] ?? defaultRowHeightPx));
+          } else if (xmlImg.naturalWidth && xmlImg.naturalHeight) {
+            rawBoxW = Math.min(360, Math.max(24, xmlImg.naturalWidth));
+            rawBoxH = Math.min(220, Math.max(24, xmlImg.naturalHeight));
           }
 
           let finalW = rawBoxW;
           let finalH = rawBoxH;
 
-          // Center proportionally (object-contain) inside an encompassing header merge when image lives inside merged area
-          const anchorEndCol = typeof xmlImg.toCol === 'number' ? xmlImg.toCol : xmlImg.fromCol;
-          const anchorEndRow = typeof xmlImg.toRow === 'number' ? xmlImg.toRow : xmlImg.fromRow;
-          const enclosingMerge = parsedMerges.find(
-            (m) =>
-              xmlImg.fromRow >= m.startRow &&
-              anchorEndRow <= m.endRow &&
-              xmlImg.fromCol >= m.startCol &&
-              anchorEndCol <= m.endCol
-          );
-
-          if (enclosingMerge && xmlImg.naturalWidth && xmlImg.naturalHeight) {
-            const mergeLeft = getColAnchorPx(enclosingMerge.startCol, colWidths);
-            const mergeTop = getRowAnchorPx(enclosingMerge.startRow, rowHeights);
-            const mergeRight = getColAnchorPx(enclosingMerge.endCol + 1, colWidths);
-            const mergeBottom = getRowAnchorPx(enclosingMerge.endRow + 1, rowHeights);
-            const mergeW = Math.max(24, mergeRight - mergeLeft);
-            const mergeH = Math.max(24, mergeBottom - mergeTop);
-
+          // Keep exact XML anchor origin (left, top) and preserve natural aspect ratio inside the anchor bounds without shifting into a merge center
+          if (xmlImg.naturalWidth && xmlImg.naturalHeight && rawBoxW > 0 && rawBoxH > 0) {
             const natRatio = xmlImg.naturalWidth / xmlImg.naturalHeight;
-            const maxAllowedW = Math.min(rawBoxW, Math.max(20, mergeW - 8));
-            const maxAllowedH = Math.min(rawBoxH, Math.max(20, mergeH - 6));
-
-            if (maxAllowedW / Math.max(1, maxAllowedH) > natRatio) {
-              finalH = Math.round(maxAllowedH);
-              finalW = Math.max(20, Math.round(finalH * natRatio));
-            } else {
-              finalW = Math.round(maxAllowedW);
-              finalH = Math.max(20, Math.round(finalW / natRatio));
-            }
-
-            left = Math.max(0, Math.round(mergeLeft + (mergeW - finalW) / 2));
-            top = Math.max(0, Math.round(mergeTop + (mergeH - finalH) / 2));
-          } else if (xmlImg.naturalWidth && xmlImg.naturalHeight) {
-            const natRatio = xmlImg.naturalWidth / xmlImg.naturalHeight;
-            if (rawBoxW / Math.max(1, rawBoxH) > natRatio) {
-              finalH = rawBoxH;
-              finalW = Math.max(20, Math.round(finalH * natRatio));
-              left = Math.max(0, Math.round(left + (rawBoxW - finalW) / 2));
-            } else {
-              finalW = rawBoxW;
-              finalH = Math.max(20, Math.round(finalW / natRatio));
-              top = Math.max(0, Math.round(top + (rawBoxH - finalH) / 2));
+            const boxRatio = rawBoxW / rawBoxH;
+            if (Math.abs(boxRatio - natRatio) / Math.max(0.01, natRatio) > 0.08) {
+              if (boxRatio > natRatio) {
+                finalH = rawBoxH;
+                finalW = Math.max(16, Math.round(finalH * natRatio));
+              } else {
+                finalW = rawBoxW;
+                finalH = Math.max(16, Math.round(finalW / natRatio));
+              }
             }
           }
 
@@ -1487,7 +1655,7 @@ function extractSheetSnapshotFromWorksheet(
             tlRow,
             brCol,
             brRow,
-            editAs: xmlImg.editAs || 'oneCell'
+            editAs: xmlImg.editAs || (xmlImg.anchorKind === 'absoluteanchor' ? 'absolute' : 'oneCell')
           });
         } catch (imgErr) {
           console.warn('No se pudo calcular anclaje XML de imagen Excel:', imgErr);
@@ -1504,10 +1672,10 @@ function extractSheetSnapshotFromWorksheet(
           if (!dataUrl) continue;
 
           const rng = imgRef.range || {};
-          const tlCol = normalizeAnchorCoord(rng.tl, 'col');
-          const tlRow = normalizeAnchorCoord(rng.tl, 'row');
-          const left = Math.max(0, Math.round(getColAnchorPx(tlCol, colWidths)));
-          const top = Math.max(0, Math.round(getRowAnchorPx(tlRow, rowHeights)));
+          const tlCol = normalizeAnchorCoord(rng.tl, 'col', defaultColWidthPx);
+          const tlRow = normalizeAnchorCoord(rng.tl, 'row', defaultRowHeightPx);
+          const left = Math.max(0, Math.round(getColAnchorPx(tlCol, colWidths, defaultColWidthPx)));
+          const top = Math.max(0, Math.round(getRowAnchorPx(tlRow, rowHeights, defaultRowHeightPx)));
 
           let brCol: number | undefined;
           let brRow: number | undefined;
@@ -1515,17 +1683,17 @@ function extractSheetSnapshotFromWorksheet(
           let height = 80;
 
           if (rng.br) {
-            brCol = normalizeAnchorCoord(rng.br, 'col');
-            brRow = normalizeAnchorCoord(rng.br, 'row');
-            const brLeft = getColAnchorPx(brCol, colWidths);
-            const brTop = getRowAnchorPx(brRow, rowHeights);
-            width = Math.max(20, Math.round(brLeft - left));
-            height = Math.max(20, Math.round(brTop - top));
+            brCol = normalizeAnchorCoord(rng.br, 'col', defaultColWidthPx);
+            brRow = normalizeAnchorCoord(rng.br, 'row', defaultRowHeightPx);
+            const brLeft = getColAnchorPx(brCol, colWidths, defaultColWidthPx);
+            const brTop = getRowAnchorPx(brRow, rowHeights, defaultRowHeightPx);
+            width = Math.max(16, Math.round(brLeft - left));
+            height = Math.max(16, Math.round(brTop - top));
           } else if (rng.ext && (rng.ext.width || rng.ext.height)) {
             const rawW = Number(rng.ext.width || 160);
             const rawH = Number(rng.ext.height || 80);
-            width = Math.max(20, Math.round(rawW > 5000 ? rawW / 9525 : rawW));
-            height = Math.max(20, Math.round(rawH > 5000 ? rawH / 9525 : rawH));
+            width = Math.max(16, Math.round(rawW > 5000 ? rawW / 9525 : rawW));
+            height = Math.max(16, Math.round(rawH > 5000 ? rawH / 9525 : rawH));
           }
 
           extractedImages.push({
@@ -1561,6 +1729,7 @@ function extractSheetSnapshotFromWorksheet(
     colWidths,
     rowHeights,
     defaultRowHeightPx,
+    defaultColWidthPx,
     merges: parsedMerges,
     cellStyles,
     cellFormulas,
@@ -1685,7 +1854,7 @@ export async function parseExcelFileToUploadedDocument(
     rawBase64 = arrayBufferToBase64DataUrl(workingBuffer);
   }
 
-  const themeColors = await extractThemeColorsFromXlsxBuffer(workingBuffer);
+  const wbMeta = await extractWorkbookMetaFromXlsxBuffer(workingBuffer);
   const rawXmlImagesBySheet = await extractDrawingImagesFromXlsxBuffer(workingBuffer);
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(workingBuffer);
@@ -1705,10 +1874,11 @@ export async function parseExcelFileToUploadedDocument(
       ws,
       workbook,
       wbDate1904,
-      themeColors,
+      wbMeta.themeColors,
       sIdx,
       true,
-      rawXmlImagesBySheet[sIdx]
+      rawXmlImagesBySheet[sIdx],
+      wbMeta
     );
     if ((snap.totalColumns || 0) > maxColsGlobal) maxColsGlobal = snap.totalColumns || 0;
     totalRowsGlobal += snap.totalRows || snap.rows.length;
@@ -1819,14 +1989,18 @@ export async function parseUniversalFileToUploadedDocument(
 export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promise<string> {
   const wb = new ExcelJS.Workbook();
   let loadedFromRaw = false;
-  let themeColors = OFFICE_THEME_COLORS;
+  let wbMeta: WorkbookXlsxMeta = {
+    themeColors: OFFICE_THEME_COLORS,
+    hasCustomFmt14: false,
+    hasCustomFmt22: false
+  };
 
   const baseRawSource = doc.masterRawBase64 || doc.rawBase64;
   if (baseRawSource) {
     try {
       const bytes = base64ToUint8Array(baseRawSource);
       const rawBuf = bytes.buffer as ArrayBuffer;
-      themeColors = await extractThemeColorsFromXlsxBuffer(rawBuf);
+      wbMeta = await extractWorkbookMetaFromXlsxBuffer(rawBuf);
       await wb.xlsx.load(rawBuf);
       loadedFromRaw = wb.worksheets.length > 0;
     } catch (e) {
@@ -1880,7 +2054,7 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
     }
 
     const origSnapshot = existedInRaw
-      ? extractSheetSnapshotFromWorksheet(ws, wb, wbDate1904, themeColors, sIdx, false)
+      ? extractSheetSnapshotFromWorksheet(ws, wb, wbDate1904, wbMeta.themeColors, sIdx, false, undefined, wbMeta)
       : null;
 
     if (existedInRaw && targetName && ws.name !== targetName && !existingNames.has(targetName)) {
@@ -1889,7 +2063,7 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
       existingNames.add(targetName);
     }
 
-    if (sheet.tabColor && (!origSnapshot || sheet.tabColor !== origSnapshot.tabColor)) {
+    if (sheet.tabColor && (!origSnapshot || normalizeColorHexCompare(sheet.tabColor) !== normalizeColorHexCompare(origSnapshot.tabColor))) {
       ws.properties.tabColor = { argb: hexToArgb(sheet.tabColor) };
     }
 
@@ -1966,6 +2140,66 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
     const totalRowsToWrite = Math.max(sheetRows.length, styledMaxRow + 1);
     const origRowCount = origSnapshot?.rows?.length || 0;
 
+    // Precompute merge plan BEFORE cell loop and unmerge obsolete/shifted merges first
+    // so cell.isMerged NEVER skips cells that were unmerged or shifted!
+    const horizontalMergeCheck = new Set<string>();
+    const horizontalMergedOrigins = new Set<string>();
+    const mergedChildWriteSkip = new Set<string>();
+    const targetMerges = Array.isArray(sheet.merges) ? sheet.merges : [];
+    const targetMergeRefsSet = new Set<string>();
+
+    for (const m of targetMerges) {
+      if (
+        !m ||
+        !Number.isFinite(m.startRow) ||
+        !Number.isFinite(m.startCol) ||
+        !Number.isFinite(m.endRow) ||
+        !Number.isFinite(m.endCol)
+      ) {
+        continue;
+      }
+      const r1 = m.startRow + rowOffset;
+      const r2 = m.endRow + rowOffset;
+      targetMergeRefsSet.add(`${getExcelColLetter(m.startCol)}${r1}:${getExcelColLetter(m.endCol)}${r2}`);
+      if (m.endCol > m.startCol) {
+        horizontalMergedOrigins.add(`${m.startRow}-${m.startCol}`);
+        for (let rr = m.startRow; rr <= m.endRow; rr++) {
+          horizontalMergeCheck.add(`${rr}-${m.startCol}`);
+        }
+      }
+      for (let rr = m.startRow; rr <= m.endRow; rr++) {
+        for (let cc = m.startCol; cc <= m.endCol; cc++) {
+          if (rr !== m.startRow || cc !== m.startCol) {
+            mergedChildWriteSkip.add(`${rr}-${cc}`);
+          }
+        }
+      }
+    }
+
+    const rawExistingMerges: string[] = Array.isArray((ws as any).model?.merges)
+      ? [...(ws as any).model.merges]
+      : Object.keys((ws as any)._merges || {});
+    const existingMergesSet = new Set<string>(rawExistingMerges);
+
+    const hasRemovedMerges = existedInRaw && rawExistingMerges.some(ref => !targetMergeRefsSet.has(ref));
+    const hasAddedMerges = existedInRaw && Array.from(targetMergeRefsSet).some(ref => !existingMergesSet.has(ref));
+    const editedStyleCoordsSet = Array.isArray(sheet.editedStyleCoords)
+      ? new Set<string>(sheet.editedStyleCoords)
+      : null;
+    const isStructurallyShifted =
+      existedInRaw &&
+      (Boolean(editedStyleCoordsSet?.has('*')) || hasRemovedMerges || hasAddedMerges);
+
+    if (hasRemovedMerges) {
+      for (const existRef of rawExistingMerges) {
+        if (!targetMergeRefsSet.has(existRef)) {
+          try {
+            ws.unMergeCells(existRef);
+          } catch {}
+        }
+      }
+    }
+
     // Precompute template row styling & default row height from origSnapshot for newly appended rows
     const templateColStyle: Record<number, {
       numFmt?: string;
@@ -2003,50 +2237,21 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
     }
 
     const colMinExpandedWidth: Record<number, number> = {};
-    const horizontalMergeCheck = new Set<string>();
-    const mergedChildWriteSkip = new Set<string>();
-    if (Array.isArray(sheet.merges)) {
-      for (const m of sheet.merges) {
-        if (
-          !m ||
-          !Number.isFinite(m.startRow) ||
-          !Number.isFinite(m.startCol) ||
-          !Number.isFinite(m.endRow) ||
-          !Number.isFinite(m.endCol)
-        ) {
-          continue;
-        }
-        if (m.endCol > m.startCol) {
-          for (let rr = m.startRow; rr <= m.endRow; rr++) {
-            horizontalMergeCheck.add(`${rr}-${m.startCol}`);
-          }
-        }
-        for (let rr = m.startRow; rr <= m.endRow; rr++) {
-          for (let cc = m.startCol; cc <= m.endCol; cc++) {
-            if (rr !== m.startRow || cc !== m.startCol) {
-              mergedChildWriteSkip.add(`${rr}-${cc}`);
-            }
-          }
-        }
-      }
-    }
-
-    const editedStyleCoordsSet = Array.isArray(sheet.editedStyleCoords)
-      ? new Set<string>(sheet.editedStyleCoords)
-      : null;
 
     for (let rIdx = 0; rIdx < totalRowsToWrite; rIdx++) {
       const rowArr = sheetRows[rIdx] || [];
+      const rowHasAnyDataInNewRow = rowArr.some(v => v !== null && v !== undefined && v !== '');
       const excelRowNum = rIdx + rowOffset;
       const excelRow = ws.getRow(excelRowNum);
 
       const newRowPx = sheet.rowHeights?.[rIdx];
       const origRowPx = origSnapshot?.rowHeights?.[rIdx];
-      if (newRowPx && (!existedInRaw || Math.abs(newRowPx - (origRowPx ?? newRowPx)) >= 2)) {
+      if (newRowPx && (!existedInRaw || Math.abs(newRowPx - (origRowPx ?? 0)) >= 2)) {
         excelRow.height = Math.max(6, Number((newRowPx / 1.333).toFixed(1)));
+      } else if (isStructurallyShifted && origRowPx && !newRowPx) {
+        excelRow.height = sheet.defaultRowHeightPx ? Number((sheet.defaultRowHeightPx / 1.333).toFixed(1)) : 15;
       } else if (existedInRaw && rIdx >= origRowCount && !excelRow.height) {
-        const hasAnyDataInNewRow = rowArr.some(v => v !== null && v !== undefined && v !== '');
-        if (hasAnyDataInNewRow) {
+        if (rowHasAnyDataInNewRow) {
           excelRow.height = templateRowHeight;
         }
       }
@@ -2084,6 +2289,7 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
           origFormula === targetFormula;
 
         let wroteDateCell = false;
+        let wroteTimeOnlyCell = false;
         if (!isCellValueUnchanged) {
           if (targetFormula && targetFormula.startsWith('=')) {
             cell.value = { formula: targetFormula.slice(1), result: rawVal ?? undefined };
@@ -2091,19 +2297,34 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
             if (isExcelDateNumFmt(targetNumFmt) && rawVal >= 0 && rawVal < 2958466) {
               cell.value = excelSerialToUtcDate(rawVal, wbDate1904);
               wroteDateCell = true;
+              wroteTimeOnlyCell = isTimeOnlyNumFmt(targetNumFmt);
             } else {
               cell.value = rawVal;
             }
           } else if (typeof rawVal === 'string') {
             const trimmed = rawVal.trim();
+            const shouldTryTime =
+              isTimeOnlyNumFmt(targetNumFmt) ||
+              isTimeOnlyNumFmt(origNumFmt) ||
+              (cell.value instanceof Date &&
+                cell.value.getUTCFullYear() <= 1900 &&
+                (cell.value.getUTCDate() === 30 || cell.value.getUTCDate() === 31));
+            const parsedTimeOnly = shouldTryTime ? parseTimeOnlyToUtcDate(trimmed) : null;
+
             const shouldTryDate =
-              isExcelDateNumFmt(targetNumFmt) ||
-              cell.value instanceof Date ||
-              isExplicitDateInputString(trimmed);
+              !parsedTimeOnly &&
+              (isExcelDateNumFmt(targetNumFmt) ||
+                cell.value instanceof Date ||
+                isExplicitDateInputString(trimmed));
             const parsedUtcDate = shouldTryDate
               ? parseFlexibleDateToUtcDate(trimmed, targetNumFmt || 'dd/mm/yyyy')
               : null;
-            if (parsedUtcDate) {
+
+            if (parsedTimeOnly) {
+              cell.value = parsedTimeOnly;
+              wroteDateCell = true;
+              wroteTimeOnlyCell = true;
+            } else if (parsedUtcDate) {
               cell.value = parsedUtcDate;
               wroteDateCell = true;
             } else if (
@@ -2129,20 +2350,25 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
           }
         }
 
-        // Strict in-place binary patching: when user edited ONLY cell values on existing raw cells, keep original styles/borders/fonts/fills/alignments 100% untouched
+        // Strict in-place binary patching: isolate cell.style BEFORE any mutation so shared ExcelJS xf styles NEVER bleed across unrelated cells!
         const allowStyleMutation =
           !existedInRaw ||
           rIdx >= origRowCount ||
+          isStructurallyShifted ||
           editedStyleCoordsSet === null ||
           editedStyleCoordsSet.has(coord);
 
         if (!allowStyleMutation) {
           if (wroteDateCell) {
-            const finalDateFmt = isExcelDateNumFmt(origNumFmt) ? origNumFmt : 'dd/mm/yyyy';
-            if (cell.numFmt !== finalDateFmt) {
+            const finalDateFmt = wroteTimeOnlyCell
+              ? (isTimeOnlyNumFmt(origNumFmt) ? origNumFmt : 'h:mm')
+              : (isExcelDateNumFmt(origNumFmt) ? origNumFmt : 'dd/mm/yyyy');
+            const currentCellFmtNorm = normalizeBuiltInExcelNumFmt(cell.numFmt, wbMeta);
+            if (currentCellFmtNorm !== finalDateFmt && cell.numFmt !== finalDateFmt) {
+              isolateCellStyle(cell);
               cell.numFmt = finalDateFmt;
             }
-            if ((colMinExpandedWidth[cIdx] || 0) < 13.5) {
+            if (!wroteTimeOnlyCell && (colMinExpandedWidth[cIdx] || 0) < 13.5) {
               colMinExpandedWidth[cIdx] = 13.5;
             }
           }
@@ -2151,14 +2377,19 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
 
         // Strict diff-only style patching: untouched styles keep original theme, tint, fills, borders, numFmt & fonts 100% intact
         if (wroteDateCell) {
-          const finalDateFmt = isExcelDateNumFmt(targetNumFmt) ? targetNumFmt : 'dd/mm/yyyy';
-          if (cell.numFmt !== finalDateFmt) {
+          const finalDateFmt = wroteTimeOnlyCell
+            ? (isTimeOnlyNumFmt(targetNumFmt) ? targetNumFmt : 'h:mm')
+            : (isExcelDateNumFmt(targetNumFmt) ? targetNumFmt : 'dd/mm/yyyy');
+          const currentCellFmtNorm = normalizeBuiltInExcelNumFmt(cell.numFmt, wbMeta);
+          if (currentCellFmtNorm !== finalDateFmt && cell.numFmt !== finalDateFmt) {
+            isolateCellStyle(cell);
             cell.numFmt = finalDateFmt;
           }
-          if ((colMinExpandedWidth[cIdx] || 0) < 13.5) {
+          if (!wroteTimeOnlyCell && (colMinExpandedWidth[cIdx] || 0) < 13.5) {
             colMinExpandedWidth[cIdx] = 13.5;
           }
         } else if (targetNumFmt !== origNumFmt) {
+          isolateCellStyle(cell);
           if (targetNumFmt) {
             cell.numFmt = targetNumFmt;
           } else if (existedInRaw && rIdx < origRowCount) {
@@ -2166,9 +2397,10 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
           }
         }
 
-        const newBg = newSt?.bgColor || '';
-        const origBg = origSt?.bgColor || '';
+        const newBg = normalizeColorHexCompare(newSt?.bgColor);
+        const origBg = normalizeColorHexCompare(origSt?.bgColor);
         if (newBg !== origBg) {
+          isolateCellStyle(cell);
           if (newBg) {
             cell.fill = {
               type: 'pattern',
@@ -2180,32 +2412,40 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
           }
         }
 
+        const nextTextColor = normalizeColorHexCompare(newSt?.textColor);
+        const origTextColor = normalizeColorHexCompare(origSt?.textColor);
+        const nextFontFamily = newSt?.fontFamily?.trim() || '';
+        const origFontFamily = origSt?.fontFamily?.trim() || '';
+        const fontFamilyActuallyChanged = Boolean(nextFontFamily && nextFontFamily !== origFontFamily);
+
         const fontChanged =
-          (newSt?.textColor || '') !== (origSt?.textColor || '') ||
+          nextTextColor !== origTextColor ||
           Boolean(newSt?.bold) !== Boolean(origSt?.bold) ||
           Boolean(newSt?.italic) !== Boolean(origSt?.italic) ||
           Boolean(newSt?.underline) !== Boolean(origSt?.underline) ||
           Boolean(newSt?.strike) !== Boolean(origSt?.strike) ||
           (newSt?.fontSize || 0) !== (origSt?.fontSize || 0) ||
-          (newSt?.fontFamily || '') !== (origSt?.fontFamily || '');
+          fontFamilyActuallyChanged;
         if (fontChanged && newSt) {
+          isolateCellStyle(cell);
           const nextFont: Partial<ExcelJS.Font> = cloneStyleObj(tplDefault?.font || cell.font || {});
-          if ((newSt.fontFamily || '') !== (origSt?.fontFamily || '')) nextFont.name = newSt.fontFamily || 'Calibri';
+          if (fontFamilyActuallyChanged) nextFont.name = nextFontFamily;
           if ((newSt.fontSize || 0) !== (origSt?.fontSize || 0) && newSt.fontSize) nextFont.size = newSt.fontSize;
           if (Boolean(newSt.bold) !== Boolean(origSt?.bold)) nextFont.bold = Boolean(newSt.bold);
           if (Boolean(newSt.italic) !== Boolean(origSt?.italic)) nextFont.italic = Boolean(newSt.italic);
           if (Boolean(newSt.underline) !== Boolean(origSt?.underline)) nextFont.underline = Boolean(newSt.underline);
           if (Boolean(newSt.strike) !== Boolean(origSt?.strike)) nextFont.strike = Boolean(newSt.strike);
-          if ((newSt.textColor || '') !== (origSt?.textColor || '')) {
-            nextFont.color = newSt.textColor ? { argb: hexToArgb(newSt.textColor) } : undefined;
+          if (nextTextColor !== origTextColor) {
+            nextFont.color = nextTextColor ? { argb: hexToArgb(nextTextColor) } : undefined;
           }
           cell.font = nextFont;
-        } else if (tplDefault?.font && rawVal !== null && rawVal !== undefined && rawVal !== '' && !newSt?.textColor && !newSt?.bold && !newSt?.italic && !newSt?.fontSize && !newSt?.fontFamily) {
+        } else if (tplDefault?.font && rowHasAnyDataInNewRow && !newSt?.textColor && !newSt?.bold && !newSt?.italic && !newSt?.fontSize && !newSt?.fontFamily) {
+          isolateCellStyle(cell);
           cell.font = cloneStyleObj(tplDefault.font);
         }
 
         const effectiveNewAlign =
-          !newSt?.align && origSt?.align === 'justify' && !editedStyleCoordsSet?.has(coord)
+          !newSt?.align && origSt?.align === 'justify' && !editedStyleCoordsSet?.has(coord) && !isStructurallyShifted
             ? 'justify'
             : (newSt?.align || '');
         const alignChanged =
@@ -2213,6 +2453,7 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
           (newSt?.valign || '') !== (origSt?.valign || '') ||
           Boolean(newSt?.wrapText) !== Boolean(origSt?.wrapText);
         if (alignChanged) {
+          isolateCellStyle(cell);
           const nextAlign: Partial<ExcelJS.Alignment> = cloneStyleObj(tplDefault?.alignment || cell.alignment || {});
           if (effectiveNewAlign !== (origSt?.align || '')) {
             nextAlign.horizontal = effectiveNewAlign ? (effectiveNewAlign as ExcelJS.Alignment['horizontal']) : undefined;
@@ -2221,16 +2462,19 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
           if (Boolean(newSt?.wrapText) !== Boolean(origSt?.wrapText)) nextAlign.wrapText = Boolean(newSt?.wrapText);
           cell.alignment = nextAlign;
         } else if (!existedInRaw && newSt && !cell.alignment?.vertical) {
+          isolateCellStyle(cell);
           cell.alignment = { ...(cloneStyleObj(cell.alignment || {})), vertical: 'middle' };
         } else if (tplDefault?.alignment && rawVal !== null && rawVal !== undefined && rawVal !== '' && !newSt?.align && !newSt?.valign && !newSt?.wrapText) {
+          isolateCellStyle(cell);
           cell.alignment = cloneStyleObj(tplDefault.alignment);
         }
 
-        const topChanged = (newSt?.borderTop || '') !== (origSt?.borderTop || '');
-        const rightChanged = (newSt?.borderRight || '') !== (origSt?.borderRight || '');
-        const bottomChanged = (newSt?.borderBottom || '') !== (origSt?.borderBottom || '');
-        const leftChanged = (newSt?.borderLeft || '') !== (origSt?.borderLeft || '');
+        const topChanged = normalizeBorderCssCompare(newSt?.borderTop) !== normalizeBorderCssCompare(origSt?.borderTop);
+        const rightChanged = normalizeBorderCssCompare(newSt?.borderRight) !== normalizeBorderCssCompare(origSt?.borderRight);
+        const bottomChanged = normalizeBorderCssCompare(newSt?.borderBottom) !== normalizeBorderCssCompare(origSt?.borderBottom);
+        const leftChanged = normalizeBorderCssCompare(newSt?.borderLeft) !== normalizeBorderCssCompare(origSt?.borderLeft);
         if (topChanged || rightChanged || bottomChanged || leftChanged) {
+          isolateCellStyle(cell);
           cell.border = {
             ...cloneStyleObj(tplDefault?.border || cell.border || {}),
             ...(topChanged ? { top: parseSide(newSt?.borderTop) } : {}),
@@ -2238,7 +2482,8 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
             ...(bottomChanged ? { bottom: parseSide(newSt?.borderBottom) } : {}),
             ...(leftChanged ? { left: parseSide(newSt?.borderLeft) } : {})
           };
-        } else if (tplDefault?.border && rawVal !== null && rawVal !== undefined && rawVal !== '' && !newSt?.borderTop && !newSt?.borderRight && !newSt?.borderBottom && !newSt?.borderLeft) {
+        } else if (tplDefault?.border && rowHasAnyDataInNewRow && !newSt?.borderTop && !newSt?.borderRight && !newSt?.borderBottom && !newSt?.borderLeft) {
+          isolateCellStyle(cell);
           cell.border = cloneStyleObj(tplDefault.border);
         }
       }
@@ -2256,37 +2501,17 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
       });
     }
 
-    // Apply merges (unmerge removed merges + add missing merges on existing binary, all merges on new sheets)
-    const horizontalMergedOrigins = new Set<string>();
-    const targetMerges = Array.isArray(sheet.merges) ? sheet.merges : [];
-    const targetMergeRefsSet = new Set<string>();
-    for (const m of targetMerges) {
-      const r1 = m.startRow + rowOffset;
-      const c1 = m.startCol + 1;
-      const r2 = m.endRow + rowOffset;
-      const c2 = m.endCol + 1;
-      targetMergeRefsSet.add(`${getExcelColLetter(m.startCol)}${r1}:${getExcelColLetter(m.endCol)}${r2}`);
-    }
-
-    const rawExistingMerges: string[] = Array.isArray((ws as any).model?.merges)
-      ? [...(ws as any).model.merges]
-      : Object.keys((ws as any)._merges || {});
-    const existingMergesSet = new Set<string>(rawExistingMerges);
-
-    if (existedInRaw && rawExistingMerges.length > 0) {
-      for (const existRef of rawExistingMerges) {
-        if (!targetMergeRefsSet.has(existRef)) {
-          try {
-            ws.unMergeCells(existRef);
-          } catch {}
-        }
-      }
-    }
-
+    // Apply newly created or shifted merges & isolate merged cell styles so edges never bleed
     if (targetMerges.length > 0) {
       for (const m of targetMerges) {
-        if (m.endCol > m.startCol) {
-          horizontalMergedOrigins.add(`${m.startRow}-${m.startCol}`);
+        if (
+          !m ||
+          !Number.isFinite(m.startRow) ||
+          !Number.isFinite(m.startCol) ||
+          !Number.isFinite(m.endRow) ||
+          !Number.isFinite(m.endCol)
+        ) {
+          continue;
         }
         const r1 = m.startRow + rowOffset;
         const c1 = m.startCol + 1;
@@ -2295,7 +2520,7 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
         const refRange = `${getExcelColLetter(m.startCol)}${r1}:${getExcelColLetter(m.endCol)}${r2}`;
         const masterCoord = `${m.startRow}-${m.startCol}`;
         const isNewMerge = !existedInRaw || !existingMergesSet.has(refRange);
-        const masterStyleEdited = Boolean(editedStyleCoordsSet?.has(masterCoord));
+        const masterStyleEdited = Boolean(editedStyleCoordsSet?.has(masterCoord) || isStructurallyShifted);
         if (isNewMerge) {
           try {
             ws.mergeCells(r1, c1, r2, c2);
@@ -2314,6 +2539,7 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
           for (let mr = r1; mr <= r2; mr++) {
             for (let mc = c1; mc <= c2; mc++) {
               const mCell = ws.getRow(mr).getCell(mc);
+              isolateCellStyle(mCell);
               if (masterFill && (mr !== r1 || mc !== c1)) {
                 mCell.fill = cloneStyleObj(masterFill);
               }
@@ -2385,7 +2611,7 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
             extension: normalizeImageExt(img.extension)
           });
           const tlCol = typeof img.tlCol === 'number' ? img.tlCol : img.left / DEFAULT_SHEET_COL_PX;
-          const tlRow = (typeof img.tlRow === 'number' ? img.tlRow : img.top / DEFAULT_SHEET_ROW_PX) + (rowOffset - 1);
+          const tlRow = (typeof img.tlRow === 'number' ? img.tlRow : img.top / (sheet.defaultRowHeightPx || DEFAULT_SHEET_ROW_PX)) + (rowOffset - 1);
           if (typeof img.brCol === 'number' && typeof img.brRow === 'number') {
             ws.addImage(imageId, {
               tl: { col: tlCol, row: tlRow } as any,
@@ -2580,12 +2806,12 @@ export async function createExcelDocumentFromTemplate(
 
   const outBuf = (await wb.xlsx.writeBuffer()) as ArrayBuffer;
   const rawBase64 = arrayBufferToBase64DataUrl(outBuf);
-  const themeColors = await extractThemeColorsFromXlsxBuffer(outBuf);
+  const wbMeta = await extractWorkbookMetaFromXlsxBuffer(outBuf);
   const readWb = new ExcelJS.Workbook();
   await readWb.xlsx.load(outBuf);
   const wbDate1904 = Boolean((readWb.properties as any)?.date1904);
   const sheets = readWb.worksheets.map((ws, idx) =>
-    extractSheetSnapshotFromWorksheet(ws, readWb, wbDate1904, themeColors, idx, true)
+    extractSheetSnapshotFromWorksheet(ws, readWb, wbDate1904, wbMeta.themeColors, idx, true, undefined, wbMeta)
   );
 
   return {
@@ -2687,10 +2913,10 @@ export async function openDocumentInComputerExcel(doc: UploadedDocument): Promis
     safeName = `${safeName.replace(/\.[a-z0-9]+$/i, '')}.xlsx`;
   }
 
-  // Ensure exact binary is used (either untouched original rawBase64 or diff-patched original when edited in-app)
+  // Ensure latest synced binary is used (rawBase64 holds latest synced .xlsx, falling back to masterRawBase64 or rebuilt binary)
   let base64ToUse = doc.sheetsModifiedAfterRaw
     ? await rebuildWorkbookBase64FromDocOffThread(doc)
-    : (doc.masterRawBase64 || doc.rawBase64);
+    : (doc.rawBase64 || doc.masterRawBase64);
   if (!base64ToUse && doc.id && !doc.sheetsModifiedAfterRaw) {
     try {
       const targetEndpoint = isSpreadsheet

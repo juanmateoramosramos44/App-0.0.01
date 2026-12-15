@@ -304,6 +304,7 @@ export interface UploadedDocumentSheet {
   headerTextColor?: string;
   tabColor?: string;
   defaultRowHeightPx?: number;
+  defaultColWidthPx?: number;
   editedStyleCoords?: string[];
   isDeferred?: boolean;
 }
