@@ -125,7 +125,7 @@ export interface DailyRound {
   userId?: string;
   technicianId?: string;
   userEmail?: string;
-  status: 'completada' | 'en_progreso' | 'incompleta';
+  status: 'completada' | 'en_progreso' | 'incompleta' | 'reabierta' | 'pendiente';
   isReopened?: boolean;
   reopenedAt?: string;
   checkpoints: RoundCheckpoint[];
