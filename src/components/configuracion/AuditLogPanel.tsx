@@ -22,6 +22,7 @@ import {
   UserCheck,
   FileSpreadsheet
 } from 'lucide-react';
+import { DoubleConfirmDeleteModal } from '../common/DoubleConfirmDeleteModal';
 
 export const AuditLogPanel: React.FC = () => {
   const { 
@@ -29,8 +30,10 @@ export const AuditLogPanel: React.FC = () => {
     runStateAudit, 
     stateAuditResult, 
     clearAuditLogs,
+    isAdmin,
     notify 
   } = useMaintenance();
+  const [confirmClearLogsOpen, setConfirmClearLogsOpen] = useState(false);
 
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedType, setSelectedType] = useState<string>('all');
@@ -244,14 +247,9 @@ export const AuditLogPanel: React.FC = () => {
             >
               <Download className="w-4 h-4 text-blue-600" />
             </button>
-            {auditLogs.length > 0 && (
+            {isAdmin && auditLogs.length > 0 && (
               <button
-                onClick={() => {
-                  if (confirm('¿Desea limpiar el historial de auditoría? Se conservará la integridad de los datos de la app.')) {
-                    clearAuditLogs();
-                    notify('Historial de auditoría reiniciado.');
-                  }
-                }}
+                onClick={() => setConfirmClearLogsOpen(true)}
                 title="Limpiar registro"
                 className="p-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold transition-colors cursor-pointer"
               >
@@ -471,6 +469,18 @@ export const AuditLogPanel: React.FC = () => {
         </span>
         <span>Mostrando {filteredLogs.length} de {totalCount} eventos</span>
       </div>
+      <DoubleConfirmDeleteModal
+        isOpen={confirmClearLogsOpen}
+        onClose={() => setConfirmClearLogsOpen(false)}
+        onConfirm={() => {
+          clearAuditLogs();
+          notify('Historial de auditoría reiniciado.');
+          setConfirmClearLogsOpen(false);
+        }}
+        title="¿Limpiar historial visual de auditoría?"
+        itemName={`${auditLogs.length} eventos locales de auditoría`}
+        description="Se conservará la integridad de todos los registros en PostgreSQL."
+      />
     </div>
   );
 };

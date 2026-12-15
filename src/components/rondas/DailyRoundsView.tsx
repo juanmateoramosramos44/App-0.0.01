@@ -91,6 +91,9 @@ import { RoundShareModal } from './RoundShareModal';
 import { SmartMeterScannerModal, MeterScanResult } from './SmartMeterScannerModal';
 import { RoundCheckpointCard, ScannerOpenRequest, RemovePhotoRequest } from './RoundCheckpointCard';
 import { downloadRoundPdf, formatShiftName } from '../../utils/roundPdfReport';
+import { getBogotaHourMinute, parseBogotaRoundTimestampMs } from '../../utils/dateUtils';
+import { DoubleConfirmDeleteModal } from '../common/DoubleConfirmDeleteModal';
+import { isAdminUserRecord } from '../../utils/taskVisibility';
 import { Fuel } from 'lucide-react';
 
 export interface FormMeasurementField {
@@ -188,6 +191,12 @@ export const DailyRoundsView: React.FC = () => {
     notify,
     isInitialSyncDone
   } = useMaintenance();
+
+  const strictIsAdmin = useMemo(
+    () => (currentUser ? isAdminUserRecord(currentUser) : Boolean(isAdmin)),
+    [currentUser, isAdmin]
+  );
+  const strictCanDelete = strictIsAdmin && Boolean(canDeleteRecords);
 
   const { isMobile, isPhone } = useDeviceDetection();
 
@@ -505,9 +514,10 @@ export const DailyRoundsView: React.FC = () => {
   };
 
   const getCurrentShift = (): RoundShift => {
-    const hours = new Date().getHours();
-    if (hours >= 6 && hours < 14) return 'manana';
-    return 'tarde';
+    const { hour } = getBogotaHourMinute();
+    if (hour >= 6 && hour < 14) return 'manana';
+    if (hour >= 14 && hour < 22) return 'tarde';
+    return 'noche';
   };
 
   const [selectedShift, setSelectedShift] = useState<RoundShift>(getCurrentShift);
@@ -567,10 +577,14 @@ export const DailyRoundsView: React.FC = () => {
     ? (rounds.find(r => r.id === selectedRoundDetail.id) || selectedRoundDetail) 
     : null;
 
-  // Deletion modal states
+  // Deletion modal states (strict Admin double-confirm)
   const [roundToDelete, setRoundToDelete] = useState<DailyRound | null>(null);
-  const [isDeleting, setIsDeleting] = useState(false);
-  const [showDiscardActiveConfirm, setShowDiscardActiveConfirm] = useState(false);
+  const [templateDeleteAction, setTemplateDeleteAction] = useState<
+    | { kind: 'clear_all' }
+    | { kind: 'reset_default' }
+    | { kind: 'item'; item: RoundCheckpoint }
+    | null
+  >(null);
 
   // Share and PDF export modal state
   const [roundToShare, setRoundToShare] = useState<DailyRound | null>(null);
@@ -592,17 +606,17 @@ export const DailyRoundsView: React.FC = () => {
   }, [syncRoundsSilently]);
 
   const handleConfirmDelete = async () => {
-    if (!roundToDelete) return;
+    if (!roundToDelete || !strictCanDelete) return;
     const id = roundToDelete.id;
+    const wasActive = activeRound?.id === id;
     if (selectedRoundDetail?.id === id) {
       setSelectedRoundDetail(null);
     }
-    setRoundToDelete(null); // Close modal immediately
-    try {
-      deleteRound(id); // Run in background without awaiting so UI doesn't block
-    } catch (e) {
-      console.error(e);
+    await deleteRound(id);
+    if (wasActive) {
+      await cancelActiveRound();
     }
+    setRoundToDelete(null);
   };
 
   // Active round state for final submission
@@ -1173,46 +1187,29 @@ export const DailyRoundsView: React.FC = () => {
     return filledCount >= chks.length && getIncompleteCheckpoints(chks, roundTemplate).length === 0;
   }, [roundTemplate]);
 
-  // Filtered rounds list (memoized to prevent expensive re-filtering while typing in checkpoints) - strictly completed history rounds (100% compliance)
+  // Filtered rounds list (muestra TODAS las rondas almacenadas en PostgreSQL sin ocultamientos silenciosos, ordenadas en zona horaria Bogota)
   const filteredRounds = useMemo(() => {
-    const getRoundSortTime = (r: DailyRound): number => {
-      const dateStr = (r.date || '').replace(/\//g, '-').trim();
-      const [hRaw, mRaw] = (r.time || '00:00').trim().split(':');
-      let h = parseInt(hRaw || '0', 10) || 0;
-      const m = parseInt(mRaw || '0', 10) || 0;
-      if ((r.shift === 'tarde' || r.shift === 'noche') && h < 12) h += 12;
-      if (dateStr) {
-        const t = new Date(`${dateStr}T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:00`).getTime();
-        if (!isNaN(t) && t > 0) return t;
-      }
-      return new Date(r.completedAt || r.lastUpdated || 0).getTime() || 0;
-    };
-
     return (rounds || [])
       .filter(r => {
-        if (!r) return false;
-        // En el historial oficial de rondas realizadas se muestran las rondas cerradas al 100%
-        if (!isRoundTruly100(r)) {
-          return false;
-        }
+        if (!r || !r.id) return false;
         const matchesSearch = (r.technicianName || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
                               (r.date || '').includes(searchTerm) ||
                               (r.generalNotes || '').toLowerCase().includes(searchTerm.toLowerCase());
         const matchesShift = filterShift === 'todos' || r.shift === filterShift;
         return matchesSearch && matchesShift;
       })
-      .sort((a, b) => getRoundSortTime(b) - getRoundSortTime(a));
-  }, [rounds, searchTerm, filterShift, isRoundTruly100]);
+      .sort((a, b) => parseBogotaRoundTimestampMs(b) - parseBogotaRoundTimestampMs(a));
+  }, [rounds, searchTerm, filterShift]);
 
-  // Rondas en progreso o que quedaron incompletas pendientes de cargar al 100%
+  // Rondas en progreso, pendientes, reabiertas o incompletas
   const pendingIncompleteRounds = useMemo(() => {
     return (rounds || []).filter(r => {
       if (!r || !r.id) return false;
       if (r.id === activeRound?.id) return false;
-      if (r.status === 'completada' || Boolean(r.completedAt && r.technicianSignature)) return false;
-      return r.status === 'incompleta' || r.status === 'en_progreso';
+      if (r.status === 'completada' && !r.isReopened && Boolean(r.completedAt && r.technicianSignature)) return false;
+      return r.status === 'incompleta' || r.status === 'en_progreso' || r.status === 'reabierta' || r.status === 'pendiente' || r.isReopened === true || !isRoundTruly100(r);
     });
-  }, [rounds, activeRound?.id]);
+  }, [rounds, activeRound?.id, isRoundTruly100]);
 
   // Other technicians' rounds currently in progress (synced in real time across devices)
   const isMyRound = useMemo(() => {
@@ -1327,12 +1324,12 @@ export const DailyRoundsView: React.FC = () => {
                       <span>Reanudar</span>
                     </button>
                   )}
-                  {canDeleteRecords && (
+                  {strictCanDelete && (
                     <button
                       type="button"
                       onClick={() => setRoundToDelete(ipRound)}
                       className="px-3 py-2 bg-rose-600/90 hover:bg-rose-600 text-white font-bold text-xs rounded-xl transition-all shadow-sm flex items-center justify-center space-x-1.5 cursor-pointer border border-rose-400/30"
-                      title="Descartar esta ronda en curso"
+                      title="Eliminar esta ronda en curso (Solo Administrador)"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                       <span>Descartar</span>
@@ -1429,18 +1426,20 @@ export const DailyRoundsView: React.FC = () => {
                 <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
                 <span>+ Reportar Incidencia</span>
               </button>
-              <button
-                type="button"
-                disabled={isSubmittingRound}
-                onClick={() => {
-                  setShowDiscardActiveConfirm(true);
-                }}
-                className="px-3 py-1.5 text-xs text-rose-600 hover:text-rose-800 hover:bg-rose-50 rounded-xl border border-rose-200 font-semibold transition-colors flex items-center space-x-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                title="Descartar y cancelar este recorrido"
-              >
-                <Trash2 className="w-3.5 h-3.5 text-rose-500" />
-                <span>Descartar Ronda</span>
-              </button>
+              {strictCanDelete && (
+                <button
+                  type="button"
+                  disabled={isSubmittingRound}
+                  onClick={() => {
+                    setRoundToDelete(activeRound);
+                  }}
+                  className="px-3 py-1.5 text-xs text-rose-600 hover:text-rose-800 hover:bg-rose-50 rounded-xl border border-rose-200 font-semibold transition-colors flex items-center space-x-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  title="Eliminar este recorrido de la base de datos (Solo Administrador)"
+                >
+                  <Trash2 className="w-3.5 h-3.5 text-rose-500" />
+                  <span>Descartar Ronda</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -1991,7 +1990,7 @@ export const DailyRoundsView: React.FC = () => {
         </div>
       )}
 
-      {/* HISTORIAL DE RONDAS DIARIAS (Estricto 100% de cumplimiento oficial) */}
+      {/* HISTORIAL DE RONDAS DIARIAS (Visibilidad integral de todos los estados desde PostgreSQL) */}
       <div className="bg-white rounded-2xl p-6 border border-slate-200/90 shadow-xs">
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 mb-5">
           <div>
@@ -2003,14 +2002,14 @@ export const DailyRoundsView: React.FC = () => {
                 <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
                 <span>
                   {filterShift !== 'todos' || searchTerm.trim() !== ''
-                    ? `${filteredRounds.length} de ${rounds.length} rondas cargadas (En vivo)`
-                    : `${rounds.length} rondas reales cargadas al 100% (En vivo)`
+                    ? `${filteredRounds.length} de ${rounds.length} rondas registradas (En vivo)`
+                    : `${rounds.length} rondas registradas en PostgreSQL (En vivo)`
                   }
                 </span>
               </span>
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              Auditoría y registro de recorridos finalizados al 100% conforme a protocolos del hotel
+              Registro histórico y en curso de recorridos técnicos sincronizados desde PostgreSQL (zona horaria Bogotá)
             </p>
           </div>
 
@@ -2123,10 +2122,37 @@ export const DailyRoundsView: React.FC = () => {
                       )}
                     </td>
                     <td className="py-3.5 px-4">
-                      <span className="inline-flex items-center text-emerald-800 font-extrabold bg-emerald-100 px-2.5 py-0.5 rounded-md border border-emerald-300 text-[10px] shadow-2xs">
-                        <CheckCircle2 className="w-3.5 h-3.5 mr-1 text-emerald-700" />
-                        100% OK
-                      </span>
+                      {rnd.isReopened || rnd.status === 'reabierta' ? (
+                        <span className="inline-flex items-center text-amber-900 font-extrabold bg-amber-100 px-2.5 py-0.5 rounded-md border border-amber-300 text-[10px] shadow-2xs">
+                          <RefreshCw className="w-3 h-3 mr-1 text-amber-700" />
+                          Reabierta ({rnd.compliancePercentage ?? 0}%)
+                        </span>
+                      ) : rnd.status === 'en_progreso' ? (
+                        <span className="inline-flex items-center text-blue-900 font-extrabold bg-blue-100 px-2.5 py-0.5 rounded-md border border-blue-300 text-[10px] shadow-2xs">
+                          <Clock className="w-3 h-3 mr-1 text-blue-700" />
+                          En Progreso ({rnd.compliancePercentage ?? 0}%)
+                        </span>
+                      ) : rnd.status === 'pendiente' ? (
+                        <span className="inline-flex items-center text-slate-800 font-extrabold bg-slate-100 px-2.5 py-0.5 rounded-md border border-slate-300 text-[10px] shadow-2xs">
+                          <Clock className="w-3 h-3 mr-1 text-slate-600" />
+                          Pendiente
+                        </span>
+                      ) : rnd.status === 'incompleta' ? (
+                        <span className="inline-flex items-center text-rose-900 font-extrabold bg-rose-100 px-2.5 py-0.5 rounded-md border border-rose-300 text-[10px] shadow-2xs">
+                          <AlertTriangle className="w-3 h-3 mr-1 text-rose-700" />
+                          Incompleta ({rnd.compliancePercentage ?? 0}%)
+                        </span>
+                      ) : isRoundTruly100(rnd) ? (
+                        <span className="inline-flex items-center text-emerald-800 font-extrabold bg-emerald-100 px-2.5 py-0.5 rounded-md border border-emerald-300 text-[10px] shadow-2xs">
+                          <CheckCircle2 className="w-3.5 h-3.5 mr-1 text-emerald-700" />
+                          100% OK
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center text-amber-900 font-extrabold bg-amber-100 px-2.5 py-0.5 rounded-md border border-amber-300 text-[10px] shadow-2xs">
+                          <CheckCircle2 className="w-3 h-3 mr-1 text-amber-700" />
+                          Registrada ({rnd.compliancePercentage ?? 100}%)
+                        </span>
+                      )}
                     </td>
                     <td className="py-3.5 px-4 text-right space-x-1.5 whitespace-nowrap">
                       <button
@@ -2182,11 +2208,11 @@ export const DailyRoundsView: React.FC = () => {
                         </button>
                       )}
 
-                      {(canDeleteRecords || rnd.status === 'en_progreso') && (
+                      {strictCanDelete && (
                         <button
                           onClick={() => setRoundToDelete(rnd)}
                           className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 border border-slate-200 hover:border-rose-200 rounded-lg transition-colors inline-flex items-center cursor-pointer"
-                          title={rnd.status === 'en_progreso' ? "Descartar esta ronda en curso" : "Eliminar ronda"}
+                          title="Eliminar ronda (Solo Administrador)"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
@@ -2928,7 +2954,7 @@ export const DailyRoundsView: React.FC = () => {
 
               {/* Modal Footer */}
               <div className="flex items-center justify-between pt-3 border-t border-slate-200 mt-2">
-                {(canDeleteRecords || liveSelectedRoundDetail.status === 'en_progreso') ? (
+                {strictCanDelete ? (
                   <button
                     type="button"
                     onClick={() => {
@@ -2972,134 +2998,53 @@ export const DailyRoundsView: React.FC = () => {
         );
       })()}
 
-      {/* MODAL DE CONFIRMACIÓN DE DESCARTE DE RONDA EN CURSO */}
-      {showDiscardActiveConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-4">
-          <div className="bg-white rounded-2xl p-6 w-full max-w-md shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
-            <div className="flex items-start space-x-3 mb-4">
-              <div className="w-10 h-10 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center shrink-0">
-                <Trash2 className="w-5 h-5" />
-              </div>
-              <div className="flex-1">
-                <h3 className="text-base font-bold text-slate-900">
-                  ¿Descartar Ronda en Curso?
-                </h3>
-                <p className="text-xs text-slate-500 mt-1">
-                  ¿Estás seguro de que deseas descartar esta ronda en curso? Los datos registrados en este recorrido no se guardarán.
-                </p>
-              </div>
-            </div>
+      {/* MODAL DE DOBLE CONFIRMACIÓN PARA ELIMINACIÓN DE RONDA (Exclusivo Administrador) */}
+      <DoubleConfirmDeleteModal
+        isOpen={Boolean(roundToDelete && strictCanDelete)}
+        onClose={() => setRoundToDelete(null)}
+        onConfirm={handleConfirmDelete}
+        title={roundToDelete?.status === 'en_progreso' ? '¿Descartar ronda en curso?' : '¿Eliminar ronda permanentemente?'}
+        itemName={
+          roundToDelete
+            ? `${roundToDelete.date} • ${roundToDelete.time || '00:00'} — Turno ${formatShiftName(roundToDelete.shift, true)} (${roundToDelete.technicianName})`
+            : undefined
+        }
+        description="Esta acción borrará definitivamente la ronda de PostgreSQL y de todos los dispositivos conectados. Ningún dato eliminado podrá recuperarse."
+        confirmLabel={roundToDelete?.status === 'en_progreso' ? 'Descartar definitivamente' : 'Eliminar ronda'}
+      />
 
-            <div className="flex items-center justify-end space-x-2 pt-4 border-t border-slate-100">
-              <button
-                type="button"
-                onClick={() => setShowDiscardActiveConfirm(false)}
-                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl transition-colors cursor-pointer"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const targetId = activeRound?.id;
-                  setShowDiscardActiveConfirm(false);
-                  await cancelActiveRound();
-                  if (targetId) {
-                    await deleteRound(targetId);
-                  }
-                }}
-                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl transition-colors flex items-center space-x-1.5 shadow-sm cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Sí, Descartar</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL DE CONFIRMACIÓN DE ELIMINACIÓN DE RONDA */}
-      {roundToDelete && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-4">
-          <div className="bg-white rounded-2xl p-6 w-full max-w-md shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
-            <div className="flex items-start space-x-3 mb-4">
-              <div className="w-10 h-10 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center shrink-0">
-                <Trash2 className="w-5 h-5" />
-              </div>
-              <div className="flex-1">
-                <h3 className="text-base font-bold text-slate-900">
-                  {roundToDelete.status === 'en_progreso' ? '¿Descartar Ronda en Curso?' : '¿Eliminar Ronda del Historial?'}
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  {roundToDelete.status === 'en_progreso'
-                    ? 'Esta acción descartará permanentemente esta ronda en curso y la removerá de todos los dispositivos conectados.'
-                    : 'Esta acción borrará permanentemente la ronda en la base de datos de la nube y en todos los dispositivos conectados.'}
-                </p>
-              </div>
-            </div>
-
-            <div className="bg-slate-50 rounded-xl p-3.5 border border-slate-200 mb-5 space-y-2 text-xs">
-              <div className="flex justify-between items-center">
-                <span className="text-slate-500">Fecha y Hora:</span>
-                <span className="font-semibold text-slate-800">{roundToDelete.date} • {roundToDelete.time}</span>
-              </div>
-              <div className="flex justify-between items-center">
-                <span className="text-slate-500">Turno:</span>
-                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                  roundToDelete.shift === 'manana' ? 'bg-amber-100 text-amber-800' :
-                  roundToDelete.shift === 'tarde' ? 'bg-blue-100 text-blue-800' :
-                  'bg-purple-100 text-purple-800'
-                }`}>
-                  {formatShiftName(roundToDelete.shift, true)}
-                </span>
-              </div>
-              <div className="flex justify-between items-center">
-                <span className="text-slate-500">Técnico a Cargo:</span>
-                <span className="font-medium text-slate-900">{roundToDelete.technicianName}</span>
-              </div>
-              <div className="flex justify-between items-center">
-                <span className="text-slate-500">Puntos Chequeados:</span>
-                <span className="font-mono font-medium text-slate-700">{(roundToDelete.checkpoints || []).length} puntos</span>
-              </div>
-              {(roundToDelete.anomalies || []).length > 0 && (
-                <div className="flex justify-between items-center text-amber-700">
-                  <span className="font-medium">Incidencias registradas:</span>
-                  <span className="font-bold">{(roundToDelete.anomalies || []).length}</span>
-                </div>
-              )}
-            </div>
-
-            <div className="flex items-center justify-end space-x-2 pt-2 border-t border-slate-100">
-              <button
-                type="button"
-                disabled={isDeleting}
-                onClick={() => setRoundToDelete(null)}
-                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl transition-colors disabled:opacity-50"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                disabled={isDeleting}
-                onClick={handleConfirmDelete}
-                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl transition-colors flex items-center space-x-1.5 shadow-sm disabled:opacity-50"
-              >
-                {isDeleting ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>Eliminando...</span>
-                  </>
-                ) : (
-                  <>
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>{roundToDelete.status === 'en_progreso' ? 'Sí, Descartar Definitivamente' : 'Sí, Eliminar Definitivamente'}</span>
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* MODAL DE DOBLE CONFIRMACIÓN PARA PLANTILLA DE RONDAS (Exclusivo Administrador) */}
+      <DoubleConfirmDeleteModal
+        isOpen={Boolean(templateDeleteAction && strictCanDelete)}
+        onClose={() => setTemplateDeleteAction(null)}
+        onConfirm={async () => {
+          if (!templateDeleteAction || !strictCanDelete) return;
+          if (templateDeleteAction.kind === 'clear_all') {
+            await clearAllRoundTemplate();
+          } else if (templateDeleteAction.kind === 'reset_default') {
+            await resetRoundTemplateToDefault();
+          } else if (templateDeleteAction.kind === 'item') {
+            await deleteRoundTemplateItem(templateDeleteAction.item.id);
+          }
+          setTemplateDeleteAction(null);
+        }}
+        title={
+          templateDeleteAction?.kind === 'clear_all'
+            ? '¿Vaciar toda la plantilla de rondas?'
+            : templateDeleteAction?.kind === 'reset_default'
+            ? '¿Restaurar plantilla predeterminada de fábrica?'
+            : '¿Eliminar punto de la plantilla de rondas?'
+        }
+        itemName={
+          templateDeleteAction?.kind === 'item'
+            ? `${templateDeleteAction.item.title} (${templateDeleteAction.item.area})`
+            : templateDeleteAction?.kind === 'clear_all'
+            ? `${roundTemplate.length} puntos configurados`
+            : 'Plantilla completa de rondas'
+        }
+        description="Este cambio modificará permanentemente la configuración de la plantilla de rondas en PostgreSQL."
+        confirmLabel="Confirmar cambio en plantilla"
+      />
 
       {/* TEMPLATE CONFIGURATION MODAL */}
       {showTemplateModal && (
@@ -4195,26 +4140,22 @@ export const DailyRoundsView: React.FC = () => {
                     </span>
                   </div>
                   <div className="flex items-center space-x-2">
-                    {canDeleteRecords && (
+                    {strictCanDelete && (
                       <button
                         type="button"
-                        onClick={() => clearAllRoundTemplate()}
-                        className="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold rounded-lg transition-colors flex items-center space-x-1"
-                        title="Borrar todos los puntos creados"
+                        onClick={() => setTemplateDeleteAction({ kind: 'clear_all' })}
+                        className="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold rounded-lg transition-colors flex items-center space-x-1 cursor-pointer"
+                        title="Borrar todos los puntos creados (Solo Administrador)"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                         <span>Borrar Todos (Vaciar)</span>
                       </button>
                     )}
-                    {canEditSettings && (
+                    {strictCanDelete && canEditSettings && (
                       <button
                         type="button"
-                        onClick={() => {
-                          if (confirm('¿Restaurar la plantilla de rondas a los valores predeterminados de fábrica?')) {
-                            resetRoundTemplateToDefault();
-                          }
-                        }}
-                        className="text-xs text-slate-600 hover:text-slate-900 font-semibold"
+                        onClick={() => setTemplateDeleteAction({ kind: 'reset_default' })}
+                        className="text-xs text-slate-600 hover:text-slate-900 font-semibold cursor-pointer"
                       >
                         Restaurar Predeterminados
                       </button>
@@ -4414,12 +4355,12 @@ export const DailyRoundsView: React.FC = () => {
                             <span className="sm:hidden">Editar</span>
                           </button>
                         )}
-                        {canDeleteRecords && (
+                        {strictCanDelete && (
                           <button
                             type="button"
-                            onClick={() => deleteRoundTemplateItem(item.id)}
+                            onClick={() => setTemplateDeleteAction({ kind: 'item', item })}
                             className="px-2.5 py-1.5 sm:p-1.5 text-xs text-rose-600 bg-rose-50 sm:bg-transparent hover:bg-rose-100 border border-rose-200 sm:border-rose-200 hover:border-rose-300 rounded-lg transition-colors flex items-center space-x-1 font-semibold cursor-pointer"
-                            title="Eliminar de la plantilla"
+                            title="Eliminar de la plantilla (Solo Administrador)"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                             <span className="sm:hidden">Eliminar</span>

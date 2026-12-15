@@ -123,7 +123,7 @@ import {
   DEFAULT_MAX_PHOTO_BYTES
 } from '../utils/imageCompression';
 import { sendSystemNotification, playAlertSound, requestNotificationPermission, isNotificationSupported, syncPushSubscriptionWithServer, broadcastServerPushNotification, getActivePushEndpoint, getDeliveredNotificationIds, markNotificationDelivered, getQueuedNotifications } from '../lib/notifications';
-import { getLocalDateTimeString, getLocalDateString } from '../utils/dateUtils';
+import { getLocalDateTimeString, getLocalDateString, getHotelCurrentDateIso, getHotelCurrentTimeStr, getBogotaShiftRoundDateIso } from '../utils/dateUtils';
 import { performStateAudit, StateAuditResult, CANONICAL_INCIDENT_MAP, correctionsToAuditLogEntries, getInitialAuditLogs } from '../utils/stateAudit';
 import { AuditLogEntry } from '../types';
 import { safeSetItem, safeGetItem, idbSet, idbGet, idbRemove } from '../utils/safeStorage';
@@ -1720,20 +1720,20 @@ const normalizeRoundRecord = (round: DailyRound, currentActiveId?: string): Dail
 
   const isCanonicalHistorical = CANONICAL_HISTORICAL_ROUND_IDS.has(normalized.id);
 
-  const todayStr = getLocalDateString();
+  const todayStr = getHotelCurrentDateIso();
   const roundDate = (normalized.date || '').replace(/\//g, '-').trim();
 
   // REGLA CRÍTICA INELUDIBLE:
   // 1) Una ronda reabierta explícitamente por un administrador (isReopened && status === 'en_progreso')
   //    NUNCA se autocierra por fecha anterior, por 100% de puntos llenos ni por ausencia de firma.
-  // 2) Una ronda 'en_progreso' NUNCA pasa a 'completada' automáticamente aunque alcance el 100%.
+  // 2) Ninguna ronda en progreso, pendiente, reabierta o incompleta se convierte silenciosamente en completada.
   if (isExplicitlyReopened) {
     const chksReop = normalized.checkpoints || [];
     const filledReop = chksReop.filter(c => isCheckpointComplete(c)).length;
     const calcPctReop = chksReop.length > 0 ? Math.round((filledReop / chksReop.length) * 100) : 0;
     return {
       ...normalized,
-      status: 'en_progreso',
+      status: normalized.status === 'reabierta' ? 'reabierta' : 'en_progreso',
       isReopened: true,
       completedAt: undefined,
       technicianSignature: undefined,
@@ -1741,61 +1741,42 @@ const normalizeRoundRecord = (round: DailyRound, currentActiveId?: string): Dail
     };
   }
 
-  const isAlreadyCompleted = normalized.status !== 'en_progreso' && (
-    (normalized.status === 'completada' && Boolean(normalized.completedAt && normalized.technicianSignature)) ||
-    isCanonicalHistorical ||
-    (normalized.status === 'completada' && normalized.compliancePercentage === 100)
-  );
+  const isAlreadyCompleted =
+    normalized.status === 'completada' ||
+    isCanonicalHistorical;
 
   if (isAlreadyCompleted) {
     return {
       ...normalized,
       status: 'completada',
-      compliancePercentage: 100,
-      completedAt: normalized.completedAt || (normalized.date ? `${roundDate}T${normalized.time || '22:00'}:00.000Z` : new Date().toISOString()),
-      technicianSignature: normalized.technicianSignature || normalized.technicianName || 'Técnico'
-    };
-  }
-
-  // Si es la ronda activa en curso en este dispositivo, o una ronda en progreso activa del turno noche (que puede haber iniciado ayer):
-  // NUNCA alterarla ni cerrarla automáticamente mientras el técnico la esté realizando
-  const timeStr = normalized.lastHeartbeat || normalized.lastUpdated || (normalized.date && normalized.time ? `${roundDate}T${normalized.time}:00` : null);
-  const ts = timeStr ? new Date(timeStr).getTime() : 0;
-  const isNightShiftRecent = normalized.shift === 'noche' && (!ts || isNaN(ts) || (Date.now() - ts) <= 14 * 60 * 60 * 1000);
-  const isCurrentActive = Boolean(currentActiveId && normalized.id === currentActiveId);
-
-  if (normalized.status === 'en_progreso' && (isCurrentActive || isNightShiftRecent || !roundDate || roundDate === todayStr || Boolean(normalized.isReopened))) {
-    return normalized;
-  }
-
-  // Si la ronda pertenece a una fecha anterior (ayer o antes y fuera de turno activo) y no es la activa ni reabierta:
-  if (roundDate && roundDate < todayStr && !isCanonicalHistorical && !isCurrentActive && !normalized.isReopened) {
-    return {
-      ...normalized,
-      status: 'completada',
-      compliancePercentage: 100,
-      completedAt: normalized.completedAt || (normalized.date ? `${roundDate}T${normalized.time || '22:00'}:00.000Z` : new Date().toISOString()),
+      compliancePercentage: typeof normalized.compliancePercentage === 'number' ? normalized.compliancePercentage : 100,
+      completedAt: normalized.completedAt || (normalized.date ? `${roundDate || todayStr}T${normalized.time || '22:00'}:00-05:00` : new Date().toISOString()),
       technicianSignature: normalized.technicianSignature || normalized.technicianName || 'Técnico'
     };
   }
 
   const chks = normalized.checkpoints || [];
   const filledCount = chks.filter(c => isCheckpointComplete(c)).length;
-  // All points must be strictly filled (no missing points allowed for 100%)
-  const isAllPointsFilled = chks.length > 0 && filledCount >= chks.length;
+  const calcPct = chks.length > 0
+    ? Math.round((filledCount / chks.length) * 100)
+    : (typeof normalized.compliancePercentage === 'number' ? normalized.compliancePercentage : 0);
 
-  if (normalized.status !== 'en_progreso' && !normalized.isReopened && (isAllPointsFilled || isCanonicalHistorical)) {
-    return {
-      ...normalized,
-      status: 'completada',
-      compliancePercentage: 100,
-      completedAt: normalized.completedAt || (normalized.date ? `${roundDate}T${normalized.time || '22:00'}:00.000Z` : new Date().toISOString()),
-      technicianSignature: normalized.technicianSignature || normalized.technicianName || 'Técnico'
-    };
-  }
+  // Conservar íntegro el estado real almacenado en PostgreSQL (en_progreso, pendiente, reabierta, incompleta)
+  const preservedStatus =
+    normalized.status === 'en_progreso' ||
+    normalized.status === 'pendiente' ||
+    normalized.status === 'reabierta' ||
+    normalized.status === 'incompleta'
+      ? normalized.status
+      : 'incompleta';
 
-  const calcPct = chks.length > 0 ? Math.round((filledCount / chks.length) * 100) : 0;
-  return { ...normalized, status: normalized.status === 'en_progreso' ? 'en_progreso' : 'incompleta', compliancePercentage: calcPct };
+  return {
+    ...normalized,
+    status: preservedStatus as any,
+    compliancePercentage: preservedStatus === 'incompleta' || preservedStatus === 'pendiente' || preservedStatus === 'reabierta' || preservedStatus === 'en_progreso'
+      ? calcPct
+      : normalized.compliancePercentage
+  };
 };
 
   const isPhotoValidShared = (url?: string | null): boolean =>
@@ -4009,8 +3990,9 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   };
 
   const deleteRoundTemplateItem = async (id: string) => {
-    if (currentUser && !currentUser.permissions?.canDeleteRecords) {
-      notify('Acceso restringido: No tienes permisos para eliminar puntos de la plantilla.');
+    const actor = currentUserRef.current || currentUser;
+    if (!isAdminUserRecord(actor)) {
+      notify('Acceso restringido: Solo un Administrador puede eliminar puntos de la plantilla.');
       return;
     }
     const currentList = roundTemplateRef.current || [];
@@ -4060,27 +4042,26 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   };
 
   const clearAllRoundTemplate = async () => {
-    if (currentUser && !currentUser.permissions?.canDeleteRecords) {
-      notify('Acceso restringido: No tienes permisos para eliminar la plantilla.');
+    const actor = currentUserRef.current || currentUser;
+    if (!isAdminUserRecord(actor)) {
+      notify('Acceso restringido: Solo un Administrador puede vaciar la plantilla.');
       return;
     }
-    if (confirm('¿Está seguro de eliminar TODOS los puntos creados en la plantilla de rondas? Esto dejará la lista completamente en blanco para todos los usuarios en vivo.')) {
-      setRoundTemplateClearedByUser(true);
-      const allIds = Array.from(new Set([
-        ...getDeletedTemplateCheckpointIds(),
-        ...(roundTemplateRef.current || []).map(c => c?.id).filter(Boolean) as string[]
-      ]));
-      setDeletedTemplateCheckpointIds(allIds);
-      roundTemplateRef.current = [];
-      setRoundTemplate([]);
-      await saveRoundTemplateToCloud([], { deletedCheckpointIds: allIds, clearedByUser: true });
-      localStorage.removeItem('hotel_round_template');
-      if (activeRound) {
-        setActiveRound(null);
-        localStorage.removeItem(STORAGE_KEYS.ACTIVE_ROUND);
-      }
-      notify('🗑️ Plantilla de rondas vaciada y eliminada');
+    setRoundTemplateClearedByUser(true);
+    const allIds = Array.from(new Set([
+      ...getDeletedTemplateCheckpointIds(),
+      ...(roundTemplateRef.current || []).map(c => c?.id).filter(Boolean) as string[]
+    ]));
+    setDeletedTemplateCheckpointIds(allIds);
+    roundTemplateRef.current = [];
+    setRoundTemplate([]);
+    await saveRoundTemplateToCloud([], { deletedCheckpointIds: allIds, clearedByUser: true });
+    localStorage.removeItem('hotel_round_template');
+    if (activeRound) {
+      setActiveRound(null);
+      localStorage.removeItem(STORAGE_KEYS.ACTIVE_ROUND);
     }
+    notify('🗑️ Plantilla de rondas vaciada y eliminada');
   };
 
   const reorderRoundTemplate = async (startIndex: number, endIndex: number) => {
@@ -7653,8 +7634,9 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   };
 
   const deleteIncident = async (id: string) => {
-    if (currentUser && !currentUser.permissions?.canDeleteRecords) {
-      notify('Acceso restringido: No tienes permisos para eliminar registros.');
+    const actor = currentUserRef.current || currentUser;
+    if (!isAdminUserRecord(actor)) {
+      notify('Acceso restringido: Solo un Administrador puede eliminar inconvenientes.');
       return;
     }
     localActionIds.current.delete(id);
@@ -7694,7 +7676,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     try {
       await fetch(`/api/incidents/${id}`, {
         method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
       });
     } catch {}
   };
@@ -7844,7 +7829,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         replaced.map(old =>
           fetchWithTimeout(`/api/schedules/${encodeURIComponent(old.id)}`, {
             method: 'DELETE',
-            headers: { 'X-Client-Id': clientSessionId.current }
+            headers: {
+              'X-Client-Id': clientSessionId.current,
+              ...(currentUserRef.current?.id ? { 'X-User-Id': currentUserRef.current.id } : {})
+            }
           }, 8000).catch(() => {})
         )
       );
@@ -7940,7 +7928,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           replaced.map(old =>
             fetchWithTimeout(`/api/schedules/${encodeURIComponent(old.id)}`, {
               method: 'DELETE',
-              headers: { 'X-Client-Id': clientSessionId.current }
+              headers: {
+                'X-Client-Id': clientSessionId.current,
+                ...(currentUserRef.current?.id ? { 'X-User-Id': currentUserRef.current.id } : {})
+              }
             }, 8000).catch(() => {})
           )
         );
@@ -7993,6 +7984,11 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   };
 
   const deleteSchedule = async (id: string) => {
+    const actor = currentUserRef.current || currentUser;
+    if (!isAdminUserRecord(actor)) {
+      notify('Acceso restringido: Solo un Administrador puede eliminar horarios.');
+      return;
+    }
     markCollectionMutation('schedules');
     localActionIds.current.delete(id);
     trackLocalDeletion(id);
@@ -8012,7 +8008,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     try {
       const res = await fetchWithTimeout(`/api/schedules/${encodeURIComponent(id)}`, {
         method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
       }, 8000);
       ok = res.ok;
     } catch {
@@ -8126,7 +8125,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           markDeletedScheduleId(old.id);
           return fetchWithTimeout(`/api/schedules/${encodeURIComponent(old.id)}`, {
             method: 'DELETE',
-            headers: { 'X-Client-Id': clientSessionId.current }
+            headers: {
+              'X-Client-Id': clientSessionId.current,
+              ...(currentUserRef.current?.id ? { 'X-User-Id': currentUserRef.current.id } : {})
+            }
           }, 8000).catch(() => {});
         })
       );
@@ -8343,6 +8345,11 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   };
 
   const deleteMeter = async (id: string) => {
+    const actor = currentUserRef.current || currentUser;
+    if (!isAdminUserRecord(actor)) {
+      notify('Acceso restringido: Solo un Administrador puede eliminar contadores.');
+      return;
+    }
     const targetMeter = (metersRef.current || []).find(m => m.id === id || m.code === id);
     const meterId = targetMeter ? targetMeter.id : id;
     const meterCode = targetMeter?.code;
@@ -8380,7 +8387,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     try {
       await fetch(`/api/meters/${meterId}`, {
         method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
       });
     } catch {}
     notify('Contador y lecturas eliminados permanentemente');
@@ -8474,6 +8484,11 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   };
 
   const deleteMeterReading = async (id: string) => {
+    const actor = currentUserRef.current || currentUser;
+    if (!isAdminUserRecord(actor)) {
+      notify('Acceso restringido: Solo un Administrador puede eliminar lecturas.');
+      return;
+    }
     localActionIds.current.delete(id);
     trackLocalDeletion(id);
     markDeletedMeterReadingId(id);
@@ -8489,7 +8504,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     try {
       await fetch(`/api/meter-readings/${id}`, {
         method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
       });
     } catch {}
     notify('Lectura eliminada');
@@ -8702,8 +8720,9 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   };
 
   const deleteRequest = async (id: string) => {
-    if (currentUser && !currentUser.permissions?.canDeleteRecords) {
-      notify('Acceso restringido: No tienes permisos para eliminar solicitudes.');
+    const actor = currentUserRef.current || currentUser;
+    if (!isAdminUserRecord(actor)) {
+      notify('Acceso restringido: Solo un Administrador puede eliminar solicitudes.');
       return;
     }
     localActionIds.current.delete(id);
@@ -8723,7 +8742,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     try {
       await fetch(`/api/requests/${id}`, {
         method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
       });
     } catch {}
   };
@@ -8910,8 +8932,9 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   };
 
   const deleteTask = async (id: string) => {
-    if (currentUser && !currentUser.permissions?.canDeleteRecords && currentUser.role !== 'admin') {
-      notify('Acceso restringido: No tienes permisos para eliminar tareas.');
+    const actor = currentUserRef.current || currentUser;
+    if (!isAdminUserRecord(actor)) {
+      notify('Acceso restringido: Solo un Administrador puede eliminar tareas.');
       return;
     }
     localActionIds.current.delete(id);
@@ -8931,7 +8954,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     try {
       await fetch(`/api/tasks/${id}`, {
         method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
       });
     } catch {}
   };
@@ -9382,10 +9408,16 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         JSON.stringify(prevDocsSnapshot.map(d => ({ ...d, rawBase64: undefined, masterRawBase64: undefined })))
       );
       clearPendingDocRecovery(newDoc.id);
-      fetch(`/api/uploaded-documents/${encodeURIComponent(newDoc.id)}`, {
-        method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
-      }).catch(() => {});
+      const actor = currentUserRef.current || currentUser;
+      if (isAdminUserRecord(actor)) {
+        fetch(`/api/uploaded-documents/${encodeURIComponent(newDoc.id)}`, {
+          method: 'DELETE',
+          headers: {
+            'X-Client-Id': clientSessionId.current,
+            ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+          }
+        }).catch(() => {});
+      }
     };
 
     try {
@@ -9619,8 +9651,9 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   };
 
   const deleteUploadedDocument = async (id: string) => {
-    if (currentUser && !currentUser.permissions?.canDeleteRecords && currentUser.role !== 'admin') {
-      notify('Acceso restringido: No tienes permisos para eliminar documentos.');
+    const actor = currentUserRef.current || currentUser;
+    if (!isAdminUserRecord(actor)) {
+      notify('Acceso restringido: Solo un Administrador puede eliminar documentos.');
       return;
     }
     markCollectionMutation('uploadedDocuments');
@@ -9639,7 +9672,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     try {
       const res = await fetchWithTimeout(`/api/uploaded-documents/${id}`, {
         method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
       }, 10000);
       endDbSave(res.ok);
     } catch {
@@ -9744,8 +9780,9 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   };
 
   const deleteDocumentFolder = async (folderId: string) => {
-    if (currentUser && !currentUser.permissions?.canDeleteRecords && currentUser.role !== 'admin') {
-      notify('Acceso restringido: No tienes permisos para eliminar carpetas.');
+    const actor = currentUserRef.current || currentUser;
+    if (!isAdminUserRecord(actor)) {
+      notify('Acceso restringido: Solo un Administrador puede eliminar carpetas.');
       return;
     }
     markCollectionMutation('documentFolders');
@@ -9776,14 +9813,18 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     try {
       await fetchWithTimeout(`/api/document-folders/${folderId}`, {
         method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
       }, 10000);
     } catch {}
   };
 
   const clearAllUploadedDocuments = async () => {
-    if (currentUser && !currentUser.permissions?.canDeleteRecords) {
-      notify('Acceso restringido: No tienes permisos para eliminar documentos.');
+    const actor = currentUserRef.current || currentUser;
+    if (!isAdminUserRecord(actor)) {
+      notify('Acceso restringido: Solo un Administrador puede eliminar documentos.');
       return;
     }
     markCollectionMutation('uploadedDocuments');
@@ -9797,7 +9838,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       markDeletedUploadedDocumentId(docItem.id);
       fetch(`/api/uploaded-documents/${docItem.id}`, {
         method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
       }).catch(() => {});
     }
   };
@@ -9975,20 +10019,24 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   };
 
   const deleteUser = async (id: string) => {
-    if (currentUser && !currentUser.permissions?.canManageUsers && currentUser.role !== 'admin') {
-      notify('Acceso restringido: No tienes permisos para eliminar usuarios.');
+    const actor = currentUserRef.current || currentUser;
+    if (!isAdminUserRecord(actor)) {
+      notify('Acceso restringido: Solo un Administrador puede eliminar usuarios.');
       return;
     }
     const userToDeleteEmail = users.find(u => u.id === id)?.email;
-    if (currentUser && (currentUser.id === id || (currentUser.email && userToDeleteEmail && String(userToDeleteEmail).toLowerCase().trim() === String(currentUser.email).toLowerCase().trim()))) {
+    if (actor && (actor.id === id || (actor.email && userToDeleteEmail && String(userToDeleteEmail).toLowerCase().trim() === String(actor.email).toLowerCase().trim()))) {
       notify('No puedes eliminar tu propia cuenta en sesión activa.');
       return;
     }
 
     try {
-      const response = await fetch(`/api/users/${id}`, { 
+      const response = await fetch(`/api/users/${id}`, {
         method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
       });
       if (!response.ok) {
         const resErr = await response.json().catch(() => null);
@@ -10308,26 +10356,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     }
 
     const now = new Date();
-    let dateStr = customDate;
-    if (!dateStr) {
-      const currentHour = now.getHours();
-      // Turno Noche (22:00 - 06:00): Si se registra entre medianoche y las 06:59 AM, corresponde a la fecha de la noche que inició el día anterior
-      if (shift === 'noche' && currentHour < 7) {
-        const yesterday = new Date(now);
-        yesterday.setDate(yesterday.getDate() - 1);
-        const yyyy = yesterday.getFullYear();
-        const mm = String(yesterday.getMonth() + 1).padStart(2, '0');
-        const dd = String(yesterday.getDate()).padStart(2, '0');
-        dateStr = `${yyyy}-${mm}-${dd}`;
-      } else {
-        const yyyy = now.getFullYear();
-        const mm = String(now.getMonth() + 1).padStart(2, '0');
-        const dd = String(now.getDate()).padStart(2, '0');
-        dateStr = `${yyyy}-${mm}-${dd}`;
-      }
-    }
-
-    const timeStr = now.toTimeString().slice(0, 5);
+    const dateStr = customDate || getBogotaShiftRoundDateIso(shift, now);
+    const timeStr = getHotelCurrentTimeStr(now);
     const userDisplayName = currentUser?.displayName?.trim() 
       || (currentUser?.email ? (users.find(u => u.id === currentUser.id || u.email?.toLowerCase().trim() === currentUser.email?.toLowerCase().trim())?.displayName?.trim() || currentUser.email.split('@')[0]) : '')
       || 'Técnico de Turno';
@@ -10742,7 +10772,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         method: 'DELETE',
         headers: {
           'Content-Type': 'application/json',
-          'X-Client-Id': clientSessionId.current
+          'X-Client-Id': clientSessionId.current,
+          ...(currentUserRef.current?.id ? { 'X-User-Id': currentUserRef.current.id } : {})
         },
         body: JSON.stringify(payload)
       });
@@ -11467,7 +11498,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     localStorage.removeItem('active_round_draft_backup');
     idbRemove(STORAGE_KEYS.ACTIVE_ROUND).catch(() => {});
 
-    if (idsToCancel.size > 0) {
+    const actor = currentUserRef.current || currentUser;
+    if (idsToCancel.size > 0 && isAdminUserRecord(actor)) {
       idsToCancel.forEach(cancelledId => {
         localActionIds.current.delete(cancelledId);
         trackLocalDeletion(cancelledId);
@@ -11490,7 +11522,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           try {
             await fetch(`/api/rounds/${cancelledId}`, {
               method: 'DELETE',
-              headers: { 'X-Client-Id': clientSessionId.current }
+              headers: {
+                'X-Client-Id': clientSessionId.current,
+                ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+              }
             });
           } catch (err) {
             console.warn('Error deleting cancelled round from API:', err);
@@ -11498,17 +11533,15 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         })
       );
       notify('Ronda en curso descartada definitivamente.');
+    } else if (roundToCancel?.id) {
+      notify('Borrador local pausado. La ronda permanece segura en PostgreSQL.');
     }
   };
 
   const deleteRound = async (roundId: string) => {
-    const roundObj = (roundsRef.current || []).find(r => r.id === roundId);
-    const isInProgress = roundObj?.status === 'en_progreso' || 
-                         (activeRound && activeRound.id === roundId) || 
-                         (activeRoundRef.current && activeRoundRef.current.id === roundId);
-
-    if (!isInProgress && currentUser && !currentUser.permissions?.canDeleteRecords) {
-      notify('Acceso restringido: No tienes permisos para eliminar rondas.');
+    const actor = currentUserRef.current || currentUser;
+    if (!isAdminUserRecord(actor)) {
+      notify('Acceso restringido: Solo un Administrador puede eliminar rondas de PostgreSQL.');
       return;
     }
     if (setRoundsDebounceTimer.current) {
@@ -11565,12 +11598,15 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     try {
       await fetch(`/api/rounds/${roundId}`, {
         method: 'DELETE',
-        headers: { 'X-Client-Id': clientSessionId.current }
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
       });
     } catch (err) {
       console.warn('Error calling delete round API:', err);
     }
-    notify(isInProgress ? 'Ronda en curso descartada con éxito' : 'Ronda eliminada con éxito');
+    notify('Ronda eliminada con éxito');
   };
 
   const resumeRound = async (round: DailyRound) => {
@@ -12055,11 +12091,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         currentUser,
         setCurrentUser,
         isSectionAllowed,
-        canDeleteRecords: currentUser ? (
-          currentUser.email?.toLowerCase().trim() === 'juanmateoramosramos44@gmail.com' ||
-          currentUser.id === 'usr-1789230683226' ||
-          Boolean(currentUser.permissions?.canDeleteRecords)
-        ) : true,
+        canDeleteRecords: currentUser ? isAdminUserRecord(currentUser) : false,
         canEditSettings: currentUser ? (
           currentUser.email?.toLowerCase().trim() === 'juanmateoramosramos44@gmail.com' ||
           currentUser.id === 'usr-1789230683226' ||

@@ -204,14 +204,6 @@ export const Navbar: React.FC = () => {
     }
   }, [selectedTab]);
 
-  const getShift = () => {
-    const hours = new Date().getHours();
-    if (hours >= 6 && hours < 15) return { label: 'Turno Mañana (06:00 - 15:00)', icon: '🌅' };
-    if (hours >= 15 && hours < 21) return { label: 'Turno Tarde (15:00 - 21:00)', icon: '☀️' };
-    return { label: 'Turno Noche (21:00 - 06:00)', icon: '🌙' };
-  };
-
-  const currentShift = getShift();
   const pendingIncidentsCount = incidents.filter(w => w.status !== 'solucionado').length;
 
   const navigateTo = (tab: any) => {
@@ -475,10 +467,6 @@ export const Navbar: React.FC = () => {
                 </div>
               )}
 
-              <div className="flex items-center space-x-1.5 px-3 py-1 rounded-full bg-slate-800/80 text-slate-300 border border-slate-700/60">
-                <span>{currentShift.icon}</span>
-                <span>{currentShift.label}</span>
-              </div>
               {isSectionAllowed('rondas') && (
                 (activeRound && (isAdmin || isUserOwnRound(activeRound, currentUser))) ? (
                   <div 

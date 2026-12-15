@@ -358,28 +358,6 @@ async function initPostgresSchema() {
       `);
       try {
         await client.query(`
-          DO $$
-          DECLARE r RECORD;
-          BEGIN
-            FOR r IN (
-              SELECT tc.table_schema, tc.table_name, tc.constraint_name
-              FROM information_schema.table_constraints tc
-              JOIN information_schema.constraint_column_usage ccu
-                ON tc.constraint_name = ccu.constraint_name
-               AND tc.constraint_schema = ccu.constraint_schema
-              WHERE tc.constraint_type = 'FOREIGN KEY'
-                AND ccu.table_name IN ('equipments', 'cronogramas', 'pump_inspections', 'preventive_plans', 'work_orders')
-            ) LOOP
-              EXECUTE format('ALTER TABLE %I.%I DROP CONSTRAINT IF EXISTS %I', r.table_schema, r.table_name, r.constraint_name);
-            END LOOP;
-          END $$;
-          DROP TABLE IF EXISTS pump_inspections, work_orders, preventive_plans, cronogramas, equipments;
-        `);
-      } catch (dropErr) {
-        console.warn("[PostgreSQL] Notice dropping removed module tables:", (dropErr as any)?.message || dropErr);
-      }
-      try {
-        await client.query(`
           ALTER TABLE document_folders ADD COLUMN IF NOT EXISTS parent_folder_id TEXT;
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS assigned_to_ids JSONB DEFAULT '[]'::jsonb;
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS assigned_to_names JSONB DEFAULT '[]'::jsonb;
@@ -1261,6 +1239,13 @@ function isAdminUserServer(user: any): boolean {
   const email = String(user.email || '').toLowerCase().trim();
   const roleNorm = normalizeExactFullNameServer(user.role);
   const nameNorm = normalizeExactFullNameServer(user.displayName || user.name);
+  const isExplicitNonAdminRole =
+    roleNorm === 'supervisor' ||
+    roleNorm.includes('supervisor') ||
+    roleNorm === 'tecnico' ||
+    roleNorm === 'recepcion' ||
+    roleNorm === 'recepcionista';
+
   return Boolean(
     roleNorm === 'admin' ||
     roleNorm === 'administrador' ||
@@ -1270,8 +1255,7 @@ function isAdminUserServer(user: any): boolean {
     user.id === 'usr-admin-master' ||
     user.id === 'usr-1789230683226' ||
     user.id === 'usr-1789488926722' ||
-    user.permissions?.canManageUsers ||
-    user.permissions?.canEditSettings ||
+    (!isExplicitNonAdminRole && (user.permissions?.canManageUsers || user.permissions?.canEditSettings)) ||
     nameNorm === 'administrador principal' ||
     nameNorm === 'juan mateo ramos'
   );
@@ -1352,6 +1336,56 @@ async function resolveAuthoritativeUserServer(userId?: string | null): Promise<a
   const store = getCachedData();
   const found = (store.users || []).find((u: any) => u && u.id === cleanId);
   return found || null;
+}
+
+async function resolveRequestActorServer(req: express.Request): Promise<any | null> {
+  const actorId = String(
+    req.headers['x-user-id'] ||
+    (req.query?.userId as string) ||
+    (req.query?.actorId as string) ||
+    req.body?.userId ||
+    req.body?.actorId ||
+    ''
+  ).trim();
+  if (!actorId) return null;
+  return await resolveAuthoritativeUserServer(actorId);
+}
+
+async function requireStrictAdminActorServer(req: express.Request, res: express.Response): Promise<any | null> {
+  const actor = await resolveRequestActorServer(req);
+  if (!actor || !isAdminUserServer(actor)) {
+    res.status(403).json({
+      error: "Acción restringida: Solo un Administrador autorizado puede eliminar registros o archivos de PostgreSQL."
+    });
+    return null;
+  }
+  return actor;
+}
+
+function parseBogotaRoundChronoTimeServer(r: any): number {
+  if (!r || typeof r !== 'object') return 0;
+  const dateStr = String(r?.date || '').replace(/\//g, '-').trim();
+  const dateMatch = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(dateStr);
+  const rawTime = String(r?.time || '00:00').trim().toLowerCase();
+  const timeMatch = /(\d{1,2}):(\d{2})/.exec(rawTime);
+  let h = timeMatch ? (parseInt(timeMatch[1], 10) || 0) : 0;
+  const m = timeMatch ? (parseInt(timeMatch[2], 10) || 0) : 0;
+  if (rawTime.includes('p') && h < 12) h += 12;
+  else if (rawTime.includes('a') && h === 12) h = 0;
+
+  if (dateMatch) {
+    const yyyy = dateMatch[1];
+    const mm = dateMatch[2].padStart(2, '0');
+    const dd = dateMatch[3].padStart(2, '0');
+    const hh = String(Math.min(23, Math.max(0, h))).padStart(2, '0');
+    const mi = String(Math.min(59, Math.max(0, m))).padStart(2, '0');
+    const t = new Date(`${yyyy}-${mm}-${dd}T${hh}:${mi}:00-05:00`).getTime();
+    if (!isNaN(t) && t > 0) {
+      if (r?.shift === 'noche' && h < 7) return t + 24 * 60 * 60 * 1000;
+      return t;
+    }
+  }
+  return new Date(r?.completedAt || r?.lastUpdated || r?.reopenedAt || 0).getTime() || 0;
 }
 
 function isTaskVisibleToUserServer(task: any, user: any): boolean {
@@ -2452,20 +2486,7 @@ function mergeAppData(incoming: any) {
       deduped.push(r);
     }
 
-    const getRoundChronoTime = (r: any): number => {
-      const dateStr = String(r?.date || '').replace(/\//g, '-').trim();
-      const [hRaw, mRaw] = String(r?.time || '00:00').trim().split(':');
-      let h = parseInt(hRaw || '0', 10) || 0;
-      const m = parseInt(mRaw || '0', 10) || 0;
-      if ((r?.shift === 'tarde' || r?.shift === 'noche') && h < 12) h += 12;
-      if (dateStr) {
-        const t = new Date(`${dateStr}T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:00`).getTime();
-        if (!isNaN(t) && t > 0) return t;
-      }
-      return new Date(r?.completedAt || r?.lastUpdated || 0).getTime() || 0;
-    };
-
-    deduped.sort((a: any, b: any) => getRoundChronoTime(b) - getRoundChronoTime(a));
+    deduped.sort((a: any, b: any) => parseBogotaRoundChronoTimeServer(b) - parseBogotaRoundChronoTimeServer(a));
     current.rounds = deduped;
   }
 
@@ -2968,15 +2989,13 @@ app.get("/api/data", async (req, res) => {
       if (isLite) {
         const rawRounds = Array.isArray(data?.rounds) ? data.rounds : [];
         const sortedForLite = [...rawRounds].sort((a: any, b: any) => {
-          const tA = safeParseTs(a?.lastUpdated || a?.completedAt || `${a?.date || ''}T${a?.time || '00:00'}:00`);
-          const tB = safeParseTs(b?.lastUpdated || b?.completedAt || `${b?.date || ''}T${b?.time || '00:00'}:00`);
-          return tB - tA;
+          return parseBogotaRoundChronoTimeServer(b) - parseBogotaRoundChronoTimeServer(a);
         });
         const fullIds = new Set<string>();
         let recentKept = 0;
         for (const r of sortedForLite) {
           if (!r || !r.id) continue;
-          if (r.status === 'en_progreso') {
+          if (r.status === 'en_progreso' || r.status === 'reabierta' || r.status === 'pendiente' || r.isReopened) {
             fullIds.add(r.id);
           } else if (recentKept < 6) {
             fullIds.add(r.id);
@@ -3025,15 +3044,13 @@ app.get("/api/data", async (req, res) => {
   if (isLite) {
     const rawRounds = Array.isArray(data?.rounds) ? data.rounds : [];
     const sortedForLite = [...rawRounds].sort((a: any, b: any) => {
-      const tA = safeParseTs(a?.lastUpdated || a?.completedAt || `${a?.date || ''}T${a?.time || '00:00'}:00`);
-      const tB = safeParseTs(b?.lastUpdated || b?.completedAt || `${b?.date || ''}T${b?.time || '00:00'}:00`);
-      return tB - tA;
+      return parseBogotaRoundChronoTimeServer(b) - parseBogotaRoundChronoTimeServer(a);
     });
     const fullIds = new Set<string>();
     let recentKept = 0;
     for (const r of sortedForLite) {
       if (!r || !r.id) continue;
-      if (r.status === 'en_progreso') {
+      if (r.status === 'en_progreso' || r.status === 'reabierta' || r.status === 'pendiente' || r.isReopened) {
         fullIds.add(r.id);
       } else if (recentKept < 6) {
         fullIds.add(r.id);
@@ -4157,6 +4174,8 @@ function registerDeletion(id: string) {
 // Individual exact routes for compatibility and immediate multi-screen broadcasts
 
 app.delete("/api/schedules/:id", async (req, res) => {
+  const actor = await requireStrictAdminActorServer(req, res);
+  if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
   registerDeletion(id);
@@ -4177,6 +4196,8 @@ app.delete("/api/schedules/:id", async (req, res) => {
 });
 
 app.delete("/api/shift-swaps/:id", async (req, res) => {
+  const actor = await requireStrictAdminActorServer(req, res);
+  if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
   registerDeletion(id);
@@ -4428,6 +4449,8 @@ app.post("/api/tasks", async (req, res) => {
 });
 
 app.delete("/api/tasks/:id", async (req, res) => {
+  const actor = await requireStrictAdminActorServer(req, res);
+  if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
   registerDeletion(id);
@@ -4454,14 +4477,17 @@ app.get("/api/rounds/in-progress", async (_req, res) => {
       r &&
       r.id &&
       !deletedSet.has(r.id) &&
-      r.status === 'en_progreso' &&
-      !(r.completedAt && r.technicianSignature)
+      (r.status === 'en_progreso' || r.status === 'reabierta' || r.status === 'pendiente' || Boolean(r.isReopened)) &&
+      !(r.status === 'completada' && r.completedAt && r.technicianSignature)
     );
 
   if (pgPool) {
     try {
       const q = await pgPool.query(
-        `SELECT id, data FROM rounds WHERE (data->>'status') = 'en_progreso' ORDER BY updated_at DESC`
+        `SELECT id, data FROM rounds
+         WHERE (data->>'status') IN ('en_progreso', 'reabierta', 'pendiente')
+            OR COALESCE((data->>'isReopened')::boolean, false) = true
+         ORDER BY updated_at DESC`
       );
       const pgLive = (q.rows || [])
         .map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null)
@@ -5421,16 +5447,10 @@ async function saveRoundTransactionally(
       }
     }
 
-    if (photoRows.length === 0) {
-      await client.query('DELETE FROM round_photos WHERE round_id = $1', [roundId]);
-    } else {
+    if (photoRows.length > 0) {
       const keepIds = photoRows.map(p => p.id);
       const keepCids = photoRows.map(p => p.clientPhotoId);
-      // Limpiar únicamente filas eliminadas o legacy que colisionen por client_photo_id
-      await client.query(
-        'DELETE FROM round_photos WHERE round_id = $1 AND NOT (id = ANY($2::text[]))',
-        [roundId, keepIds]
-      );
+      // Solo limpiar duplicados legacy por client_photo_id; las fotos existentes se preservan íntegras
       await client.query(
         'DELETE FROM round_photos WHERE round_id = $1 AND client_photo_id = ANY($2::text[]) AND NOT (id = ANY($3::text[]))',
         [roundId, keepCids, keepIds]
@@ -5518,21 +5538,7 @@ async function saveRoundTransactionally(
 }
 
 function sortRoundsDescendingInPlace(roundsList: any[]) {
-  roundsList.sort((a: any, b: any) => {
-    const getT = (r: any) => {
-      const dateStr = String(r?.date || '').replace(/\//g, '-').trim();
-      const [hRaw, mRaw] = String(r?.time || '00:00').trim().split(':');
-      let h = parseInt(hRaw || '0', 10) || 0;
-      const m = parseInt(mRaw || '0', 10) || 0;
-      if ((r?.shift === 'tarde' || r?.shift === 'noche') && h < 12) h += 12;
-      if (dateStr) {
-        const t = new Date(`${dateStr}T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:00`).getTime();
-        if (!isNaN(t) && t > 0) return t;
-      }
-      return new Date(r?.completedAt || r?.lastUpdated || 0).getTime() || 0;
-    };
-    return getT(b) - getT(a);
-  });
+  roundsList.sort((a: any, b: any) => parseBogotaRoundChronoTimeServer(b) - parseBogotaRoundChronoTimeServer(a));
 }
 
 // Endpoint Atómico Dedicado: Guarda cabecera + 26 puntos + lecturas + fotos en 1 sola transacción PostgreSQL TODO-O-NADA
@@ -5782,6 +5788,8 @@ app.put("/api/rounds/:id", handleUpdateRoundRoute);
 app.patch("/api/rounds/:id", handleUpdateRoundRoute);
 
 app.delete("/api/rounds/:id/photos", async (req, res) => {
+  const actor = await resolveRequestActorServer(req);
+  const isStrictAdminActor = Boolean(actor && isAdminUserServer(actor));
   const { id } = req.params;
   const { photoUrl, clientPhotoId, checkpointId, fieldIndex } = req.body || {};
   const clientId = req.headers['x-client-id'] || null;
@@ -5950,6 +5958,12 @@ app.delete("/api/rounds/:id/photos", async (req, res) => {
         await client.query('ROLLBACK');
         return res.status(404).json({ error: "Round not found" });
       }
+      if (baseRound.status === 'completada' && !isStrictAdminActor) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({
+          error: "Solo un Administrador autorizado puede eliminar fotos de una ronda completada."
+        });
+      }
       const updatedRound = applyPhotoRemovalToRoundObj(baseRound);
 
       const sfMatch = rawUrl ? /^\/api\/files\/([^/?#]+)\/(?:view|content)/.exec(rawUrl) : null;
@@ -5999,6 +6013,11 @@ app.delete("/api/rounds/:id/photos", async (req, res) => {
 
   const baseRound = idx >= 0 ? store.rounds[idx] : null;
   if (!baseRound) return res.status(404).json({ error: "Round not found" });
+  if (baseRound.status === 'completada' && !isStrictAdminActor) {
+    return res.status(403).json({
+      error: "Solo un Administrador autorizado puede eliminar fotos de una ronda completada."
+    });
+  }
   const updatedRound = applyPhotoRemovalToRoundObj(baseRound);
   store.rounds[idx] = updatedRound;
   scheduleSaveToDisk();
@@ -6008,6 +6027,8 @@ app.delete("/api/rounds/:id/photos", async (req, res) => {
 });
 
 app.delete("/api/rounds/:id", async (req, res) => {
+  const actor = await requireStrictAdminActorServer(req, res);
+  if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
   registerDeletion(id);
@@ -6024,6 +6045,8 @@ app.delete("/api/rounds/:id", async (req, res) => {
 });
 
 app.delete("/api/requests/:id", async (req, res) => {
+  const actor = await requireStrictAdminActorServer(req, res);
+  if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
   registerDeletion(id);
@@ -6040,6 +6063,8 @@ app.delete("/api/requests/:id", async (req, res) => {
 });
 
 app.delete("/api/incidents/:id", async (req, res) => {
+  const actor = await requireStrictAdminActorServer(req, res);
+  if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
   registerDeletion(id);
@@ -6074,6 +6099,8 @@ app.delete("/api/incidents/:id", async (req, res) => {
 });
 
 app.delete("/api/users/:id", async (req, res) => {
+  const actor = await requireStrictAdminActorServer(req, res);
+  if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
   const store = getCachedData();
@@ -7122,6 +7149,8 @@ app.post("/api/uploaded-documents", handleUpsertUploadedDocument);
 app.put("/api/uploaded-documents/:id", handleUpsertUploadedDocument);
 app.patch("/api/uploaded-documents/:id", handleUpsertUploadedDocument);
 app.delete("/api/uploaded-documents/:id", async (req, res) => {
+  const actor = await requireStrictAdminActorServer(req, res);
+  if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
   registerDeletion(id);
@@ -7240,6 +7269,8 @@ const handleUpdateDocumentFolderRoute = async (req: express.Request, res: expres
 app.put("/api/document-folders/:id", handleUpdateDocumentFolderRoute);
 app.patch("/api/document-folders/:id", handleUpdateDocumentFolderRoute);
 app.delete("/api/document-folders/:id", async (req, res) => {
+  const actor = await requireStrictAdminActorServer(req, res);
+  if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
   const store = getCachedData();
@@ -7361,6 +7392,8 @@ app.put("/api/meters/:id", handleUpdateMeterRoute);
 app.patch("/api/meters/:id", handleUpdateMeterRoute);
 
 app.delete("/api/meters/:id", async (req, res) => {
+  const actor = await requireStrictAdminActorServer(req, res);
+  if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
   const current = getCachedData();
@@ -7488,6 +7521,8 @@ app.post("/api/meter-readings", async (req, res) => {
 });
 
 app.delete("/api/meter-readings/:id", async (req, res) => {
+  const actor = await requireStrictAdminActorServer(req, res);
+  if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
   registerDeletion(id);
@@ -8720,9 +8755,9 @@ app.post("/api/tasks/:id/review", async (req, res) => {
   const actorId = String(req.body?.userId || req.body?.actorId || req.headers['x-user-id'] || '').trim();
   const resolvedActor = actorId ? await resolveAuthoritativeUserServer(actorId) : null;
 
-  if (!resolvedActor || !isAdminOrSupervisorServer(resolvedActor)) {
+  if (!resolvedActor || !isAdminUserServer(resolvedActor)) {
     return res.status(403).json({
-      error: "Solo Administradores o Supervisores autorizados pueden aprobar o devolver tareas."
+      error: "Solo un Administrador autorizado puede dar Visto Bueno o devolver tareas."
     });
   }
 

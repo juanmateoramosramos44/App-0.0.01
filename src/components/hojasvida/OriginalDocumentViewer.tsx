@@ -7,6 +7,8 @@ import { renderAsync as renderDocxAsync } from 'docx-preview';
 import JSZip from 'jszip';
 import DOMPurify from 'dompurify';
 import { useMaintenance } from '../../context/MaintenanceContext';
+import { DoubleConfirmDeleteModal } from '../common/DoubleConfirmDeleteModal';
+import { isAdminUserRecord } from '../../utils/taskVisibility';
 import {
   FileSpreadsheet,
   FileText,
@@ -536,7 +538,20 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   onSelectFolder,
   canDeleteRecords = true
 }) => {
-  const { notify, ensureUploadedDocumentLoaded, flushUploadedDocumentKeepalive, selectedTab } = useMaintenance();
+  const {
+    notify,
+    ensureUploadedDocumentLoaded,
+    flushUploadedDocumentKeepalive,
+    selectedTab,
+    currentUser,
+    isAdmin,
+    canDeleteRecords: ctxCanDeleteRecords
+  } = useMaintenance();
+  const strictCanDelete = Boolean(
+    (currentUser ? isAdminUserRecord(currentUser) : isAdmin) &&
+      ctxCanDeleteRecords &&
+      canDeleteRecords
+  );
   const [isViewerModalOpen, setIsViewerModalOpen] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
 
@@ -590,7 +605,14 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   const [textPreviewContent, setTextPreviewContent] = useState<string>('');
   const [isDecodingPreview, setIsDecodingPreview] = useState<boolean>(false);
   const [mediaZoom, setMediaZoom] = useState<number>(1);
+  const [sheetZoom, setSheetZoom] = useState<number>(1);
   const [mediaRotation, setMediaRotation] = useState<number>(0);
+  const [pendingDeleteAction, setPendingDeleteAction] = useState<
+    | { kind: 'document'; id: string; name: string }
+    | { kind: 'folder'; id: string; name: string; targetDest: string }
+    | { kind: 'clear_all'; count: number }
+    | null
+  >(null);
   const pinchStartDistRef = useRef<number | null>(null);
   const pinchStartZoomRef = useRef<number>(1);
   const [printPayload, setPrintPayload] = useState<PrintPayload | null>(null);
@@ -1386,6 +1408,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       isDirtyRef.current = false;
       hasUserEditedDocRef.current = false;
       userEditedStyleCoordsRef.current = {};
+      setSheetZoom(1);
       if (storeDoc.rawBase64 && storeDoc.id && !getCachedDocumentBinary(storeDoc.id, storeDoc.updatedAt)) {
         try {
           setCachedDocumentBinary(
@@ -1948,22 +1971,81 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
 
     const activeIdx = getActiveSheetIndex();
     const STYLE_OP_KEYS = new Set(['bg', 'fc', 'bl', 'it', 'un', 'cl', 'fs', 'ff', 'ht', 'vt', 'tb', 'ct']);
+    const hasStyleKeysInCellObj = (cellObj: any): boolean => {
+      if (cellObj === null) return true;
+      if (!cellObj || typeof cellObj !== 'object') return false;
+      for (const k of STYLE_OP_KEYS) {
+        if (k in cellObj) return true;
+      }
+      return false;
+    };
     const coordsToCenter: Array<{ r: number; c: number }> = [];
 
     for (const op of ops) {
       if (!op || !Array.isArray(op.path) || op.path.length === 0) continue;
       const rootKey = String(op.path[0]);
 
+      if (rootKey === 'zoomRatio' && typeof (op as any).value === 'number') {
+        const z = Math.min(2, Math.max(0.5, Number(((op as any).value).toFixed(2))));
+        setSheetZoom(z);
+        continue;
+      }
+
       if (rootKey === 'data' && op.path.length >= 3) {
         const r = Number(op.path[1]);
         const c = Number(op.path[2]);
         const subKey = op.path.length > 3 ? String(op.path[3]) : '';
         if (!isNaN(r) && !isNaN(c)) {
-          if (subKey && STYLE_OP_KEYS.has(subKey)) {
+          if ((subKey && STYLE_OP_KEYS.has(subKey)) || (op.path.length === 3 && hasStyleKeysInCellObj((op as any).value))) {
             recordEditedStyleCoord(activeIdx, r, c);
           }
           if (autoCenterRef.current && (op.path.length === 3 || subKey === 'v' || subKey === 'm' || subKey === 'ct')) {
             coordsToCenter.push({ r, c });
+          }
+        }
+      } else if (rootKey === 'data' && op.path.length === 2 && Array.isArray((op as any).value)) {
+        const r = Number(op.path[1]);
+        if (!isNaN(r)) {
+          const rowArr = (op as any).value as any[];
+          for (let c = 0; c < rowArr.length; c++) {
+            const cellObj = rowArr[c];
+            if (hasStyleKeysInCellObj(cellObj)) {
+              recordEditedStyleCoord(activeIdx, r, c);
+            }
+            if (autoCenterRef.current && cellObj !== null && cellObj !== undefined) {
+              coordsToCenter.push({ r, c });
+            }
+          }
+        }
+      } else if (rootKey === 'config' && op.path[1] === 'merge') {
+        const valObj = (op as any).value;
+        const mergeEntries: any[] = [];
+        if (valObj && typeof valObj === 'object') {
+          if (typeof valObj.r === 'number' && typeof valObj.c === 'number') {
+            mergeEntries.push(valObj);
+          } else {
+            Object.values(valObj).forEach((entry) => {
+              if (entry && typeof entry === 'object' && typeof (entry as any).r === 'number' && typeof (entry as any).c === 'number') {
+                mergeEntries.push(entry);
+              }
+            });
+          }
+        }
+        if (op.path.length >= 3 && typeof op.path[2] === 'string' && op.path[2].includes('_')) {
+          const [mrStr, mcStr] = op.path[2].split('_');
+          const mr = Number(mrStr);
+          const mc = Number(mcStr);
+          if (!isNaN(mr) && !isNaN(mc)) {
+            recordEditedStyleCoord(activeIdx, mr, mc);
+          }
+        }
+        for (const mEntry of mergeEntries) {
+          const rs = Math.max(1, Number(mEntry.rs || 1));
+          const cs = Math.max(1, Number(mEntry.cs || 1));
+          for (let rr = mEntry.r; rr < mEntry.r + rs; rr++) {
+            for (let cc = mEntry.c; cc < mEntry.c + cs; cc++) {
+              recordEditedStyleCoord(activeIdx, rr, cc);
+            }
           }
         }
       } else if (rootKey === 'config' && op.path[1] === 'borderInfo') {
@@ -1994,6 +2076,22 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       applyAutoCenterToCoords(coordsToCenter);
     }
   }, [applyAutoCenterToCoords, getActiveSheetIndex, recordEditedStyleCoord]);
+
+  const applySheetZoom = useCallback((nextZoomRaw: number) => {
+    const clamped = Math.min(2, Math.max(0.5, Number(nextZoomRaw.toFixed(2))));
+    setSheetZoom(clamped);
+    const wb = workbookRef.current;
+    if (wb) {
+      try {
+        const activeSheet = wb.getSheet?.();
+        const ops: Op[] = [{ op: 'replace', path: ['zoomRatio'], value: clamped }];
+        if (activeSheet?.id) {
+          ops.push({ id: activeSheet.id, op: 'replace', path: ['zoomRatio'], value: clamped });
+        }
+        wb.applyOp(ops);
+      } catch {}
+    }
+  }, []);
 
   // Detectar escritura activa dentro de cualquier celda o barra de fórmulas sin provocar re-renders en el padre
   const handleEditorInputCapture = useCallback(() => {
@@ -2220,9 +2318,8 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   }, [printPayload]);
 
   const handleDeleteClick = (docId: string, docName: string) => {
-    if (window.confirm(`¿Estás seguro de eliminar permanentemente "${docName}" de la base de datos?`)) {
-      onDeleteDocument(docId);
-    }
+    if (!strictCanDelete) return;
+    setPendingDeleteAction({ kind: 'document', id: docId, name: docName });
   };
 
   const handleDropFiles = async (e: React.DragEvent) => {
@@ -2277,14 +2374,10 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
 
-          {canDeleteRecords && documents.length > 0 && onClearAllDocuments && (
+          {strictCanDelete && documents.length > 0 && onClearAllDocuments && (
             <button
               type="button"
-              onClick={() => {
-                if (window.confirm(`¿Estás seguro de eliminar permanentemente los ${documents.length} archivos guardados?`)) {
-                  onClearAllDocuments();
-                }
-              }}
+              onClick={() => setPendingDeleteAction({ kind: 'clear_all', count: documents.length })}
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5 text-rose-600" />
@@ -2864,17 +2957,20 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                               <Edit3 className="w-3.5 h-3.5" />
                             </button>
                           )}
-                          {canDeleteRecords && (
+                          {strictCanDelete && (
                             <button
                               type="button"
                               onClick={() => {
                                 const targetDest = getEffectiveParentId(entry.folder) ? 'la carpeta superior' : 'la raíz';
-                                if (window.confirm(`¿Eliminar la carpeta "${entry.folder.name}"? Sus subcarpetas y archivos pasarán a ${targetDest} sin borrarse.`)) {
-                                  onDeleteFolder(entry.id);
-                                }
+                                setPendingDeleteAction({
+                                  kind: 'folder',
+                                  id: entry.id,
+                                  name: entry.folder.name,
+                                  targetDest
+                                });
                               }}
                               className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
-                              title={`Eliminar "${entry.folder.name}"`}
+                              title={`Eliminar "${entry.folder.name}" (Solo Administrador)`}
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -2916,12 +3012,12 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                             ))}
                           </select>
                         )}
-                        {canDeleteRecords && (
+                        {strictCanDelete && (
                           <button
                             type="button"
                             onClick={() => handleDeleteClick(entry.id, entry.name)}
                             className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
-                            title={`Eliminar "${entry.name}"`}
+                            title={`Eliminar "${entry.name}" (Solo Administrador)`}
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -3710,32 +3806,72 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
               {/* Document Controls + Explicit Manual Download Button */}
               <div className="flex items-center xl:justify-end gap-1.5 sm:gap-2 flex-wrap no-print">
                 {currentVisualType === 'spreadsheet' && (
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={autoCenterEnabled}
-                    onClick={toggleAutoCenter}
-                    title="Cuando está activo, todo texto nuevo que escribas o pegues se centrará automáticamente"
-                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      autoCenterEnabled
-                        ? 'bg-emerald-50 border-emerald-400 text-emerald-800'
-                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    <AlignCenter className={`w-3.5 h-3.5 ${autoCenterEnabled ? 'text-emerald-600' : 'text-slate-500'}`} />
-                    <span>Auto-centrar</span>
-                    <span
-                      className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
-                        autoCenterEnabled ? 'bg-emerald-600' : 'bg-slate-300'
+                  <>
+                    <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white overflow-hidden shrink-0" title="Zoom de la hoja de cálculo (50% a 200%)">
+                      <button
+                        type="button"
+                        onClick={() => applySheetZoom(sheetZoom - 0.1)}
+                        disabled={sheetZoom <= 0.5}
+                        className="px-2 py-1.5 hover:bg-slate-100 disabled:opacity-40 text-slate-700 cursor-pointer disabled:cursor-not-allowed"
+                        title="Alejar zoom"
+                      >
+                        <ZoomOut className="w-3.5 h-3.5" />
+                      </button>
+                      <select
+                        value={Math.round(sheetZoom * 100)}
+                        onChange={(e) => applySheetZoom((parseInt(e.target.value, 10) || 100) / 100)}
+                        aria-label="Porcentaje de zoom"
+                        className="px-1.5 py-1.5 text-[11px] font-bold text-slate-800 bg-white hover:bg-slate-50 border-x border-slate-200 tabular-nums cursor-pointer focus:outline-none"
+                      >
+                        {[50, 75, 90, 100, 125, 150, 175, 200].map((pct) => (
+                          <option key={pct} value={pct}>
+                            {pct}%
+                          </option>
+                        ))}
+                        {![50, 75, 90, 100, 125, 150, 175, 200].includes(Math.round(sheetZoom * 100)) && (
+                          <option value={Math.round(sheetZoom * 100)}>
+                            {Math.round(sheetZoom * 100)}%
+                          </option>
+                        )}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => applySheetZoom(sheetZoom + 0.1)}
+                        disabled={sheetZoom >= 2}
+                        className="px-2 py-1.5 hover:bg-slate-100 disabled:opacity-40 text-slate-700 cursor-pointer disabled:cursor-not-allowed"
+                        title="Acercar zoom"
+                      >
+                        <ZoomIn className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={autoCenterEnabled}
+                      onClick={toggleAutoCenter}
+                      title="Cuando está activo, todo texto nuevo que escribas o pegues se centrará automáticamente"
+                      className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        autoCenterEnabled
+                          ? 'bg-emerald-50 border-emerald-400 text-emerald-800'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
                       }`}
                     >
+                      <AlignCenter className={`w-3.5 h-3.5 ${autoCenterEnabled ? 'text-emerald-600' : 'text-slate-500'}`} />
+                      <span>Auto-centrar</span>
                       <span
-                        className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
-                          autoCenterEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
+                        className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+                          autoCenterEnabled ? 'bg-emerald-600' : 'bg-slate-300'
                         }`}
-                      />
-                    </span>
-                  </button>
+                      >
+                        <span
+                          className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
+                            autoCenterEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </span>
+                    </button>
+                  </>
                 )}
 
                 {(currentVisualType === 'image' ||
@@ -4151,6 +4287,46 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
           </div>
         </div>
       )}
+
+      <DoubleConfirmDeleteModal
+        isOpen={Boolean(pendingDeleteAction && strictCanDelete)}
+        onClose={() => setPendingDeleteAction(null)}
+        onConfirm={async () => {
+          if (!pendingDeleteAction || !strictCanDelete) return;
+          if (pendingDeleteAction.kind === 'document') {
+            await onDeleteDocument(pendingDeleteAction.id);
+          } else if (pendingDeleteAction.kind === 'folder') {
+            await onDeleteFolder(pendingDeleteAction.id);
+          } else if (pendingDeleteAction.kind === 'clear_all' && onClearAllDocuments) {
+            await onClearAllDocuments();
+          }
+          setPendingDeleteAction(null);
+        }}
+        title={
+          pendingDeleteAction?.kind === 'clear_all'
+            ? '¿Vaciar todos los archivos guardados?'
+            : pendingDeleteAction?.kind === 'folder'
+            ? '¿Eliminar carpeta permanentemente?'
+            : '¿Eliminar archivo permanentemente?'
+        }
+        itemName={
+          pendingDeleteAction?.kind === 'clear_all'
+            ? `${pendingDeleteAction.count} archivos en Hojas de Vida`
+            : pendingDeleteAction?.name
+        }
+        description={
+          pendingDeleteAction?.kind === 'folder'
+            ? `Sus subcarpetas y archivos pasarán a ${pendingDeleteAction.targetDest} sin borrarse.`
+            : 'Esta acción eliminará definitivamente el registro y su binario asociado en PostgreSQL.'
+        }
+        confirmLabel={
+          pendingDeleteAction?.kind === 'clear_all'
+            ? 'Vaciar definitivamente'
+            : pendingDeleteAction?.kind === 'folder'
+            ? 'Eliminar carpeta'
+            : 'Eliminar archivo'
+        }
+      />
 
       <PrintableDocumentOverlay payload={printPayload} />
     </div>

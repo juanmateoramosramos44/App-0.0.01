@@ -46,6 +46,8 @@ import {
   format12HourTime 
 } from '../../utils/dateUtils';
 
+import { DoubleConfirmDeleteModal } from '../common/DoubleConfirmDeleteModal';
+
 registerLocale('es', es);
 
 export const RequestsView: React.FC = () => {
@@ -56,6 +58,7 @@ export const RequestsView: React.FC = () => {
     deleteRequest, 
     currentUser, 
     isAdmin: ctxIsAdmin,
+    canDeleteRecords,
     settings, 
     users, 
     notify 
@@ -689,7 +692,7 @@ export const RequestsView: React.FC = () => {
                     <Edit2 className="w-4 h-4" />
                   </button>
                 )}
-                {currentUser?.permissions?.canDeleteRecords && (
+                {isAdmin && canDeleteRecords && (
                   <button
                     onClick={() => setRequestToDelete(req)}
                     className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-xl transition-colors"
@@ -704,39 +707,20 @@ export const RequestsView: React.FC = () => {
         )}
       </div>
 
-      {/* Delete Confirmation Modal */}
-      {requestToDelete && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[60] flex items-center justify-center p-4 animate-in fade-in duration-200">
-          <div className="bg-white rounded-2xl shadow-xl max-w-sm w-full overflow-hidden border border-slate-200 animate-in zoom-in-95 duration-200">
-            <div className="p-6 text-center">
-              <div className="w-16 h-16 bg-rose-100 rounded-full flex items-center justify-center mx-auto mb-4">
-                <AlertTriangle className="w-8 h-8 text-rose-500" />
-              </div>
-              <h3 className="text-lg font-bold text-slate-900 mb-2">¿Eliminar Solicitud?</h3>
-              <p className="text-sm text-slate-500 mb-6">
-                Esta acción no se puede deshacer. ¿Estás seguro de que deseas eliminar permanentemente esta solicitud?
-              </p>
-              <div className="flex gap-3">
-                <button
-                  onClick={() => setRequestToDelete(null)}
-                  className="flex-1 px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-xl text-sm transition-colors"
-                >
-                  Cancelar
-                </button>
-                <button
-                  onClick={() => {
-                    deleteRequest(requestToDelete.id);
-                    setRequestToDelete(null);
-                  }}
-                  className="flex-1 px-4 py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-semibold rounded-xl text-sm transition-colors shadow-sm"
-                >
-                  Sí, eliminar
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Double Confirmation Delete Modal */}
+      <DoubleConfirmDeleteModal
+        isOpen={Boolean(requestToDelete)}
+        onClose={() => setRequestToDelete(null)}
+        onConfirm={async () => {
+          if (requestToDelete) {
+            await deleteRequest(requestToDelete.id);
+            setRequestToDelete(null);
+          }
+        }}
+        title="¿Eliminar Solicitud Permanentemente?"
+        itemName={requestToDelete?.title}
+        description="Esta acción eliminará definitivamente la solicitud de PostgreSQL y no podrá recuperarse."
+      />
 
       {/* Create / Edit Modal */}
       {isModalOpen && (

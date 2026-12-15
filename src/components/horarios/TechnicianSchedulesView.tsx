@@ -72,6 +72,7 @@ import {
   Send,
   Loader2
 } from 'lucide-react';
+import { DoubleConfirmDeleteModal } from '../common/DoubleConfirmDeleteModal';
 
 export interface ShiftPresetInfo {
   label: string;
@@ -309,6 +310,11 @@ export const TechnicianSchedulesView: React.FC = () => {
     notify,
     isInitialSyncDone
   } = useMaintenance();
+  const [pendingScheduleDelete, setPendingScheduleDelete] = useState<
+    | { kind: 'schedule'; id: string; label: string }
+    | { kind: 'person'; id: string; label: string }
+    | null
+  >(null);
 
   const [activeViewMode, setActiveViewMode] = useState<'matriz' | 'calendario' | 'cobertura' | 'permutas'>('matriz');
   const [matrixPeriodMode, setMatrixPeriodMode] = useState<'quincena1' | 'quincena2' | 'semana'>(() => {
@@ -1179,21 +1185,8 @@ export const TechnicianSchedulesView: React.FC = () => {
   };
 
   // Handler to delete / remove technician from schedule view (does NOT affect system users)
-  const handleDeletePerson = async (techId: string, name: string) => {
-    if (confirm(`¿Estás seguro de quitar a "${name}" de la lista de turnos? (No afectará las cuentas de usuarios)`)) {
-      try {
-        const updated = schedulePersonnel.filter(p => p.id !== techId);
-        setSchedulePersonnel(updated);
-
-        // Also clean from techOrder
-        const updatedOrder = techOrder.filter(id => id !== techId);
-        setTechOrder(updatedOrder);
-        await syncSchedulePersonnelCloud(updated, updatedOrder);
-        notify(`🗑️ Personal ${name} quitado de los turnos.`);
-      } catch (err) {
-        notify('Error al quitar el personal.');
-      }
-    }
+  const handleDeletePerson = (techId: string, name: string) => {
+    setPendingScheduleDelete({ kind: 'person', id: techId, label: name });
   };
 
   // Current Month Label
@@ -3017,12 +3010,13 @@ export const TechnicianSchedulesView: React.FC = () => {
                         </button>
 
                         <button
-                          onClick={async () => {
-                            if (confirm(`¿Eliminar turno de ${sched.technicianName}?`)) {
-                              await deleteSchedule(sched.id);
-                              notify('Turno eliminado.');
-                            }
-                          }}
+                          onClick={() =>
+                            setPendingScheduleDelete({
+                              kind: 'schedule',
+                              id: sched.id,
+                              label: `Turno de ${sched.technicianName} (${sched.date})`
+                            })
+                          }
                           className="p-1 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
@@ -4377,6 +4371,36 @@ export const TechnicianSchedulesView: React.FC = () => {
           </div>
         </div>
       )}
+      <DoubleConfirmDeleteModal
+        isOpen={Boolean(pendingScheduleDelete)}
+        onClose={() => setPendingScheduleDelete(null)}
+        onConfirm={async () => {
+          if (!pendingScheduleDelete) return;
+          if (pendingScheduleDelete.kind === 'schedule') {
+            await deleteSchedule(pendingScheduleDelete.id);
+            notify('Turno eliminado.');
+          } else {
+            try {
+              const updated = schedulePersonnel.filter(p => p.id !== pendingScheduleDelete.id);
+              setSchedulePersonnel(updated);
+              const updatedOrder = techOrder.filter(id => id !== pendingScheduleDelete.id);
+              setTechOrder(updatedOrder);
+              await syncSchedulePersonnelCloud(updated, updatedOrder);
+              notify(`🗑️ Personal ${pendingScheduleDelete.label} quitado de los turnos.`);
+            } catch {
+              notify('Error al quitar el personal.');
+            }
+          }
+          setPendingScheduleDelete(null);
+        }}
+        title={pendingScheduleDelete?.kind === 'schedule' ? '¿Eliminar Turno Programado?' : '¿Quitar Personal de la Lista de Turnos?'}
+        itemName={pendingScheduleDelete?.label}
+        description={
+          pendingScheduleDelete?.kind === 'schedule'
+            ? 'Esta acción eliminará el turno de PostgreSQL de forma permanente.'
+            : 'Se quitará la persona del cuadrante de turnos (no afecta cuentas de usuario).'
+        }
+      />
     </div>
   );
 };

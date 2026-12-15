@@ -26,6 +26,7 @@ import {
 import { CustomSelect } from '../common/CustomSelect';
 import { SelectorStyle } from '../common/ListSelectorShowcaseModal';
 import { AuditLogPanel } from './AuditLogPanel';
+import { DoubleConfirmDeleteModal } from '../common/DoubleConfirmDeleteModal';
 
 export const SettingsView: React.FC = () => {
   const { 
@@ -40,6 +41,7 @@ export const SettingsView: React.FC = () => {
     importDataJson,
     notify 
   } = useMaintenance();
+  const [confirmCacheAction, setConfirmCacheAction] = useState<'clear_cache' | 'restore_cache' | null>(null);
 
   const [hotelForm, setHotelForm] = useState({ ...settings.hotelInfo });
   const [thresholdsForm, setThresholdsForm] = useState({ ...settings.alertThresholds });
@@ -801,34 +803,47 @@ export const SettingsView: React.FC = () => {
                 <span>Importar Respaldo</span>
               </button>
 
-              <button
-                onClick={() => {
-                  if (confirm('¿Está seguro de que desea borrar todos los registros (equipos, rondas diarias, alertas e inspecciones)? La aplicación quedará totalmente limpia.')) {
-                    clearAllData();
-                  }
-                }}
-                className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white border border-rose-700 rounded-xl font-bold flex items-center space-x-1.5 transition-colors shadow-xs"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Vaciar Todos los Registros (App Limpia)</span>
-              </button>
+              {isAdmin && (
+                <>
+                  <button
+                    onClick={() => setConfirmCacheAction('clear_cache')}
+                    className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white border border-rose-700 rounded-xl font-bold flex items-center space-x-1.5 transition-colors shadow-xs"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Limpiar Caché Local del Dispositivo</span>
+                  </button>
 
-              <button
-                onClick={() => {
-                  if (confirm('¿Desea restaurar la base de datos a los valores predeterminados del hotel con todas las bombas y rondas completas?')) {
-                    resetToDefaults();
-                  }
-                }}
-                className="px-3.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl font-bold flex items-center space-x-1.5 transition-colors"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Restaurar Datos Predeterminados</span>
-              </button>
+                  <button
+                    onClick={() => setConfirmCacheAction('restore_cache')}
+                    className="px-3.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl font-bold flex items-center space-x-1.5 transition-colors"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Reiniciar Borrador Local</span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>
 
       </div>
+
+      <DoubleConfirmDeleteModal
+        isOpen={Boolean(confirmCacheAction)}
+        onClose={() => setConfirmCacheAction(null)}
+        onConfirm={async () => {
+          if (confirmCacheAction === 'clear_cache') {
+            await clearAllData();
+          } else if (confirmCacheAction === 'restore_cache') {
+            resetToDefaults();
+          }
+          setConfirmCacheAction(null);
+        }}
+        title="¿Limpiar caché de borrador local?"
+        itemName="Borradores locales del navegador (PostgreSQL permanece intacto)"
+        description="Solo limpia el borrador local del navegador sin eliminar ningún registro de PostgreSQL."
+        confirmLabel="Confirmar limpieza local"
+      />
 
     </div>
   );

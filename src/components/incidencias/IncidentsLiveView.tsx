@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { Incident } from '../../types';
 import { getLocalDateTimeString, formatRequestDateTime } from '../../utils/dateUtils';
+import { DoubleConfirmDeleteModal } from '../common/DoubleConfirmDeleteModal';
 
 export const IncidentsLiveView: React.FC = () => {
   const { 
@@ -32,6 +33,7 @@ export const IncidentsLiveView: React.FC = () => {
     setIsIncidentModalOpen,
     isCloudSynced,
     settings,
+    isAdmin,
     canDeleteRecords
   } = useMaintenance();
 
@@ -43,7 +45,7 @@ export const IncidentsLiveView: React.FC = () => {
   const [resolvingIncident, setResolvingIncident] = useState<Incident | null>(null);
   const [resolutionNotes, setResolutionNotes] = useState('');
   const [resolvedBy, setResolvedBy] = useState(settings.technicians[0] || 'Técnico de Turno');
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [incidentToDelete, setIncidentToDelete] = useState<Incident | null>(null);
   const [previewPhotoUrl, setPreviewPhotoUrl] = useState<string | null>(null);
 
   // Filter incidents
@@ -390,35 +392,15 @@ export const IncidentsLiveView: React.FC = () => {
                       </span>
                     )}
 
-                    {/* Delete button */}
-                    {canDeleteRecords && (
-                      confirmDeleteId === inc.id ? (
-                        <div className="flex items-center space-x-1 animate-in fade-in zoom-in duration-200">
-                          <button
-                            onClick={() => {
-                              setConfirmDeleteId(null);
-                              deleteIncident(inc.id);
-                            }}
-                            className="px-3 py-1.5 text-[11px] font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg shadow-sm transition-colors"
-                          >
-                            Confirmar
-                          </button>
-                          <button
-                            onClick={() => setConfirmDeleteId(null)}
-                            className="px-2 py-1.5 text-[11px] font-medium text-slate-500 hover:text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors"
-                          >
-                            Cancelar
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          onClick={() => setConfirmDeleteId(inc.id)}
-                          className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
-                          title="Eliminar inconveniente"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )
+                    {/* Delete button (Strict Admin + Double Confirm Modal) */}
+                    {isAdmin && canDeleteRecords && (
+                      <button
+                        onClick={() => setIncidentToDelete(inc)}
+                        className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
+                        title="Eliminar inconveniente"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     )}
                   </div>
                 </div>
@@ -526,6 +508,19 @@ export const IncidentsLiveView: React.FC = () => {
           </div>
         </div>
       )}
+      <DoubleConfirmDeleteModal
+        isOpen={Boolean(incidentToDelete)}
+        onClose={() => setIncidentToDelete(null)}
+        onConfirm={async () => {
+          if (incidentToDelete) {
+            await deleteIncident(incidentToDelete.id);
+            setIncidentToDelete(null);
+          }
+        }}
+        title="¿Eliminar Inconveniente Permanentemente?"
+        itemName={incidentToDelete?.title}
+        description="Esta acción eliminará el reporte de inconveniente definitivamente en PostgreSQL."
+      />
     </div>
   );
 };

@@ -37,6 +37,7 @@ import {
   Loader2,
   BookOpen
 } from 'lucide-react';
+import { DoubleConfirmDeleteModal } from '../common/DoubleConfirmDeleteModal';
 
 const safeLower = (val: unknown): string => String(val ?? '').toLowerCase().trim();
 
@@ -55,7 +56,7 @@ const AVAILABLE_MODULES = [
 ];
 
 export const UsersView: React.FC = () => {
-  const { users, addUser, updateUser, deleteUser, isCloudSynced, currentUser, canManageUsers, notify } = useMaintenance();
+  const { users, addUser, updateUser, deleteUser, isCloudSynced, currentUser, isAdmin, canManageUsers, notify } = useMaintenance();
 
   const [searchTerm, setSearchTerm] = useState('');
   const [roleFilter, setRoleFilter] = useState<'all' | UserRole>('all');
@@ -830,7 +831,7 @@ export const UsersView: React.FC = () => {
                     </button>
                   )}
 
-                  {canManageUsers && !isCurrentUser && (
+                  {isAdmin && canManageUsers && !isCurrentUser && (
                     <button
                       onClick={() => handleDelete(user)}
                       className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
@@ -863,36 +864,15 @@ export const UsersView: React.FC = () => {
         </div>
       )}
 
-      {/* Delete Confirmation Modal */}
-      {userToDelete && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[60] flex items-center justify-center p-4 animate-in fade-in duration-200">
-          <div className="bg-white rounded-2xl shadow-xl max-w-sm w-full overflow-hidden border border-slate-200 animate-in zoom-in-95 duration-200">
-            <div className="p-6 text-center">
-              <div className="w-16 h-16 bg-rose-100 rounded-full flex items-center justify-center mx-auto mb-4">
-                <AlertTriangle className="w-8 h-8 text-rose-500" />
-              </div>
-              <h3 className="text-xl font-bold text-slate-800 mb-2">¿Eliminar Usuario?</h3>
-              <p className="text-sm text-slate-500 mb-6">
-                Esta acción no se puede deshacer. ¿Estás seguro de que deseas eliminar permanentemente el usuario "{userToDelete.displayName}"?
-              </p>
-              <div className="flex gap-3">
-                <button
-                  onClick={() => setUserToDelete(null)}
-                  className="flex-1 px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-xl text-sm transition-colors"
-                >
-                  Cancelar
-                </button>
-                <button
-                  onClick={confirmDelete}
-                  className="flex-1 px-4 py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-semibold rounded-xl text-sm transition-colors shadow-sm"
-                >
-                  Sí, eliminar
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Double Confirmation Delete Modal */}
+      <DoubleConfirmDeleteModal
+        isOpen={Boolean(userToDelete)}
+        onClose={() => setUserToDelete(null)}
+        onConfirm={confirmDelete}
+        title="¿Eliminar Usuario Permanentemente?"
+        itemName={userToDelete?.displayName}
+        description="Esta acción eliminará la cuenta de usuario de PostgreSQL de forma irreversible."
+      />
 
       {/* CREATE / EDIT USER MODAL */}
       {isCreateModalOpen && (

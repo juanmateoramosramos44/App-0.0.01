@@ -46,6 +46,60 @@ export const getHotelCurrentTimeStr = (date: Date = new Date()): string => {
   }
 };
 
+export const getBogotaHourMinute = (date: Date = new Date()): { hour: number; minute: number } => {
+  const str = getHotelCurrentTimeStr(date);
+  const [hStr, mStr] = str.split(':');
+  return {
+    hour: Math.max(0, Math.min(23, parseInt(hStr || '0', 10) || 0)),
+    minute: Math.max(0, Math.min(59, parseInt(mStr || '0', 10) || 0))
+  };
+};
+
+export const getBogotaShiftRoundDateIso = (shift: string, date: Date = new Date()): string => {
+  const { hour } = getBogotaHourMinute(date);
+  if (shift === 'noche' && hour < 6) {
+    const prev = new Date(date.getTime() - 24 * 60 * 60 * 1000);
+    return getHotelCurrentDateIso(prev);
+  }
+  return getHotelCurrentDateIso(date);
+};
+
+export const parseBogotaRoundTimestampMs = (round?: {
+  date?: string;
+  time?: string;
+  shift?: string;
+  completedAt?: string;
+  lastUpdated?: string;
+  reopenedAt?: string;
+} | null): number => {
+  if (!round) return 0;
+  const rawDate = String(round.date || '').replace(/\//g, '-').trim();
+  const dateMatch = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(rawDate);
+  const rawTime = String(round.time || '00:00').trim().toLowerCase();
+  const timeMatch = /(\d{1,2}):(\d{2})/.exec(rawTime);
+  let h = timeMatch ? (parseInt(timeMatch[1], 10) || 0) : 0;
+  const m = timeMatch ? (parseInt(timeMatch[2], 10) || 0) : 0;
+
+  if (rawTime.includes('p') && h < 12) h += 12;
+  else if (rawTime.includes('a') && h === 12) h = 0;
+
+  if (dateMatch) {
+    const yyyy = dateMatch[1];
+    const mm = dateMatch[2].padStart(2, '0');
+    const dd = dateMatch[3].padStart(2, '0');
+    const baseMs = new Date(`${yyyy}-${mm}-${dd}T${String(Math.min(23, Math.max(0, h))).padStart(2, '0')}:${String(Math.min(59, Math.max(0, m))).padStart(2, '0')}:00-05:00`).getTime();
+    if (!isNaN(baseMs) && baseMs > 0) {
+      // Turno noche iniciado después de medianoche (00:00-06:59) pertenece cronológicamente al final de esa jornada nocturna
+      if (round.shift === 'noche' && h < 7) {
+        return baseMs + 24 * 60 * 60 * 1000;
+      }
+      return baseMs;
+    }
+  }
+
+  return new Date(round.completedAt || round.lastUpdated || round.reopenedAt || 0).getTime() || 0;
+};
+
 /**
  * Convierte horas y minutos a formato legible 12 horas (ej. 07:35 a. m. / 03:15 p. m.)
  */

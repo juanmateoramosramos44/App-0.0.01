@@ -43,6 +43,7 @@ import {
 } from 'lucide-react';
 import { SmartMeterScannerModal, MeterScanResult } from '../rondas/SmartMeterScannerModal';
 import { FuturisticMeterSelect } from './FuturisticMeterSelect';
+import { DoubleConfirmDeleteModal } from '../common/DoubleConfirmDeleteModal';
 const safeToFixed = (val: unknown, digits: number = 2): string => {
   const n = Number(val ?? 0);
   return isNaN(n) ? (0).toFixed(digits) : n.toFixed(digits);
@@ -63,6 +64,8 @@ export const MetersView: React.FC = () => {
     recordMeterReading, 
     deleteMeterReading, 
     currentUser, 
+    isAdmin,
+    canDeleteRecords,
     settings,
     notify,
     isInitialSyncDone
@@ -111,6 +114,11 @@ export const MetersView: React.FC = () => {
   // Scanner modal state for AI Camera OCR
   const [isScannerOpen, setIsScannerOpen] = useState(false);
   const [scannerTargetMeter, setScannerTargetMeter] = useState<MeterDefinition | null>(null);
+  const [pendingDeleteTarget, setPendingDeleteTarget] = useState<
+    | { kind: 'meter'; meter: MeterDefinition; closeConfig?: boolean }
+    | { kind: 'reading'; readingId: string; label: string }
+    | null
+  >(null);
 
   // Form State: New Reading
   const [readingForm, setReadingForm] = useState<{
@@ -1769,17 +1777,15 @@ export const MetersView: React.FC = () => {
                           >
                             <Edit3 className="w-3.5 h-3.5" />
                           </button>
-                          <button
-                            onClick={async () => {
-                              if (confirm(`¿Estás seguro de eliminar el contador "${meter.name}" (${meter.code})?`)) {
-                                await deleteMeter(meter.id);
-                              }
-                            }}
-                            className="p-1.5 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer text-slate-400"
-                            title="Eliminar contador"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {isAdmin && canDeleteRecords && (
+                            <button
+                              onClick={() => setPendingDeleteTarget({ kind: 'meter', meter })}
+                              className="p-1.5 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer text-slate-400"
+                              title="Eliminar contador"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </div>
 
@@ -2101,17 +2107,21 @@ export const MetersView: React.FC = () => {
                           )}
                         </td>
                         <td className="py-3 px-3.5 text-right">
-                          <button
-                            onClick={async () => {
-                              if (confirm('¿Deseas eliminar este registro de lectura?')) {
-                                await deleteMeterReading(r.id);
+                          {isAdmin && canDeleteRecords && (
+                            <button
+                              onClick={() =>
+                                setPendingDeleteTarget({
+                                  kind: 'reading',
+                                  readingId: r.id,
+                                  label: `${r.meterName || r.meterId} (${r.currentValue} ${r.unit || ''})`
+                                })
                               }
-                            }}
-                            className="p-1 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 transition-colors cursor-pointer"
-                            title="Eliminar registro"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                              className="p-1 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 transition-colors cursor-pointer"
+                              title="Eliminar registro"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </td>
                       </tr>
                     );
@@ -2569,17 +2579,15 @@ export const MetersView: React.FC = () => {
                     >
                       <Edit3 className="w-4 h-4" />
                     </button>
-                    <button
-                      onClick={async () => {
-                        if (confirm(`¿Estás seguro de eliminar el contador "${meter.name}" y su configuración?`)) {
-                          await deleteMeter(meter.id);
-                        }
-                      }}
-                      className="p-2 text-slate-400 hover:text-rose-600 hover:bg-white rounded-xl border border-transparent hover:border-slate-200 transition-all cursor-pointer"
-                      title="Eliminar contador"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    {isAdmin && canDeleteRecords && (
+                      <button
+                        onClick={() => setPendingDeleteTarget({ kind: 'meter', meter })}
+                        className="p-2 text-slate-400 hover:text-rose-600 hover:bg-white rounded-xl border border-transparent hover:border-slate-200 transition-all cursor-pointer"
+                        title="Eliminar contador"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
                   </div>
                 </div>
               );
@@ -3129,21 +3137,16 @@ export const MetersView: React.FC = () => {
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100">
-                {editingMeter ? (
+                {editingMeter && isAdmin && canDeleteRecords ? (
                   <button
                     type="button"
-                    onClick={async () => {
-                      if (confirm(`¿Estás seguro de eliminar el contador "${editingMeter.name}"?`)) {
-                        await deleteMeter(editingMeter.id);
-                        setIsMeterConfigModalOpen(false);
-                      }
-                    }}
+                    onClick={() => setPendingDeleteTarget({ kind: 'meter', meter: editingMeter, closeConfig: true })}
                     className="px-3 py-2 text-rose-600 hover:bg-rose-50 border border-rose-200 font-bold rounded-xl text-xs flex items-center space-x-1.5 transition-colors cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     <span>Eliminar Contador</span>
                   </button>
-                ) : (
+                ) : !editingMeter ? (
                   <button
                     type="button"
                     disabled={isSubmittingMeterConfig}
@@ -3154,7 +3157,7 @@ export const MetersView: React.FC = () => {
                     <Plus className="w-3.5 h-3.5 text-cyan-600" />
                     <span>Guardar y Crear Siguiente</span>
                   </button>
-                )}
+                ) : null}
                 <div className="flex items-center space-x-2 ml-auto">
                   <button
                     type="button"
@@ -3215,6 +3218,34 @@ export const MetersView: React.FC = () => {
           </div>
         </div>
       )}
+
+      <DoubleConfirmDeleteModal
+        isOpen={Boolean(pendingDeleteTarget)}
+        onClose={() => setPendingDeleteTarget(null)}
+        onConfirm={async () => {
+          if (!pendingDeleteTarget) return;
+          if (pendingDeleteTarget.kind === 'meter') {
+            await deleteMeter(pendingDeleteTarget.meter.id);
+            if (pendingDeleteTarget.closeConfig) {
+              setIsMeterConfigModalOpen(false);
+            }
+          } else {
+            await deleteMeterReading(pendingDeleteTarget.readingId);
+          }
+          setPendingDeleteTarget(null);
+        }}
+        title={pendingDeleteTarget?.kind === 'meter' ? '¿Eliminar Contador Permanentemente?' : '¿Eliminar Lectura de Contador?'}
+        itemName={
+          pendingDeleteTarget?.kind === 'meter'
+            ? `${pendingDeleteTarget.meter.name} (${pendingDeleteTarget.meter.code})`
+            : pendingDeleteTarget?.label
+        }
+        description={
+          pendingDeleteTarget?.kind === 'meter'
+            ? 'Esta acción eliminará el contador y todas sus lecturas históricas de PostgreSQL.'
+            : 'Esta acción eliminará el registro de lectura seleccionado de PostgreSQL.'
+        }
+      />
 
     </div>
   );

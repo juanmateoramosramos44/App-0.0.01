@@ -37,6 +37,12 @@ export function isAdminUserRecord(user?: Partial<User> | null): boolean {
   const email = String(user.email || '').toLowerCase().trim();
   const roleNorm = normalizeExactFullName(user.role);
   const nameNorm = normalizeExactFullName(user.displayName || user.name);
+  const isExplicitNonAdminRole =
+    roleNorm === 'supervisor' ||
+    roleNorm.includes('supervisor') ||
+    roleNorm === 'tecnico' ||
+    roleNorm === 'recepcion' ||
+    roleNorm === 'recepcionista';
 
   return Boolean(
     roleNorm === 'admin' ||
@@ -47,8 +53,7 @@ export function isAdminUserRecord(user?: Partial<User> | null): boolean {
       user.id === 'usr-admin-master' ||
       user.id === 'usr-1789230683226' ||
       user.id === 'usr-1789488926722' ||
-      user.permissions?.canManageUsers ||
-      user.permissions?.canEditSettings ||
+      (!isExplicitNonAdminRole && (user.permissions?.canManageUsers || user.permissions?.canEditSettings)) ||
       nameNorm === 'administrador principal' ||
       nameNorm === 'juan mateo ramos'
   );

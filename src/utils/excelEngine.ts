@@ -2256,13 +2256,35 @@ export async function rebuildWorkbookBase64FromDoc(doc: UploadedDocument): Promi
       });
     }
 
-    // Apply merges (only missing merges on existing binary, all merges on new sheets)
+    // Apply merges (unmerge removed merges + add missing merges on existing binary, all merges on new sheets)
     const horizontalMergedOrigins = new Set<string>();
-    if (Array.isArray(sheet.merges) && sheet.merges.length > 0) {
-      const existingMergesSet = new Set<string>(
-        Array.isArray((ws as any).model?.merges) ? (ws as any).model.merges : []
-      );
-      for (const m of sheet.merges) {
+    const targetMerges = Array.isArray(sheet.merges) ? sheet.merges : [];
+    const targetMergeRefsSet = new Set<string>();
+    for (const m of targetMerges) {
+      const r1 = m.startRow + rowOffset;
+      const c1 = m.startCol + 1;
+      const r2 = m.endRow + rowOffset;
+      const c2 = m.endCol + 1;
+      targetMergeRefsSet.add(`${getExcelColLetter(m.startCol)}${r1}:${getExcelColLetter(m.endCol)}${r2}`);
+    }
+
+    const rawExistingMerges: string[] = Array.isArray((ws as any).model?.merges)
+      ? [...(ws as any).model.merges]
+      : Object.keys((ws as any)._merges || {});
+    const existingMergesSet = new Set<string>(rawExistingMerges);
+
+    if (existedInRaw && rawExistingMerges.length > 0) {
+      for (const existRef of rawExistingMerges) {
+        if (!targetMergeRefsSet.has(existRef)) {
+          try {
+            ws.unMergeCells(existRef);
+          } catch {}
+        }
+      }
+    }
+
+    if (targetMerges.length > 0) {
+      for (const m of targetMerges) {
         if (m.endCol > m.startCol) {
           horizontalMergedOrigins.add(`${m.startRow}-${m.startCol}`);
         }
