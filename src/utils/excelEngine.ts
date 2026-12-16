@@ -369,19 +369,23 @@ export function isExcelDateNumFmt(numFmt?: string): boolean {
   return /h{1,2}:m{1,2}|m{1,2}:s{1,2}|\b(am\/pm|a\/p)\b/i.test(cleaned);
 }
 
-function isTimeOnlyNumFmt(numFmt?: string): boolean {
-  if (!numFmt || typeof numFmt !== 'string') return false;
-  const primary = numFmt.split(';')[0] || '';
-  if (/\[\$-F400\]/i.test(primary)) return true;
-  const cleaned = primary
+function stripQuotedAndBracketsFromFmt(numFmt: string): string {
+  return String(numFmt || '')
+    .split(';')[0]
     .replace(/\[(?!h|m|s\])[^\]]*\]/gi, '')
-    .replace(/"[^"]*"/g, '')
-    .replace(/\\./g, '')
-    .replace(/s+\.0+/gi, 's')
+    .replace(/"[^"]*"/g, ' ')
+    .replace(/\\./g, ' ')
     .replace(/\baaaa\b/gi, 'yyyy')
     .replace(/\baa\b/gi, 'yy')
     .replace(/\beeee\b/gi, 'dddd')
     .replace(/\beee\b/gi, 'ddd');
+}
+
+function isTimeOnlyNumFmt(numFmt?: string): boolean {
+  if (!numFmt || typeof numFmt !== 'string') return false;
+  const primary = numFmt.split(';')[0] || '';
+  if (/\[\$-F400\]/i.test(primary)) return true;
+  const cleaned = stripQuotedAndBracketsFromFmt(numFmt).replace(/s+\.0+/gi, 's');
   if (!cleaned || cleaned.toLowerCase() === 'general' || cleaned.includes('@')) return false;
   if (/[#?0]/.test(cleaned)) return false;
   if (/[yd]/i.test(cleaned)) return false;
@@ -412,16 +416,23 @@ export function formatUtcDateWithNumFmt(rawVal: Date, numFmt?: string): string {
   const mmmm = FULL_MONTHS_ES[val.getUTCMonth()] || mmm;
   const dddd = FULL_WEEKDAYS_ES[val.getUTCDay()] || '';
   const ddd = SHORT_WEEKDAYS_ES[val.getUTCDay()] || '';
-  if (!numFmt || numFmt === 'General') {
-    const isEpochOnlyTime = y <= 1900 && val.getUTCMonth() === 11 && (val.getUTCDate() === 30 || val.getUTCDate() === 31);
-    if (isEpochOnlyTime) {
-      return `${String(val.getUTCHours()).padStart(2, '0')}:${String(val.getUTCMinutes()).padStart(2, '0')}`;
-    }
-    return `${d}/${m}/${y}`;
-  }
   const hh = val.getUTCHours();
   const mm = val.getUTCMinutes();
   const ss = val.getUTCSeconds();
+  const hasNonZeroClock = hh !== 0 || mm !== 0 || ss !== 0;
+
+  if (!numFmt || numFmt === 'General') {
+    const isEpochOnlyTime =
+      y <= 1900 &&
+      val.getUTCMonth() === 11 &&
+      (val.getUTCDate() === 30 || val.getUTCDate() === 31);
+    if (isEpochOnlyTime) {
+      return hasNonZeroClock
+        ? `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`
+        : '';
+    }
+    return `${d}/${m}/${y}`;
+  }
 
   if (/\[\$-F800\]/i.test(numFmt)) {
     return `${dddd}, ${dNoPad} de ${mmmm} de ${y}`;
@@ -430,6 +441,7 @@ export function formatUtcDateWithNumFmt(rawVal: Date, numFmt?: string): string {
     return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
   }
 
+  const primaryCleanTokens = stripQuotedAndBracketsFromFmt(numFmt).toLowerCase();
   const lower = numFmt
     .split(';')[0]
     .replace(/\[[^\]]*\]/g, '')
@@ -440,22 +452,34 @@ export function formatUtcDateWithNumFmt(rawVal: Date, numFmt?: string): string {
     .replace(/\baa\b/g, 'yy')
     .replace(/\beeee\b/g, 'dddd')
     .replace(/\beee\b/g, 'ddd');
-  const wantsAmPm = /\b(am\/pm|a\/p)\b/i.test(lower);
-  const wantsSeconds = /:s{1,2}/i.test(lower) || ss > 0;
+  const wantsAmPm = /\b(am\/pm|a\/p)\b/i.test(primaryCleanTokens);
+  const wantsSeconds = /:s{1,2}/i.test(primaryCleanTokens) || ss > 0;
   const formatClock = () => {
     const hVal = wantsAmPm ? (hh % 12 || 12) : hh;
-    const hPad = /hh/i.test(lower) ? String(hVal).padStart(2, '0') : String(hVal);
+    const hPad = /hh/i.test(primaryCleanTokens) ? String(hVal).padStart(2, '0') : String(hVal);
     const core = `${hPad}:${String(mm).padStart(2, '0')}${wantsSeconds ? `:${String(ss).padStart(2, '0')}` : ''}`;
     return wantsAmPm ? `${core} ${hh >= 12 ? 'PM' : 'AM'}` : core;
   };
 
-  const hasDateTokens = /(y|d|m{3,}|m+\s*[\/.\-]|\s*[\/.\-]\s*m+)/i.test(lower);
-  const isEpochOnlyTime = y <= 1900 && val.getUTCMonth() === 11 && (val.getUTCDate() === 30 || val.getUTCDate() === 31);
-  if (isEpochOnlyTime || (!hasDateTokens && (/h{1,2}:m{1,2}/i.test(lower) || /m{1,2}:s{1,2}/i.test(lower)))) {
+  const hasDateTokens = /(y|d|m{3,}|m+\s*[\/.\-]|\s*[\/.\-]\s*m+)/i.test(primaryCleanTokens);
+  const hasExplicitTimeTokens = /h{1,2}:m{1,2}|m{1,2}:s{1,2}|\b(am\/pm|a\/p)\b/i.test(primaryCleanTokens);
+  const isEpochOnlyTime =
+    y <= 1900 &&
+    val.getUTCMonth() === 11 &&
+    (val.getUTCDate() === 30 || val.getUTCDate() === 31);
+
+  if (isTimeOnlyNumFmt(numFmt)) {
     return formatClock();
   }
+  if (isEpochOnlyTime) {
+    if (!hasExplicitTimeTokens && !hasNonZeroClock) {
+      return '';
+    }
+    return hasExplicitTimeTokens ? formatClock() : '';
+  }
 
-  const hasTime = (hh !== 0 || mm !== 0 || ss !== 0 || /h{1,2}:m{1,2}/i.test(lower)) && /h{1,2}:m{1,2}/i.test(lower);
+  // Strictly extract ONLY Year/Month/Day unless numFmt explicitly calls for time AND the cell actually carries non-zero clock hours/minutes/seconds
+  const hasTime = hasExplicitTimeTokens && hasNonZeroClock;
   const timeSuffix = hasTime ? ` ${formatClock()}` : '';
 
   if (lower.includes('yyyy-mm-dd')) return `${y}-${m}-${d}${timeSuffix}`;
@@ -509,10 +533,10 @@ export function formatUtcDateWithNumFmt(rawVal: Date, numFmt?: string): string {
   if (lower.includes('dd-mm-yy')) return `${d}-${m}-${yy}${timeSuffix}`;
   if (lower.includes('d-mm-yy')) return `${dNoPad}-${m}-${yy}${timeSuffix}`;
   if (lower.includes('d-m-yy')) return `${dNoPad}-${mNoPad}-${yy}${timeSuffix}`;
-  if (!lower.includes('y') && lower.includes('dd/mm')) return `${d}/${m}${timeSuffix}`;
-  if (!lower.includes('y') && lower.includes('d/m')) return `${dNoPad}/${mNoPad}${timeSuffix}`;
-  if (!lower.includes('y') && lower.includes('dd-mm')) return `${d}-${m}${timeSuffix}`;
-  if (!lower.includes('y') && lower.includes('d-m')) return `${dNoPad}-${mNoPad}${timeSuffix}`;
+  if (!primaryCleanTokens.includes('y') && lower.includes('dd/mm')) return `${d}/${m}${timeSuffix}`;
+  if (!primaryCleanTokens.includes('y') && lower.includes('d/m')) return `${dNoPad}/${mNoPad}${timeSuffix}`;
+  if (!primaryCleanTokens.includes('y') && lower.includes('dd-mm')) return `${d}-${m}${timeSuffix}`;
+  if (!primaryCleanTokens.includes('y') && lower.includes('d-m')) return `${dNoPad}-${mNoPad}${timeSuffix}`;
 
   try {
     const ssfFmt = sanitizeNumFmtForSsf(
@@ -525,7 +549,11 @@ export function formatUtcDateWithNumFmt(rawVal: Date, numFmt?: string): string {
     const serial = utcDateToExcelSerial(val, false);
     if (Number.isFinite(serial)) {
       const ssfFormatted = XLSX.SSF.format(ssfFmt, serial);
-      if (ssfFormatted && typeof ssfFormatted === 'string') return ssfFormatted.trim();
+      const trimmedSsf = ssfFormatted && typeof ssfFormatted === 'string' ? ssfFormatted.trim() : '';
+      const isArtifactShortClock =
+        hasDateTokens &&
+        (/^(?:00|12)$/.test(trimmedSsf) || /^(?:00|12):00(?::00)?(?:\s*AM)?$/i.test(trimmedSsf));
+      if (trimmedSsf && !isArtifactShortClock) return trimmedSsf;
     }
   } catch {}
   return `${d}/${m}/${y}${timeSuffix}`;
@@ -757,6 +785,39 @@ function parseFlexibleDateToUtcDate(rawVal: string, numFmt?: string): Date | nul
   return null;
 }
 
+function getSafePreformattedDateText(
+  cell: ExcelJS.Cell,
+  effectiveNumFmt: string
+): string | undefined {
+  let raw = '';
+  try {
+    raw = typeof cell.text === 'string' ? cell.text.trim() : '';
+  } catch {
+    raw = '';
+  }
+  if (!raw) return undefined;
+  if (
+    /\[object/i.test(raw) ||
+    /^NaN$/i.test(raw) ||
+    /^Invalid Date$/i.test(raw) ||
+    raw.startsWith('=') ||
+    /\bGMT[+-]\d{4}\b/i.test(raw) ||
+    /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{4}/i.test(raw) ||
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(raw)
+  ) {
+    return undefined;
+  }
+  const timeOnlyFmt = isTimeOnlyNumFmt(effectiveNumFmt);
+  if (!timeOnlyFmt) {
+    if (/^\d+(?:\.\d+)?$/.test(raw)) return undefined;
+    if (/^(?:00|12):00(?::00)?(?:\s*AM)?$/i.test(raw)) return undefined;
+    if (effectiveNumFmt && isExcelDateNumFmt(effectiveNumFmt) && /^(?:0|00|12)$/.test(raw)) {
+      return undefined;
+    }
+  }
+  return raw;
+}
+
 function extractCellDisplayValue(
   cell: ExcelJS.Cell,
   isDate1904: boolean = false,
@@ -768,7 +829,7 @@ function extractCellDisplayValue(
   formula?: string;
 } {
   const val: any = cell.value;
-  if (val === null || val === undefined) return { value: '' };
+  if (val === null || val === undefined || val === '') return { value: '' };
 
   const directFmt =
     (typeof cell.numFmt === 'string' && cell.numFmt !== 'General' ? cell.numFmt : '') ||
@@ -782,6 +843,13 @@ function extractCellDisplayValue(
 
   if (typeof val === 'number') {
     if (effectiveNumFmt && isExcelDateNumFmt(effectiveNumFmt) && val >= 0 && val < 2958466) {
+      const preformatted = getSafePreformattedDateText(cell, effectiveNumFmt);
+      if (preformatted) {
+        return { value: preformatted, displayText: preformatted };
+      }
+      if (val === 0 && !isTimeOnlyNumFmt(effectiveNumFmt)) {
+        return { value: '' };
+      }
       const utcDt = excelSerialToUtcDate(val, isDate1904);
       if (!isNaN(utcDt.getTime())) {
         const formatted = formatUtcDateWithNumFmt(utcDt, effectiveNumFmt);
@@ -804,6 +872,10 @@ function extractCellDisplayValue(
   }
 
   if (val instanceof Date) {
+    const preformatted = getSafePreformattedDateText(cell, effectiveNumFmt);
+    if (preformatted) {
+      return { value: preformatted, displayText: preformatted };
+    }
     const formatted = formatUtcDateWithNumFmt(val, effectiveNumFmt || 'dd/mm/yyyy');
     return { value: formatted, displayText: formatted };
   }
@@ -817,17 +889,27 @@ function extractCellDisplayValue(
       let display: string | number | boolean | null = '';
       let displayText: string | undefined;
       if (res instanceof Date) {
-        const formatted = formatUtcDateWithNumFmt(res, effectiveNumFmt || 'dd/mm/yyyy');
+        const preformatted = getSafePreformattedDateText(cell, effectiveNumFmt);
+        const formatted = preformatted || formatUtcDateWithNumFmt(res, effectiveNumFmt || 'dd/mm/yyyy');
         display = formatted;
         displayText = formatted;
       } else if (typeof res === 'number' && effectiveNumFmt && isExcelDateNumFmt(effectiveNumFmt) && res >= 0 && res < 2958466) {
-        const utcDt = excelSerialToUtcDate(res, isDate1904);
-        if (!isNaN(utcDt.getTime())) {
-          const formatted = formatUtcDateWithNumFmt(utcDt, effectiveNumFmt);
-          display = formatted;
-          displayText = formatted;
+        const preformatted = getSafePreformattedDateText(cell, effectiveNumFmt);
+        if (preformatted) {
+          display = preformatted;
+          displayText = preformatted;
+        } else if (res === 0 && !isTimeOnlyNumFmt(effectiveNumFmt)) {
+          display = '';
+          displayText = '';
         } else {
-          display = res;
+          const utcDt = excelSerialToUtcDate(res, isDate1904);
+          if (!isNaN(utcDt.getTime())) {
+            const formatted = formatUtcDateWithNumFmt(utcDt, effectiveNumFmt);
+            display = formatted;
+            displayText = formatted;
+          } else {
+            display = res;
+          }
         }
       } else if (
         typeof res === 'string' &&
@@ -837,13 +919,23 @@ function extractCellDisplayValue(
         Number(res.trim()) >= 0 &&
         Number(res.trim()) < 2958466
       ) {
-        const utcDt = excelSerialToUtcDate(Number(res.trim()), isDate1904);
-        if (!isNaN(utcDt.getTime())) {
-          const formatted = formatUtcDateWithNumFmt(utcDt, effectiveNumFmt);
-          display = formatted;
-          displayText = formatted;
+        const numRes = Number(res.trim());
+        const preformatted = getSafePreformattedDateText(cell, effectiveNumFmt);
+        if (preformatted) {
+          display = preformatted;
+          displayText = preformatted;
+        } else if (numRes === 0 && !isTimeOnlyNumFmt(effectiveNumFmt)) {
+          display = '';
+          displayText = '';
         } else {
-          display = res;
+          const utcDt = excelSerialToUtcDate(numRes, isDate1904);
+          if (!isNaN(utcDt.getTime())) {
+            const formatted = formatUtcDateWithNumFmt(utcDt, effectiveNumFmt);
+            display = formatted;
+            displayText = formatted;
+          } else {
+            display = res;
+          }
         }
       } else if (res && typeof res === 'object' && res.error) {
         display = String(res.error);
@@ -1122,16 +1214,23 @@ function parseXmlTagNumber(block: string, tagName: string): number {
   return m ? Number(m[1]) : 0;
 }
 
+interface ExtractedXlsxDrawingsResult {
+  zipParsed: boolean;
+  bySheetIdx: Record<number, RawDrawingAnchorInfo[]>;
+}
+
 async function extractDrawingImagesFromXlsxBuffer(
   buffer: ArrayBuffer
-): Promise<Record<number, RawDrawingAnchorInfo[]>> {
+): Promise<ExtractedXlsxDrawingsResult> {
   const bySheetIdx: Record<number, RawDrawingAnchorInfo[]> = {};
+  let zipParsed = false;
   try {
     const zip = await JSZip.loadAsync(buffer);
     const wbXmlFile = zip.file('xl/workbook.xml');
     const wbRelsFile = zip.file('xl/_rels/workbook.xml.rels');
-    if (!wbXmlFile || !wbRelsFile) return bySheetIdx;
+    if (!wbXmlFile || !wbRelsFile) return { zipParsed: false, bySheetIdx };
 
+    zipParsed = true;
     const wbXml = await wbXmlFile.async('string');
     const wbRelsXml = await wbRelsFile.async('string');
 
@@ -1153,13 +1252,12 @@ async function extractDrawingImagesFromXlsxBuffer(
     while ((shM = sheetRx.exec(wbXml)) !== null) {
       const attrs = shM[1];
       const rIdM = /\br:id=["']([^"']+)["']/i.exec(attrs);
-      if (rIdM && wbRelMap.has(rIdM[1])) {
-        sheetPaths.push(wbRelMap.get(rIdM[1])!);
-      }
+      sheetPaths.push(rIdM && wbRelMap.has(rIdM[1]) ? wbRelMap.get(rIdM[1])! : '');
     }
 
     for (let sIdx = 0; sIdx < sheetPaths.length; sIdx++) {
       const sheetPath = sheetPaths[sIdx];
+      if (!sheetPath) continue;
       const lastSlash = sheetPath.lastIndexOf('/');
       const sheetDir = lastSlash >= 0 ? sheetPath.slice(0, lastSlash) : 'xl/worksheets';
       const sheetFile = lastSlash >= 0 ? sheetPath.slice(lastSlash + 1) : sheetPath;
@@ -1221,6 +1319,7 @@ async function extractDrawingImagesFromXlsxBuffer(
           const extRaw = (mediaPath.split('.').pop() || 'png').toLowerCase();
           const extension = normalizeImageExt(extRaw);
           const bytes = await mediaFile.async('uint8array');
+          if (!bytes || bytes.byteLength === 0) continue;
           const dataUrl = toBase64ImageDataUrl(bytes, extension);
           if (!dataUrl) continue;
 
@@ -1286,9 +1385,9 @@ async function extractDrawingImagesFromXlsxBuffer(
       }
     }
   } catch {
-    // Non-fatal fallback to ExcelJS getImages()
+    zipParsed = false;
   }
-  return bySheetIdx;
+  return { zipParsed, bySheetIdx };
 }
 
 function cloneStyleObj<T>(val: T): T {
@@ -1336,7 +1435,8 @@ function extractSheetSnapshotFromWorksheet(
   sheetIndex: number,
   includeImages: boolean = true,
   rawXmlImages?: RawDrawingAnchorInfo[],
-  fmtMeta?: Pick<WorkbookXlsxMeta, 'hasCustomFmt14' | 'hasCustomFmt22'>
+  fmtMeta?: Pick<WorkbookXlsxMeta, 'hasCustomFmt14' | 'hasCustomFmt22'>,
+  xmlDrawingsZipParsed: boolean = false
 ): UploadedDocumentSheet {
   const actualRows = Math.max(ws.rowCount || 0, 1);
   let maxColCount = Math.max(ws.columnCount || 0, 1);
@@ -1361,7 +1461,9 @@ function extractSheetSnapshotFromWorksheet(
     }
   }
 
-  const rawWsImages: any[] = typeof (ws as any).getImages === 'function' ? ((ws as any).getImages() || []) : [];
+  const rawWsImages: any[] = !xmlDrawingsZipParsed && typeof (ws as any).getImages === 'function'
+    ? ((ws as any).getImages() || [])
+    : [];
   const imageBoundRowsCols: Array<{ maxRow: number; maxCol: number }> = [];
   if (rawXmlImages && rawXmlImages.length > 0) {
     for (const xmlImg of rawXmlImages) {
@@ -1370,7 +1472,7 @@ function extractSheetSnapshotFromWorksheet(
       imageBoundRowsCols.push({ maxRow: maxR, maxCol: maxC });
       if (maxC > maxColCount) maxColCount = maxC;
     }
-  } else {
+  } else if (!xmlDrawingsZipParsed) {
     for (const imgRef of rawWsImages) {
       const rng = imgRef?.range;
       if (!rng) continue;
@@ -1720,12 +1822,14 @@ function extractSheetSnapshotFromWorksheet(
           console.warn('No se pudo calcular anclaje XML de imagen Excel:', imgErr);
         }
       }
-    } else {
+    } else if (!xmlDrawingsZipParsed) {
       for (let imgIdx = 0; imgIdx < rawWsImages.length; imgIdx++) {
         const imgRef = rawWsImages[imgIdx];
         try {
           const media = workbook.getImage(Number(imgRef.imageId));
           if (!media || !media.buffer) continue;
+          const mediaLen = (media.buffer as any).byteLength ?? (media.buffer as any).length ?? 0;
+          if (mediaLen <= 0) continue;
           const extName = normalizeImageExt((media as any).extension);
           const dataUrl = toBase64ImageDataUrl(media.buffer, extName);
           if (!dataUrl) continue;
@@ -1940,7 +2044,7 @@ export async function parseExcelFileToUploadedDocument(
   }
 
   const wbMeta = await extractWorkbookMetaFromXlsxBuffer(workingBuffer);
-  const rawXmlImagesBySheet = await extractDrawingImagesFromXlsxBuffer(workingBuffer);
+  const rawXmlDrawings = await extractDrawingImagesFromXlsxBuffer(workingBuffer);
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(workingBuffer);
   const wbDate1904 = Boolean((workbook.properties as any)?.date1904);
@@ -1962,8 +2066,9 @@ export async function parseExcelFileToUploadedDocument(
       wbMeta.themeColors,
       sIdx,
       true,
-      rawXmlImagesBySheet[sIdx],
-      wbMeta
+      rawXmlDrawings.bySheetIdx[sIdx],
+      wbMeta,
+      rawXmlDrawings.zipParsed
     );
     if ((snap.totalColumns || 0) > maxColsGlobal) maxColsGlobal = snap.totalColumns || 0;
     totalRowsGlobal += snap.totalRows || snap.rows.length;
@@ -2090,7 +2195,7 @@ export async function reparseExcelBufferToSheets(
   }
 
   const wbMeta = await extractWorkbookMetaFromXlsxBuffer(workingBuffer);
-  const rawXmlImagesBySheet = await extractDrawingImagesFromXlsxBuffer(workingBuffer);
+  const rawXmlDrawings = await extractDrawingImagesFromXlsxBuffer(workingBuffer);
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(workingBuffer);
   const wbDate1904 = Boolean((workbook.properties as any)?.date1904);
@@ -2107,8 +2212,9 @@ export async function reparseExcelBufferToSheets(
       wbMeta.themeColors,
       sIdx,
       true,
-      rawXmlImagesBySheet[sIdx],
-      wbMeta
+      rawXmlDrawings.bySheetIdx[sIdx],
+      wbMeta,
+      rawXmlDrawings.zipParsed
     )
   );
 }

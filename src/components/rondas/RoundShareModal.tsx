@@ -61,6 +61,10 @@ export const RoundShareModal: React.FC<RoundShareModalProps> = ({
   const [previewPhotoTitle, setPreviewPhotoTitle] = useState<string>('Evidencia Fotográfica de la Ronda');
 
   useEffect(() => {
+    setEditingDateValue(round?.date || '');
+  }, [round?.id, round?.date]);
+
+  useEffect(() => {
     if (round?.id && round.photosDeferred && (round.photoCount ?? 1) > 0) {
       void ensureRoundFullLoaded(round.id);
     }

@@ -1362,10 +1362,36 @@ async function requireStrictAdminActorServer(req: express.Request, res: express.
   return actor;
 }
 
+function normalizeRoundDateIsoServer(rawDate?: any): string {
+  if (!rawDate || typeof rawDate !== 'string') return '';
+  const cleaned = rawDate.replace(/\//g, '-').trim();
+  const ymd = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(cleaned);
+  if (ymd) {
+    return `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;
+  }
+  const dmy = /^(\d{1,2})-(\d{1,2})-(\d{4})$/.exec(cleaned);
+  if (dmy) {
+    return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+  }
+  return '';
+}
+
+function parseRoundTimeMinutesServer(rawTime?: any, shift?: any): number {
+  const timeStr = String(rawTime || '00:00').trim().toLowerCase();
+  const timeMatch = /(\d{1,2}):(\d{2})/.exec(timeStr);
+  let h = timeMatch ? (parseInt(timeMatch[1], 10) || 0) : 0;
+  const m = timeMatch ? (parseInt(timeMatch[2], 10) || 0) : 0;
+  if (timeStr.includes('p') && h < 12) h += 12;
+  else if (timeStr.includes('a') && h === 12) h = 0;
+  h = Math.min(23, Math.max(0, h));
+  const safeM = Math.min(59, Math.max(0, m));
+  const effectiveHours = shift === 'noche' && h < 7 ? h + 24 : h;
+  return effectiveHours * 60 + safeM;
+}
+
 function parseBogotaRoundChronoTimeServer(r: any): number {
   if (!r || typeof r !== 'object') return 0;
-  const dateStr = String(r?.date || '').replace(/\//g, '-').trim();
-  const dateMatch = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(dateStr);
+  const isoDate = normalizeRoundDateIsoServer(r?.date);
   const rawTime = String(r?.time || '00:00').trim().toLowerCase();
   const timeMatch = /(\d{1,2}):(\d{2})/.exec(rawTime);
   let h = timeMatch ? (parseInt(timeMatch[1], 10) || 0) : 0;
@@ -1373,19 +1399,32 @@ function parseBogotaRoundChronoTimeServer(r: any): number {
   if (rawTime.includes('p') && h < 12) h += 12;
   else if (rawTime.includes('a') && h === 12) h = 0;
 
-  if (dateMatch) {
-    const yyyy = dateMatch[1];
-    const mm = dateMatch[2].padStart(2, '0');
-    const dd = dateMatch[3].padStart(2, '0');
+  if (isoDate) {
     const hh = String(Math.min(23, Math.max(0, h))).padStart(2, '0');
     const mi = String(Math.min(59, Math.max(0, m))).padStart(2, '0');
-    const t = new Date(`${yyyy}-${mm}-${dd}T${hh}:${mi}:00-05:00`).getTime();
-    if (!isNaN(t) && t > 0) {
-      if (r?.shift === 'noche' && h < 7) return t + 24 * 60 * 60 * 1000;
-      return t;
-    }
+    const t = new Date(`${isoDate}T${hh}:${mi}:00-05:00`).getTime();
+    if (!isNaN(t) && t > 0) return t;
   }
-  return new Date(r?.completedAt || r?.lastUpdated || r?.reopenedAt || 0).getTime() || 0;
+  return new Date(r?.completedAt || r?.createdAt || r?.lastUpdated || r?.reopenedAt || 0).getTime() || 0;
+}
+
+function compareRoundsChronoDescServer(a: any, b: any): number {
+  const dateA = normalizeRoundDateIsoServer(a?.date);
+  const dateB = normalizeRoundDateIsoServer(b?.date);
+  if (dateA && dateB && dateA !== dateB) {
+    return dateB.localeCompare(dateA);
+  }
+  if (dateA !== dateB) {
+    return dateB ? 1 : -1;
+  }
+  const minsA = parseRoundTimeMinutesServer(a?.time, a?.shift);
+  const minsB = parseRoundTimeMinutesServer(b?.time, b?.shift);
+  if (minsB !== minsA) {
+    return minsB - minsA;
+  }
+  const fallbackA = new Date(a?.completedAt || a?.createdAt || a?.lastUpdated || a?.reopenedAt || 0).getTime() || 0;
+  const fallbackB = new Date(b?.completedAt || b?.createdAt || b?.lastUpdated || b?.reopenedAt || 0).getTime() || 0;
+  return fallbackB - fallbackA;
 }
 
 function isTaskVisibleToUserServer(task: any, user: any): boolean {
@@ -2892,7 +2931,7 @@ app.get("/api/data", async (req, res) => {
         qScheduleConfig
       ] = await Promise.all([
         pgPool.query('SELECT id FROM deleted_ids').catch(() => null),
-        pgPool.query('SELECT id, data FROM rounds ORDER BY updated_at DESC').catch(() => null),
+        pgPool.query(`SELECT id, data FROM rounds ORDER BY COALESCE(NULLIF(REPLACE(SUBSTRING(COALESCE(data->>'date', '') FROM 1 FOR 10), '/', '-'), ''), '0000-00-00') DESC, COALESCE(NULLIF(data->>'time', ''), '00:00') DESC, updated_at DESC`).catch(() => null),
         pgPool.query('SELECT id, data FROM incidents ORDER BY updated_at DESC').catch(() => null),
         pgPool.query('SELECT id, data FROM requests ORDER BY updated_at DESC').catch(() => null),
         taskQueryPromise,
@@ -2951,7 +2990,10 @@ app.get("/api/data", async (req, res) => {
         ? qBitacora.rows.map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null).filter(Boolean)
         : null;
 
-      if (pgRounds) data.rounds = pgRounds;
+      if (pgRounds) {
+        sortRoundsDescendingInPlace(pgRounds);
+        data.rounds = pgRounds;
+      }
       if (pgIncidents) data.incidents = pgIncidents;
       if (pgRequests) data.requests = pgRequests;
       // Only update shared server cache when querying unscoped admin tasks; never overwrite full cache with a single non-admin user's tasks
@@ -4487,19 +4529,23 @@ app.get("/api/rounds/in-progress", async (_req, res) => {
         `SELECT id, data FROM rounds
          WHERE (data->>'status') IN ('en_progreso', 'reabierta', 'pendiente')
             OR COALESCE((data->>'isReopened')::boolean, false) = true
-         ORDER BY updated_at DESC`
+         ORDER BY COALESCE(NULLIF(REPLACE(SUBSTRING(COALESCE(data->>'date', '') FROM 1 FOR 10), '/', '-'), ''), '0000-00-00') DESC, COALESCE(NULLIF(data->>'time', ''), '00:00') DESC, updated_at DESC`
       );
       const pgLive = (q.rows || [])
         .map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null)
         .filter(Boolean);
-      return res.json(filterInProgress(pgLive));
+      const filteredLive = filterInProgress(pgLive);
+      sortRoundsDescendingInPlace(filteredLive);
+      return res.json(filteredLive);
     } catch (e) {
       console.warn("[PostgreSQL] Notice loading in-progress rounds:", (e as any)?.message || e);
     }
   }
 
   const store = getCachedData();
-  return res.json(filterInProgress(store.rounds || []));
+  const fallbackLive = filterInProgress(store.rounds || []);
+  sortRoundsDescendingInPlace(fallbackLive);
+  return res.json(fallbackLive);
 });
 
 app.get("/api/rounds/:id", async (req, res) => {
@@ -5545,7 +5591,7 @@ async function saveRoundTransactionally(
 }
 
 function sortRoundsDescendingInPlace(roundsList: any[]) {
-  roundsList.sort((a: any, b: any) => parseBogotaRoundChronoTimeServer(b) - parseBogotaRoundChronoTimeServer(a));
+  roundsList.sort(compareRoundsChronoDescServer);
 }
 
 // Endpoint Atómico Dedicado: Guarda cabecera + 26 puntos + lecturas + fotos en 1 sola transacción PostgreSQL TODO-O-NADA
@@ -7796,17 +7842,22 @@ app.get("/api/rounds", async (_req, res) => {
   const deletedSet = await getAuthoritativeDeletedIdsSet();
   if (pgPool) {
     try {
-      const q = await pgPool.query('SELECT id, data FROM rounds ORDER BY updated_at DESC');
+      const q = await pgPool.query(
+        `SELECT id, data FROM rounds ORDER BY COALESCE(NULLIF(REPLACE(SUBSTRING(COALESCE(data->>'date', '') FROM 1 FOR 10), '/', '-'), ''), '0000-00-00') DESC, COALESCE(NULLIF(data->>'time', ''), '00:00') DESC, updated_at DESC`
+      );
       const pgRounds = (q.rows || [])
         .map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null)
         .filter((r: any) => r && r.id && !deletedSet.has(r.id));
+      sortRoundsDescendingInPlace(pgRounds);
       store.rounds = pgRounds;
       return res.json(pgRounds);
     } catch (e) {
       console.warn("[PostgreSQL] Notice loading rounds from DB:", (e as any)?.message || e);
     }
   }
-  res.json((store.rounds || []).filter((r: any) => r && r.id && !deletedSet.has(r.id)));
+  const fallbackRounds = (store.rounds || []).filter((r: any) => r && r.id && !deletedSet.has(r.id));
+  sortRoundsDescendingInPlace(fallbackRounds);
+  res.json(fallbackRounds);
 });
 
 // 2. Incidents

@@ -30,7 +30,8 @@ export function getCachedDocumentBinary(docId?: string, updatedAt?: string): Cac
     documentBinaryMap.delete(docId);
     return null;
   }
-  if (updatedAt && entry.updatedAt && entry.updatedAt !== updatedAt) {
+  if ((updatedAt || '') !== (entry.updatedAt || '')) {
+    documentBinaryMap.delete(docId);
     return null;
   }
   return entry;

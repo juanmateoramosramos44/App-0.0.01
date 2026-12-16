@@ -64,6 +64,34 @@ export const getBogotaShiftRoundDateIso = (shift: string, date: Date = new Date(
   return getHotelCurrentDateIso(date);
 };
 
+export const normalizeRoundDateIso = (rawDate?: string): string => {
+  if (!rawDate || typeof rawDate !== 'string') return '';
+  const cleaned = rawDate.replace(/\//g, '-').trim();
+  const ymd = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(cleaned);
+  if (ymd) {
+    return `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;
+  }
+  const dmy = /^(\d{1,2})-(\d{1,2})-(\d{4})$/.exec(cleaned);
+  if (dmy) {
+    return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+  }
+  return '';
+};
+
+const parseRoundTimeMinutes = (rawTime?: string, shift?: string): number => {
+  const timeStr = String(rawTime || '00:00').trim().toLowerCase();
+  const timeMatch = /(\d{1,2}):(\d{2})/.exec(timeStr);
+  let h = timeMatch ? (parseInt(timeMatch[1], 10) || 0) : 0;
+  const m = timeMatch ? (parseInt(timeMatch[2], 10) || 0) : 0;
+  if (timeStr.includes('p') && h < 12) h += 12;
+  else if (timeStr.includes('a') && h === 12) h = 0;
+  h = Math.min(23, Math.max(0, h));
+  const safeM = Math.min(59, Math.max(0, m));
+  // Dentro de la misma fecha calendario, las rondas nocturnas 00:00-06:59 van al final de esa jornada nocturna
+  const effectiveHours = shift === 'noche' && h < 7 ? h + 24 : h;
+  return effectiveHours * 60 + safeM;
+};
+
 export const parseBogotaRoundTimestampMs = (round?: {
   date?: string;
   time?: string;
@@ -71,10 +99,10 @@ export const parseBogotaRoundTimestampMs = (round?: {
   completedAt?: string;
   lastUpdated?: string;
   reopenedAt?: string;
+  createdAt?: string;
 } | null): number => {
   if (!round) return 0;
-  const rawDate = String(round.date || '').replace(/\//g, '-').trim();
-  const dateMatch = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(rawDate);
+  const isoDate = normalizeRoundDateIso(round.date);
   const rawTime = String(round.time || '00:00').trim().toLowerCase();
   const timeMatch = /(\d{1,2}):(\d{2})/.exec(rawTime);
   let h = timeMatch ? (parseInt(timeMatch[1], 10) || 0) : 0;
@@ -83,21 +111,54 @@ export const parseBogotaRoundTimestampMs = (round?: {
   if (rawTime.includes('p') && h < 12) h += 12;
   else if (rawTime.includes('a') && h === 12) h = 0;
 
-  if (dateMatch) {
-    const yyyy = dateMatch[1];
-    const mm = dateMatch[2].padStart(2, '0');
-    const dd = dateMatch[3].padStart(2, '0');
-    const baseMs = new Date(`${yyyy}-${mm}-${dd}T${String(Math.min(23, Math.max(0, h))).padStart(2, '0')}:${String(Math.min(59, Math.max(0, m))).padStart(2, '0')}:00-05:00`).getTime();
+  if (isoDate) {
+    const baseMs = new Date(`${isoDate}T${String(Math.min(23, Math.max(0, h))).padStart(2, '0')}:${String(Math.min(59, Math.max(0, m))).padStart(2, '0')}:00-05:00`).getTime();
     if (!isNaN(baseMs) && baseMs > 0) {
-      // Turno noche iniciado después de medianoche (00:00-06:59) pertenece cronológicamente al final de esa jornada nocturna
-      if (round.shift === 'noche' && h < 7) {
-        return baseMs + 24 * 60 * 60 * 1000;
-      }
       return baseMs;
     }
   }
 
-  return new Date(round.completedAt || round.lastUpdated || round.reopenedAt || 0).getTime() || 0;
+  return new Date(round.completedAt || round.createdAt || round.lastUpdated || round.reopenedAt || 0).getTime() || 0;
+};
+
+export const compareRoundsChronoDesc = (
+  a?: {
+    date?: string;
+    time?: string;
+    shift?: string;
+    completedAt?: string;
+    lastUpdated?: string;
+    reopenedAt?: string;
+    createdAt?: string;
+  } | null,
+  b?: {
+    date?: string;
+    time?: string;
+    shift?: string;
+    completedAt?: string;
+    lastUpdated?: string;
+    reopenedAt?: string;
+    createdAt?: string;
+  } | null
+): number => {
+  const dateA = normalizeRoundDateIso(a?.date);
+  const dateB = normalizeRoundDateIso(b?.date);
+  if (dateA && dateB && dateA !== dateB) {
+    return dateB.localeCompare(dateA);
+  }
+  if (dateA !== dateB) {
+    return dateB ? 1 : -1;
+  }
+
+  const minsA = parseRoundTimeMinutes(a?.time, a?.shift);
+  const minsB = parseRoundTimeMinutes(b?.time, b?.shift);
+  if (minsB !== minsA) {
+    return minsB - minsA;
+  }
+
+  const fallbackA = new Date(a?.completedAt || a?.createdAt || a?.lastUpdated || a?.reopenedAt || 0).getTime() || 0;
+  const fallbackB = new Date(b?.completedAt || b?.createdAt || b?.lastUpdated || b?.reopenedAt || 0).getTime() || 0;
+  return fallbackB - fallbackA;
 };
 
 /**

@@ -91,7 +91,11 @@ import { RoundShareModal } from './RoundShareModal';
 import { SmartMeterScannerModal, MeterScanResult } from './SmartMeterScannerModal';
 import { RoundCheckpointCard, ScannerOpenRequest, RemovePhotoRequest } from './RoundCheckpointCard';
 import { downloadRoundPdf, formatShiftName } from '../../utils/roundPdfReport';
-import { getBogotaHourMinute, parseBogotaRoundTimestampMs } from '../../utils/dateUtils';
+import {
+  compareRoundsChronoDesc,
+  getBogotaHourMinute,
+  normalizeRoundDateIso
+} from '../../utils/dateUtils';
 import { DoubleConfirmDeleteModal } from '../common/DoubleConfirmDeleteModal';
 import { isAdminUserRecord } from '../../utils/taskVisibility';
 import { Fuel } from 'lucide-react';
@@ -236,6 +240,13 @@ export const DailyRoundsView: React.FC = () => {
   const [newItemStatusOptions, setNewItemStatusOptions] = useState('Encendido, Apagado, Alarmado');
   const [newItemButtonActions, setNewItemButtonActions] = useState<Record<string, { actionType?: string; color?: string }>>({});
   const [alarmToastMessage, setAlarmToastMessage] = useState<string | null>(null);
+  const [reopenDateDraft, setReopenDateDraft] = useState<string>(
+    normalizeRoundDateIso(activeRound?.date) || activeRound?.date || ''
+  );
+
+  useEffect(() => {
+    setReopenDateDraft(normalizeRoundDateIso(activeRound?.date) || activeRound?.date || '');
+  }, [activeRound?.id, activeRound?.date]);
 
   const triggerAlarmAlert = useCallback((msg: string) => {
     setAlarmToastMessage(msg);
@@ -1198,17 +1209,19 @@ export const DailyRoundsView: React.FC = () => {
         const matchesShift = filterShift === 'todos' || r.shift === filterShift;
         return matchesSearch && matchesShift;
       })
-      .sort((a, b) => parseBogotaRoundTimestampMs(b) - parseBogotaRoundTimestampMs(a));
+      .sort(compareRoundsChronoDesc);
   }, [rounds, searchTerm, filterShift]);
 
   // Rondas en progreso, pendientes, reabiertas o incompletas
   const pendingIncompleteRounds = useMemo(() => {
-    return (rounds || []).filter(r => {
-      if (!r || !r.id) return false;
-      if (r.id === activeRound?.id) return false;
-      if (r.status === 'completada' && !r.isReopened && Boolean(r.completedAt && r.technicianSignature)) return false;
-      return r.status === 'incompleta' || r.status === 'en_progreso' || r.status === 'reabierta' || r.status === 'pendiente' || r.isReopened === true || !isRoundTruly100(r);
-    });
+    return (rounds || [])
+      .filter(r => {
+        if (!r || !r.id) return false;
+        if (r.id === activeRound?.id) return false;
+        if (r.status === 'completada' && !r.isReopened && Boolean(r.completedAt && r.technicianSignature)) return false;
+        return r.status === 'incompleta' || r.status === 'en_progreso' || r.status === 'reabierta' || r.status === 'pendiente' || r.isReopened === true || !isRoundTruly100(r);
+      })
+      .sort(compareRoundsChronoDesc);
   }, [rounds, activeRound?.id, isRoundTruly100]);
 
   // Other technicians' rounds currently in progress (synced in real time across devices)
@@ -1390,22 +1403,53 @@ export const DailyRoundsView: React.FC = () => {
                     Ronda en Curso: Turno {formatShiftName(activeRound.shift, true)}
                   </h3>
                   {activeRound.isReopened && strictIsAdmin && (
-                    <select
-                      value={activeRound.shift}
-                      onChange={(e) => {
-                        const nextShift = e.target.value as RoundShift;
-                        if (nextShift && nextShift !== activeRound.shift) {
-                          void updateRound(activeRound.id, { shift: nextShift });
-                        }
-                      }}
-                      aria-label="Cambiar turno de la ronda reabierta"
-                      title="Cambiar turno de esta ronda reabierta (Solo Administrador)"
-                      className="px-2 py-0.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 text-xs font-bold cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-400"
-                    >
-                      <option value="manana">Turno Mañana</option>
-                      <option value="tarde">Turno Tarde</option>
-                      <option value="noche">Turno Noche</option>
-                    </select>
+                    <div className="inline-flex flex-wrap items-center gap-1.5">
+                      <select
+                        value={activeRound.shift}
+                        onChange={(e) => {
+                          const nextShift = e.target.value as RoundShift;
+                          if (nextShift && nextShift !== activeRound.shift) {
+                            void updateRound(activeRound.id, { shift: nextShift });
+                          }
+                        }}
+                        aria-label="Cambiar turno de la ronda reabierta"
+                        title="Cambiar turno de esta ronda reabierta (Solo Administrador)"
+                        className="px-2 py-0.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 text-xs font-bold cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                      >
+                        <option value="manana">Turno Mañana</option>
+                        <option value="tarde">Turno Tarde</option>
+                        <option value="noche">Turno Noche</option>
+                      </select>
+                      <input
+                        type="date"
+                        value={reopenDateDraft}
+                        onChange={(e) => {
+                          const nextDate = e.target.value;
+                          setReopenDateDraft(nextDate);
+                          if (/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) {
+                            const yearNum = Number(nextDate.slice(0, 4));
+                            const currentNorm = normalizeRoundDateIso(activeRound.date) || activeRound.date;
+                            if (yearNum >= 2020 && yearNum <= 2100 && nextDate !== currentNorm) {
+                              void updateRound(activeRound.id, { date: nextDate });
+                            }
+                          }
+                        }}
+                        onBlur={() => {
+                          const currentNorm = normalizeRoundDateIso(activeRound.date) || activeRound.date || '';
+                          if (/^\d{4}-\d{2}-\d{2}$/.test(reopenDateDraft)) {
+                            const yearNum = Number(reopenDateDraft.slice(0, 4));
+                            if (yearNum >= 2020 && yearNum <= 2100 && reopenDateDraft !== currentNorm) {
+                              void updateRound(activeRound.id, { date: reopenDateDraft });
+                              return;
+                            }
+                          }
+                          setReopenDateDraft(currentNorm);
+                        }}
+                        aria-label="Cambiar fecha de la ronda reabierta"
+                        title="Cambiar fecha de esta ronda reabierta (Solo Administrador)"
+                        className="px-2 py-0.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 text-xs font-bold cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                      />
+                    </div>
                   )}
                 </div>
                 <p className="text-xs text-slate-500">

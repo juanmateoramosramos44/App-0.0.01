@@ -1,7 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, FileSpreadsheet } from 'lucide-react';
 import type { CellStyleInfo, UploadedDocumentSheet } from '../../types';
-import { formatNumberWithExcelNumFmt } from '../../utils/excelEngine';
+import {
+  excelSerialToUtcDate,
+  formatNumberWithExcelNumFmt,
+  formatUtcDateWithNumFmt,
+  isExcelDateNumFmt
+} from '../../utils/excelEngine';
 
 interface ReadOnlyExcelViewerProps {
   docId: string;
@@ -68,6 +73,7 @@ export const ReadOnlyExcelViewer: React.FC<ReadOnlyExcelViewerProps> = ({
   }, [safeSheetIdx]);
 
   useEffect(() => {
+    setNaturalSize(null);
     const el = sheetContentRef.current;
     if (!el) return;
     const measure = () => {
@@ -148,7 +154,14 @@ export const ReadOnlyExcelViewer: React.FC<ReadOnlyExcelViewerProps> = ({
       }
     }
 
-    const images = Array.isArray(activeSheet.images) ? activeSheet.images : [];
+    const rawImages = Array.isArray(activeSheet.images) ? activeSheet.images : [];
+    const images = rawImages.filter(
+      (img) =>
+        img &&
+        typeof img.src === 'string' &&
+        img.src.trim() !== '' &&
+        (img.src.startsWith('data:image/') || img.src.startsWith('blob:') || img.src.startsWith('/api/'))
+    );
     let maxImgRight = 0;
     let maxImgBottom = 0;
     for (const img of images) {
@@ -350,7 +363,7 @@ export const ReadOnlyExcelViewer: React.FC<ReadOnlyExcelViewerProps> = ({
                     }
                     return (
                       <img
-                        key={img.id || `excel-img-${iIdx}`}
+                        key={`${docId}-s${safeSheetIdx}-${img.id || `excel-img-${iIdx}`}`}
                         src={img.src}
                         alt={`Imagen ${iIdx + 1}`}
                         draggable={false}
@@ -401,7 +414,11 @@ export const ReadOnlyExcelViewer: React.FC<ReadOnlyExcelViewerProps> = ({
                           const rawVal = Array.isArray(row) ? row[cIdx] : '';
                           const numFmtDisp =
                             typeof rawVal === 'number' && st?.numFmt
-                              ? formatNumberWithExcelNumFmt(rawVal, st.numFmt)
+                              ? isExcelDateNumFmt(st.numFmt)
+                                ? rawVal >= 1 && rawVal < 2958466
+                                  ? formatUtcDateWithNumFmt(excelSerialToUtcDate(rawVal), st.numFmt)
+                                  : ''
+                                : formatNumberWithExcelNumFmt(rawVal, st.numFmt)
                               : undefined;
                           const text =
                             disp !== undefined && disp !== ''

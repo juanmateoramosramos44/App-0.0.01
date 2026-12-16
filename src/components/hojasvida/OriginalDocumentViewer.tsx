@@ -856,6 +856,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   const handleCloseViewerModal = useCallback(() => {
     setIsFullscreen(false);
     setIsViewerModalOpen(false);
+    setReparsedSheetsState(null);
   }, []);
 
   useEffect(() => {
@@ -956,16 +957,22 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       currentDoc.isDeferredPayload ||
       currentDoc.sheetsModifiedAfterRaw
     ) {
+      setReparsedSheetsState(null);
       return;
     }
     const cacheKey = currentSpreadsheetCacheKey;
-    if (!cacheKey) return;
+    if (!cacheKey) {
+      setReparsedSheetsState(null);
+      return;
+    }
 
     const cachedReparse = reparsedSheetsCacheRef.current.get(cacheKey);
     if (cachedReparse) {
       setReparsedSheetsState((prev) => (prev?.key === cacheKey ? prev : { key: cacheKey, sheets: cachedReparse }));
       return;
     }
+
+    setReparsedSheetsState((prev) => (prev && prev.key !== cacheKey ? null : prev));
 
     let cancelled = false;
     void (async () => {
@@ -3370,6 +3377,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
             {/* Interactive Renderer by File Type (100% Inside the App, Zero Forced Downloads) */}
             {currentVisualType === 'spreadsheet' ? (
               <ReadOnlyExcelViewer
+                key={`${currentDoc.id}__${currentDoc.updatedAt || '0'}__${currentDoc.sizeBytes || 0}`}
                 docId={currentDoc.id}
                 docName={currentDoc.name}
                 sheets={effectiveSpreadsheetSheets}

@@ -49,6 +49,7 @@ import {
   extractTaskAssigneeNames
 } from '../utils/taskVisibility';
 import { base64ToUint8Array, inferMimeFromFile } from '../utils/excelEngine';
+import { compareRoundsChronoDesc, parseBogotaRoundTimestampMs } from '../utils/dateUtils';
 const resolveApiEndpoint = (collectionName: string, id?: string): string => {
   const norm = collectionName.toLowerCase().replace(/_/g, '-');
   if (norm === 'rounds') return id ? `/api/rounds/${encodeURIComponent(id)}` : '/api/rounds';
@@ -1511,34 +1512,7 @@ const mergeUserLists = (
 };
 
 const getRoundTimestamp = (r: DailyRound): number => {
-  if (!r) return 0;
-  // Priorizar fecha y hora en que se realizó la ronda para mantener el orden cronológico estricto
-  const dateStr = (r.date || '').replace(/\//g, '-').trim();
-  const timeStr = (r.time || '00:00').trim();
-  if (dateStr) {
-    const [hRaw, mRaw] = timeStr.split(':');
-    let h = parseInt(hRaw || '0', 10) || 0;
-    const m = parseInt(mRaw || '0', 10) || 0;
-    if ((r.shift === 'tarde' || r.shift === 'noche') && h < 12) {
-      h += 12;
-    }
-    const isoStr = `${dateStr}T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:00`;
-    const t = new Date(isoStr).getTime();
-    if (!isNaN(t) && t > 0) return t;
-  }
-  if (r.completedAt) {
-    const t = new Date(r.completedAt).getTime();
-    if (!isNaN(t) && t > 0) return t;
-  }
-  if ((r as any).createdAt) {
-    const t = new Date((r as any).createdAt).getTime();
-    if (!isNaN(t) && t > 0) return t;
-  }
-  if (r.lastUpdated) {
-    const t = new Date(r.lastUpdated).getTime();
-    if (!isNaN(t) && t > 0) return t;
-  }
-  return 0;
+  return parseBogotaRoundTimestampMs(r);
 };
 
 // Non-destructive robust merge function: guarantees existing local/cloud rounds are never accidentally wiped out or blinked away, while ensuring deleted ones disappear immediately
@@ -2282,7 +2256,7 @@ const mergeRoundLists = (
     seenIds.add(r.id);
     deduped.push(r);
   }
-  deduped.sort((a, b) => getRoundTimestamp(b) - getRoundTimestamp(a));
+  deduped.sort(compareRoundsChronoDesc);
   return deduped;
 };
 
@@ -11830,10 +11804,11 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     safeSetItem('active_round_draft_backup', JSON.stringify(reconciled));
     idbSet(STORAGE_KEYS.ACTIVE_ROUND, reconciled).catch(() => {});
 
-    const updated = (roundsRef.current || []).map(r => r.id === reconciled.id ? reconciled : r);
+    const updated = [...(roundsRef.current || []).map(r => r.id === reconciled.id ? reconciled : r)];
     if (!updated.some(r => r.id === reconciled.id)) {
       updated.unshift(reconciled);
     }
+    updated.sort(compareRoundsChronoDesc);
     roundsRef.current = updated;
     setRounds(updated);
     safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(updated));
@@ -11952,7 +11927,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     const prevTs = new Date(prevRound?.lastUpdated || prevRound?.completedAt || 0).getTime() || 0;
     const nowIso = new Date(Math.max(Date.now(), prevTs + 1)).toISOString();
 
-    const updatedRounds = (roundsRef.current || []).map(r => r.id === roundId ? { ...r, ...data, lastUpdated: nowIso } : r);
+    const updatedRounds = [...(roundsRef.current || []).map(r => r.id === roundId ? { ...r, ...data, lastUpdated: nowIso } : r)].sort(compareRoundsChronoDesc);
     const updatedTarget = updatedRounds.find(r => r.id === roundId);
     roundsRef.current = updatedRounds;
     setRounds(updatedRounds);
