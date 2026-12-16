@@ -345,30 +345,46 @@ export function normalizeSheetJsDateToUtc(d: Date): Date {
   return new Date(Date.UTC(y, mo, day, hh, mm, ss));
 }
 
+function snapUtcDateDrift(val: Date): Date {
+  if (isNaN(val.getTime())) return val;
+  return new Date(Math.round(val.getTime() / 1000) * 1000);
+}
+
 export function isExcelDateNumFmt(numFmt?: string): boolean {
   if (!numFmt || typeof numFmt !== 'string') return false;
-  const cleaned = numFmt
-    .split(';')[0]
+  const primary = numFmt.split(';')[0] || '';
+  if (/\[\$-F800\]|\[\$-F400\]/i.test(primary)) return true;
+  const cleaned = primary
     .replace(/\[(?!h|m|s\])[^\]]*\]/gi, '')
     .replace(/"[^"]*"/g, '')
     .replace(/\\./g, '')
-    .replace(/s+\.0+/gi, 's');
+    .replace(/s+\.0+/gi, 's')
+    .replace(/\baaaa\b/gi, 'yyyy')
+    .replace(/\baa\b/gi, 'yy')
+    .replace(/\beeee\b/gi, 'dddd')
+    .replace(/\beee\b/gi, 'ddd');
   if (!cleaned || cleaned.toLowerCase() === 'general' || cleaned.includes('@')) return false;
   if (/[#?0]/.test(cleaned)) return false;
-  if (/[yda]/i.test(cleaned) && (/[yd]/i.test(cleaned) || /a{2,4}/i.test(cleaned))) return true;
+  if (/[yd]/i.test(cleaned)) return true;
   return /h{1,2}:m{1,2}|m{1,2}:s{1,2}|\b(am\/pm|a\/p)\b/i.test(cleaned);
 }
 
 function isTimeOnlyNumFmt(numFmt?: string): boolean {
   if (!numFmt || typeof numFmt !== 'string') return false;
-  const cleaned = numFmt
-    .split(';')[0]
+  const primary = numFmt.split(';')[0] || '';
+  if (/\[\$-F400\]/i.test(primary)) return true;
+  const cleaned = primary
     .replace(/\[(?!h|m|s\])[^\]]*\]/gi, '')
     .replace(/"[^"]*"/g, '')
-    .replace(/\\./g, '');
+    .replace(/\\./g, '')
+    .replace(/s+\.0+/gi, 's')
+    .replace(/\baaaa\b/gi, 'yyyy')
+    .replace(/\baa\b/gi, 'yy')
+    .replace(/\beeee\b/gi, 'dddd')
+    .replace(/\beee\b/gi, 'ddd');
   if (!cleaned || cleaned.toLowerCase() === 'general' || cleaned.includes('@')) return false;
   if (/[#?0]/.test(cleaned)) return false;
-  if (/[yd]|a{2,4}/i.test(cleaned)) return false;
+  if (/[yd]/i.test(cleaned)) return false;
   return /h{1,2}:m{1,2}|m{1,2}:s{1,2}|\b(am\/pm|a\/p)\b/i.test(cleaned);
 }
 
@@ -384,7 +400,8 @@ function sanitizeNumFmtForSsf(numFmt: string): string {
     .replace(/\[[^\]]*\]/g, (bracket) => (/^\[(h+|m+|s+)\]$/i.test(bracket) ? bracket : ''));
 }
 
-export function formatUtcDateWithNumFmt(val: Date, numFmt?: string): string {
+export function formatUtcDateWithNumFmt(rawVal: Date, numFmt?: string): string {
+  const val = snapUtcDateDrift(rawVal);
   const y = val.getUTCFullYear();
   const yy = String(y).slice(-2);
   const m = String(val.getUTCMonth() + 1).padStart(2, '0');
@@ -420,7 +437,9 @@ export function formatUtcDateWithNumFmt(val: Date, numFmt?: string): string {
     .replace(/"([^"]*)"/g, '$1')
     .toLowerCase()
     .replace(/\baaaa\b/g, 'yyyy')
-    .replace(/\baa\b/g, 'yy');
+    .replace(/\baa\b/g, 'yy')
+    .replace(/\beeee\b/g, 'dddd')
+    .replace(/\beee\b/g, 'ddd');
   const wantsAmPm = /\b(am\/pm|a\/p)\b/i.test(lower);
   const wantsSeconds = /:s{1,2}/i.test(lower) || ss > 0;
   const formatClock = () => {
@@ -440,7 +459,9 @@ export function formatUtcDateWithNumFmt(val: Date, numFmt?: string): string {
   const timeSuffix = hasTime ? ` ${formatClock()}` : '';
 
   if (lower.includes('yyyy-mm-dd')) return `${y}-${m}-${d}${timeSuffix}`;
+  if (lower.includes('yyyy-m-d')) return `${y}-${mNoPad}-${dNoPad}${timeSuffix}`;
   if (lower.includes('yyyy/mm/dd')) return `${y}/${m}/${d}${timeSuffix}`;
+  if (lower.includes('yyyy/m/d')) return `${y}/${mNoPad}/${dNoPad}${timeSuffix}`;
   if (lower.includes('dd.mm.yyyy')) return `${d}.${m}.${y}${timeSuffix}`;
   if (lower.includes('d.m.yyyy')) return `${dNoPad}.${mNoPad}.${y}${timeSuffix}`;
   if (lower.includes('dd/mm/yyyy')) return `${d}/${m}/${y}${timeSuffix}`;
@@ -486,11 +507,20 @@ export function formatUtcDateWithNumFmt(val: Date, numFmt?: string): string {
   if (lower.includes('d/mm/yy')) return `${dNoPad}/${m}/${yy}${timeSuffix}`;
   if (lower.includes('d/m/yy')) return `${dNoPad}/${mNoPad}/${yy}${timeSuffix}`;
   if (lower.includes('dd-mm-yy')) return `${d}-${m}-${yy}${timeSuffix}`;
+  if (lower.includes('d-mm-yy')) return `${dNoPad}-${m}-${yy}${timeSuffix}`;
   if (lower.includes('d-m-yy')) return `${dNoPad}-${mNoPad}-${yy}${timeSuffix}`;
+  if (!lower.includes('y') && lower.includes('dd/mm')) return `${d}/${m}${timeSuffix}`;
+  if (!lower.includes('y') && lower.includes('d/m')) return `${dNoPad}/${mNoPad}${timeSuffix}`;
+  if (!lower.includes('y') && lower.includes('dd-mm')) return `${d}-${m}${timeSuffix}`;
+  if (!lower.includes('y') && lower.includes('d-m')) return `${dNoPad}-${mNoPad}${timeSuffix}`;
 
   try {
     const ssfFmt = sanitizeNumFmtForSsf(
-      numFmt.replace(/\baaaa\b/gi, 'yyyy').replace(/\baa\b/gi, 'yy')
+      numFmt
+        .replace(/\baaaa\b/gi, 'yyyy')
+        .replace(/\baa\b/gi, 'yy')
+        .replace(/\beeee\b/gi, 'dddd')
+        .replace(/\beee\b/gi, 'ddd')
     );
     const serial = utcDateToExcelSerial(val, false);
     if (Number.isFinite(serial)) {
@@ -740,8 +770,13 @@ function extractCellDisplayValue(
   const val: any = cell.value;
   if (val === null || val === undefined) return { value: '' };
 
-  const rawFmt =
+  const directFmt =
     (typeof cell.numFmt === 'string' && cell.numFmt !== 'General' ? cell.numFmt : '') ||
+    (typeof (cell as any).style?.numFmt === 'string' && (cell as any).style.numFmt !== 'General'
+      ? String((cell as any).style.numFmt)
+      : '');
+  const rawFmt =
+    directFmt ||
     (fallbackNumFmt && fallbackNumFmt !== 'General' ? fallbackNumFmt : '');
   const effectiveNumFmt = normalizeBuiltInExcelNumFmt(rawFmt, fmtMeta);
 
@@ -778,7 +813,7 @@ function extractCellDisplayValue(
       return { value: val.richText.map((rt: any) => rt?.text || '').join('') };
     }
     if (typeof val.formula === 'string' || typeof val.sharedFormula === 'string') {
-      const res = val.result;
+      const res = val.result !== undefined ? val.result : (cell as any).result;
       let display: string | number | boolean | null = '';
       let displayText: string | undefined;
       if (res instanceof Date) {
@@ -787,6 +822,22 @@ function extractCellDisplayValue(
         displayText = formatted;
       } else if (typeof res === 'number' && effectiveNumFmt && isExcelDateNumFmt(effectiveNumFmt) && res >= 0 && res < 2958466) {
         const utcDt = excelSerialToUtcDate(res, isDate1904);
+        if (!isNaN(utcDt.getTime())) {
+          const formatted = formatUtcDateWithNumFmt(utcDt, effectiveNumFmt);
+          display = formatted;
+          displayText = formatted;
+        } else {
+          display = res;
+        }
+      } else if (
+        typeof res === 'string' &&
+        effectiveNumFmt &&
+        isExcelDateNumFmt(effectiveNumFmt) &&
+        /^\d+(?:\.\d+)?$/.test(res.trim()) &&
+        Number(res.trim()) >= 0 &&
+        Number(res.trim()) < 2958466
+      ) {
+        const utcDt = excelSerialToUtcDate(Number(res.trim()), isDate1904);
         if (!isNaN(utcDt.getTime())) {
           const formatted = formatUtcDateWithNumFmt(utcDt, effectiveNumFmt);
           display = formatted;
@@ -805,7 +856,7 @@ function extractCellDisplayValue(
             computedFmt ||
             (rawText && rawText !== String(res) && !/\[object/i.test(rawText) ? rawText : undefined);
         }
-      } else if (cell.text) {
+      } else if (cell.text && !/\[object/i.test(String(cell.text))) {
         display = cell.text;
       }
       return {
@@ -1424,8 +1475,10 @@ function extractSheetSnapshotFromWorksheet(
       const cIdx = c - 1;
       const cell = excelRow.getCell(c);
       const colObj = ws.getColumn(c);
-      const colFallbackFmt = typeof colObj?.numFmt === 'string' ? colObj.numFmt : undefined;
-      const rowFallbackFmt = typeof excelRow.numFmt === 'string' ? excelRow.numFmt : undefined;
+      const colFallbackFmt =
+        typeof colObj?.numFmt === 'string' && colObj.numFmt !== 'General' ? colObj.numFmt : undefined;
+      const rowFallbackFmt =
+        typeof excelRow.numFmt === 'string' && excelRow.numFmt !== 'General' ? excelRow.numFmt : undefined;
       const isMergedChild =
         mergedChildCoords.has(`${rIdx}-${cIdx}`) ||
         Boolean(cell.isMerged && cell.master && cell.address !== cell.master.address);
@@ -1589,30 +1642,32 @@ function extractSheetSnapshotFromWorksheet(
             left = Math.max(0, Math.round(fromColStartPx + fromOffXPx));
             top = Math.max(0, Math.round(fromRowStartPx + fromOffYPx));
 
-            const fromColW = colWidths[xmlImg.fromCol] ?? defaultColWidthPx;
-            const fromRowH = rowHeights[xmlImg.fromRow] ?? defaultRowHeightPx;
-            tlCol = xmlImg.fromCol + Math.min(0.999, Math.max(0, fromOffXPx / Math.max(1, fromColW)));
-            tlRow = xmlImg.fromRow + Math.min(0.999, Math.max(0, fromOffYPx / Math.max(1, fromRowH)));
+            const colPos = pxOffsetToAnchorCoord(left, colWidths, defaultColWidthPx);
+            const rowPos = pxOffsetToAnchorCoord(top, rowHeights, defaultRowHeightPx);
+            tlCol = colPos.idx + Math.min(0.999, Math.max(0, colPos.offPx / Math.max(1, colWidths[colPos.idx] ?? defaultColWidthPx)));
+            tlRow = rowPos.idx + Math.min(0.999, Math.max(0, rowPos.offPx / Math.max(1, rowHeights[rowPos.idx] ?? defaultRowHeightPx)));
           }
 
           let brCol: number | undefined;
           let brRow: number | undefined;
           let rawBoxW = 160;
           let rawBoxH = 80;
+          let hasExplicitBox = false;
 
           if (typeof xmlImg.toCol === 'number' && typeof xmlImg.toRow === 'number') {
+            hasExplicitBox = true;
             const toColStartPx = getColAnchorPx(xmlImg.toCol, colWidths, defaultColWidthPx);
             const toRowStartPx = getRowAnchorPx(xmlImg.toRow, rowHeights, defaultRowHeightPx);
             const toOffXPx = (xmlImg.toColOffEmu || 0) / 9525;
             const toOffYPx = (xmlImg.toRowOffEmu || 0) / 9525;
-            const right = toColStartPx + toOffXPx;
-            const bottom = toRowStartPx + toOffYPx;
-            const toColW = colWidths[xmlImg.toCol] ?? defaultColWidthPx;
-            const toRowH = rowHeights[xmlImg.toRow] ?? defaultRowHeightPx;
-            brCol = xmlImg.toCol + Math.min(0.999, Math.max(0, toOffXPx / Math.max(1, toColW)));
-            brRow = xmlImg.toRow + Math.min(0.999, Math.max(0, toOffYPx / Math.max(1, toRowH)));
-            rawBoxW = Math.max(16, Math.round(right - left));
-            rawBoxH = Math.max(16, Math.round(bottom - top));
+            const right = Math.max(left + 12, toColStartPx + toOffXPx);
+            const bottom = Math.max(top + 12, toRowStartPx + toOffYPx);
+            const endColPos = pxOffsetToAnchorCoord(right, colWidths, defaultColWidthPx);
+            const endRowPos = pxOffsetToAnchorCoord(bottom, rowHeights, defaultRowHeightPx);
+            brCol = endColPos.idx + Math.min(0.999, Math.max(0, endColPos.offPx / Math.max(1, colWidths[endColPos.idx] ?? defaultColWidthPx)));
+            brRow = endRowPos.idx + Math.min(0.999, Math.max(0, endRowPos.offPx / Math.max(1, rowHeights[endRowPos.idx] ?? defaultRowHeightPx)));
+            rawBoxW = Math.max(12, Math.round(right - left));
+            rawBoxH = Math.max(12, Math.round(bottom - top));
           } else if (xmlImg.extCxEmu || xmlImg.extCyEmu) {
             rawBoxW = Math.max(16, Math.round((xmlImg.extCxEmu || 1524000) / 9525));
             rawBoxH = Math.max(16, Math.round((xmlImg.extCyEmu || 762000) / 9525));
@@ -1628,19 +1683,23 @@ function extractSheetSnapshotFromWorksheet(
           let finalW = rawBoxW;
           let finalH = rawBoxH;
 
-          // Keep exact XML anchor origin (left, top) and preserve natural aspect ratio inside the anchor bounds without shifting into a merge center
+          // Keep exact XML anchor origin (left, top) and fit cleanly inside anchor bounds preserving natural aspect ratio
           if (xmlImg.naturalWidth && xmlImg.naturalHeight && rawBoxW > 0 && rawBoxH > 0) {
             const natRatio = xmlImg.naturalWidth / xmlImg.naturalHeight;
             const boxRatio = rawBoxW / rawBoxH;
             if (Math.abs(boxRatio - natRatio) / Math.max(0.01, natRatio) > 0.08) {
               if (boxRatio > natRatio) {
                 finalH = rawBoxH;
-                finalW = Math.max(16, Math.round(finalH * natRatio));
+                finalW = Math.max(12, Math.round(finalH * natRatio));
               } else {
                 finalW = rawBoxW;
-                finalH = Math.max(16, Math.round(finalW / natRatio));
+                finalH = Math.max(12, Math.round(finalW / natRatio));
               }
             }
+          }
+          if (hasExplicitBox) {
+            finalW = Math.min(rawBoxW, Math.max(12, finalW));
+            finalH = Math.min(rawBoxH, Math.max(12, finalH));
           }
 
           extractedImages.push({
@@ -1679,21 +1738,47 @@ function extractSheetSnapshotFromWorksheet(
 
           let brCol: number | undefined;
           let brRow: number | undefined;
-          let width = 160;
-          let height = 80;
+          let rawBoxW = 160;
+          let rawBoxH = 80;
+          let hasExplicitBox = false;
 
           if (rng.br) {
+            hasExplicitBox = true;
             brCol = normalizeAnchorCoord(rng.br, 'col', defaultColWidthPx);
             brRow = normalizeAnchorCoord(rng.br, 'row', defaultRowHeightPx);
-            const brLeft = getColAnchorPx(brCol, colWidths, defaultColWidthPx);
-            const brTop = getRowAnchorPx(brRow, rowHeights, defaultRowHeightPx);
-            width = Math.max(16, Math.round(brLeft - left));
-            height = Math.max(16, Math.round(brTop - top));
+            const brLeft = Math.max(left + 12, getColAnchorPx(brCol, colWidths, defaultColWidthPx));
+            const brTop = Math.max(top + 12, getRowAnchorPx(brRow, rowHeights, defaultRowHeightPx));
+            rawBoxW = Math.max(12, Math.round(brLeft - left));
+            rawBoxH = Math.max(12, Math.round(brTop - top));
           } else if (rng.ext && (rng.ext.width || rng.ext.height)) {
             const rawW = Number(rng.ext.width || 160);
             const rawH = Number(rng.ext.height || 80);
-            width = Math.max(16, Math.round(rawW > 5000 ? rawW / 9525 : rawW));
-            height = Math.max(16, Math.round(rawH > 5000 ? rawH / 9525 : rawH));
+            rawBoxW = Math.max(12, Math.round(rawW > 5000 ? rawW / 9525 : rawW));
+            rawBoxH = Math.max(12, Math.round(rawH > 5000 ? rawH / 9525 : rawH));
+          }
+
+          let width = rawBoxW;
+          let height = rawBoxH;
+          const mediaBytes = media.buffer instanceof Uint8Array
+            ? media.buffer
+            : new Uint8Array(media.buffer as ArrayBuffer);
+          const nat = readNaturalImageSize(mediaBytes, extName);
+          if (nat.width && nat.height && rawBoxW > 0 && rawBoxH > 0) {
+            const natRatio = nat.width / nat.height;
+            const boxRatio = rawBoxW / rawBoxH;
+            if (Math.abs(boxRatio - natRatio) / Math.max(0.01, natRatio) > 0.08) {
+              if (boxRatio > natRatio) {
+                height = rawBoxH;
+                width = Math.max(12, Math.round(height * natRatio));
+              } else {
+                width = rawBoxW;
+                height = Math.max(12, Math.round(width / natRatio));
+              }
+            }
+          }
+          if (hasExplicitBox) {
+            width = Math.min(rawBoxW, Math.max(12, width));
+            height = Math.min(rawBoxH, Math.max(12, height));
           }
 
           extractedImages.push({
@@ -1901,6 +1986,131 @@ export async function parseExcelFileToUploadedDocument(
     masterRawBase64: rawBase64,
     folderId: folderId || undefined
   };
+}
+
+export async function reparseExcelBufferToSheets(
+  buffer: ArrayBuffer,
+  options?: { originalExtension?: string; isCsv?: boolean }
+): Promise<UploadedDocumentSheet[]> {
+  let workingBuffer: ArrayBuffer = buffer;
+  const bytes = new Uint8Array(buffer);
+  const isZip = bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+  const ext = (options?.originalExtension || '').toLowerCase();
+
+  if (options?.isCsv || ext === 'csv') {
+    const text = new TextDecoder('utf-8').decode(buffer);
+    const parsedRows = parseRfc4180CsvRows(text);
+    const csvWb = new ExcelJS.Workbook();
+    const ws = csvWb.addWorksheet('Datos');
+    parsedRows.forEach((rArr, rIdx) => {
+      const excelRow = ws.getRow(rIdx + 1);
+      rArr.forEach((rawCell, cIdx) => {
+        const trimmed = rawCell.trim();
+        const cell = excelRow.getCell(cIdx + 1);
+        if (
+          trimmed !== '' &&
+          !/^0\d+/.test(trimmed) &&
+          /^-?(0|[1-9]\d*)(\.\d+)?$/.test(trimmed) &&
+          isFinite(Number(trimmed))
+        ) {
+          cell.value = Number(trimmed);
+        } else {
+          cell.value = rawCell;
+        }
+      });
+    });
+    workingBuffer = (await csvWb.xlsx.writeBuffer()) as ArrayBuffer;
+  } else if (!isZip && ext === 'xls') {
+    const XLSXMod = await import('xlsx');
+    const wbLegacy = XLSXMod.read(buffer, { type: 'array', cellDates: false, cellNF: true, cellStyles: true });
+    const convertedWb = new ExcelJS.Workbook();
+    const isLegacy1904 = Boolean((wbLegacy.Workbook as any)?.WBProps?.date1904);
+    (convertedWb.properties as any).date1904 = isLegacy1904;
+    for (const sName of wbLegacy.SheetNames) {
+      const wsLegacy = wbLegacy.Sheets[sName];
+      const wsNew = convertedWb.addWorksheet((sName || 'Hoja').substring(0, 31));
+      const refStr = wsLegacy?.['!ref'];
+      if (refStr) {
+        const range = XLSXMod.utils.decode_range(refStr);
+        for (let r = range.s.r; r <= range.e.r; r++) {
+          const excelRow = wsNew.getRow(r + 1);
+          for (let c = range.s.c; c <= range.e.c; c++) {
+            const addr = XLSXMod.utils.encode_cell({ r, c });
+            const wsCell = wsLegacy[addr];
+            if (!wsCell) continue;
+            const targetCell = excelRow.getCell(c + 1);
+            const zFmt = typeof wsCell.z === 'string' && wsCell.z !== 'General' ? wsCell.z : undefined;
+            const looksLikeDateCell =
+              wsCell.t === 'd' ||
+              (wsCell.t === 'n' &&
+                typeof wsCell.v === 'number' &&
+                wsCell.v >= 0 &&
+                wsCell.v < 2958466 &&
+                ((zFmt && isExcelDateNumFmt(zFmt)) ||
+                  (typeof wsCell.w === 'string' && isExplicitDateInputString(wsCell.w))));
+            if ((wsCell as any).v instanceof Date) {
+              targetCell.value = normalizeSheetJsDateToUtc((wsCell as any).v);
+              targetCell.numFmt = zFmt || 'dd/mm/yyyy';
+            } else if (looksLikeDateCell && typeof wsCell.v === 'number') {
+              targetCell.value = excelSerialToUtcDate(wsCell.v, isLegacy1904);
+              targetCell.numFmt = zFmt || 'dd/mm/yyyy';
+            } else if (wsCell.f) {
+              targetCell.value = { formula: String(wsCell.f), result: wsCell.v ?? undefined };
+              if (zFmt) targetCell.numFmt = zFmt;
+            } else {
+              targetCell.value = wsCell.v ?? wsCell.w ?? '';
+              if (zFmt) targetCell.numFmt = zFmt;
+            }
+          }
+        }
+        if (Array.isArray(wsLegacy['!cols'])) {
+          wsLegacy['!cols'].forEach((cInfo: any, cIdx: number) => {
+            if (cInfo && typeof cInfo.wch === 'number' && cInfo.wch > 0) {
+              wsNew.getColumn(cIdx + 1).width = Math.max(8, cInfo.wch + 2);
+            }
+          });
+        }
+        if (Array.isArray(wsLegacy['!rows'])) {
+          wsLegacy['!rows'].forEach((rInfo: any, rIdx: number) => {
+            if (rInfo && typeof rInfo.hpt === 'number' && rInfo.hpt > 0) {
+              wsNew.getRow(rIdx + 1).height = Math.max(15, rInfo.hpt);
+            }
+          });
+        }
+        if (Array.isArray(wsLegacy['!merges'])) {
+          for (const m of wsLegacy['!merges']) {
+            try {
+              wsNew.mergeCells(m.s.r + 1, m.s.c + 1, m.e.r + 1, m.e.c + 1);
+            } catch {}
+          }
+        }
+      }
+    }
+    workingBuffer = (await convertedWb.xlsx.writeBuffer()) as ArrayBuffer;
+  }
+
+  const wbMeta = await extractWorkbookMetaFromXlsxBuffer(workingBuffer);
+  const rawXmlImagesBySheet = await extractDrawingImagesFromXlsxBuffer(workingBuffer);
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(workingBuffer);
+  const wbDate1904 = Boolean((workbook.properties as any)?.date1904);
+
+  if (!workbook.worksheets || workbook.worksheets.length === 0) {
+    return [];
+  }
+
+  return workbook.worksheets.map((ws, sIdx) =>
+    extractSheetSnapshotFromWorksheet(
+      ws,
+      workbook,
+      wbDate1904,
+      wbMeta.themeColors,
+      sIdx,
+      true,
+      rawXmlImagesBySheet[sIdx],
+      wbMeta
+    )
+  );
 }
 
 const EXTENSION_MIME_MAP: Record<string, string> = {
@@ -2913,31 +3123,35 @@ export async function openDocumentInComputerExcel(doc: UploadedDocument): Promis
     safeName = `${safeName.replace(/\.[a-z0-9]+$/i, '')}.xlsx`;
   }
 
-  // Ensure latest synced binary is used (rawBase64 holds latest synced .xlsx, falling back to masterRawBase64 or rebuilt binary)
-  let base64ToUse = doc.sheetsModifiedAfterRaw
-    ? await rebuildWorkbookBase64FromDocOffThread(doc)
-    : (doc.rawBase64 || doc.masterRawBase64);
-  if (!base64ToUse && doc.id && !doc.sheetsModifiedAfterRaw) {
+  // Para descarga 1:1 exacta sin alteraciones, priorizar el binario original guardado en PostgreSQL
+  if (doc.id && !doc.sheetsModifiedAfterRaw) {
     try {
+      const versionParam = doc.updatedAt ? `v=${encodeURIComponent(doc.updatedAt)}` : '';
       const targetEndpoint = isSpreadsheet
-        ? `/api/uploaded-documents/${encodeURIComponent(doc.id)}/download`
-        : `/api/files/${encodeURIComponent(doc.storedFileId || doc.id)}/view?download=1`;
-      const res = await fetch(targetEndpoint, { cache: 'default' });
+        ? `/api/uploaded-documents/${encodeURIComponent(doc.id)}/download${versionParam ? `?${versionParam}` : ''}`
+        : `/api/files/${encodeURIComponent(doc.storedFileId || doc.id)}/view?download=1${versionParam ? `&${versionParam}` : ''}`;
+      const res = await fetch(targetEndpoint, { cache: 'no-store' });
       if (res.ok) {
         const blob = await res.blob();
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = safeName;
-        a.rel = 'noopener';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(url), 4000);
-        return;
+        if (blob.size > 0) {
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = safeName;
+          a.rel = 'noopener';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 4000);
+          return;
+        }
       }
     } catch {}
   }
+
+  let base64ToUse = doc.sheetsModifiedAfterRaw
+    ? await rebuildWorkbookBase64FromDocOffThread(doc)
+    : (doc.masterRawBase64 || doc.rawBase64);
 
   if (!base64ToUse && isSpreadsheet) {
     base64ToUse = await rebuildWorkbookBase64FromDocOffThread(doc);
@@ -2948,7 +3162,9 @@ export async function openDocumentInComputerExcel(doc: UploadedDocument): Promis
 
   const bytes = base64ToUint8Array(base64ToUse);
   const mime = isSpreadsheet
-    ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    ? (!doc.sheetsModifiedAfterRaw && doc.originalExtension === 'xls'
+        ? 'application/vnd.ms-excel'
+        : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     : (doc.mimeType || inferMimeFromFile(safeName));
   const blob = new Blob([bytes], { type: mime });
   const url = URL.createObjectURL(blob);

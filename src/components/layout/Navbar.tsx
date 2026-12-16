@@ -172,6 +172,10 @@ export const Navbar: React.FC = () => {
       setSelectedTab('incidencias');
     } else if (type.includes('request')) {
       setSelectedTab('solicitudes');
+    } else if (type.includes('meter')) {
+      setSelectedTab('contadores');
+    } else if (type.includes('bitacora')) {
+      setSelectedTab('bitacora');
     }
   };
 

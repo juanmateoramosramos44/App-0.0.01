@@ -5245,11 +5245,12 @@ async function saveRoundTransactionally(
 
   if (!pgPool) {
     const savedRound = mergeIncomingRoundWithExistingServer(incomingRound, memoryExisting);
+    const isReopenSilent = Boolean(memoryExisting?.isReopened || memoryExisting?.reopenedAt || memoryExisting?.status === 'reabierta' || incomingRound?.silentReopenUpdate);
     return {
       savedRound,
       savedCheckpointsCount: Array.isArray(savedRound.checkpoints) ? savedRound.checkpoints.length : 0,
       savedPhotosCount: collectRoundPhotosForBulkInsert(roundId, savedRound).length,
-      justCompleted: memoryExisting?.status !== 'completada' && savedRound.status === 'completada'
+      justCompleted: !isReopenSilent && memoryExisting?.status !== 'completada' && savedRound.status === 'completada'
     };
   }
 
@@ -5521,7 +5522,13 @@ async function saveRoundTransactionally(
       }
     }
 
-    const justCompleted = authoritativeExisting?.status !== 'completada' && savedRound.status === 'completada';
+    const isReopenSilent = Boolean(
+      authoritativeExisting?.isReopened ||
+      authoritativeExisting?.reopenedAt ||
+      authoritativeExisting?.status === 'reabierta' ||
+      incomingRound?.silentReopenUpdate
+    );
+    const justCompleted = !isReopenSilent && authoritativeExisting?.status !== 'completada' && savedRound.status === 'completada';
     await client.query('COMMIT');
     return {
       savedRound,
@@ -5597,7 +5604,7 @@ app.post("/api/rounds/atomic", async (req, res) => {
       time: Date.now()
     });
 
-    if (savedRound.status === 'completada' && ((txResult as any).justCompleted !== false)) {
+    if (savedRound.status === 'completada' && (txResult as any).justCompleted && !Boolean(roundPayload?.silentReopenUpdate)) {
       getAdminUserIdsServer(savedRound.technicianId).then((adminIds) => {
         if (adminIds.length > 0) {
           return createNotificationsForUsersServer({
@@ -5681,7 +5688,7 @@ app.post("/api/rounds", async (req, res) => {
         clientId,
         time: Date.now()
       });
-      if (savedRound.status === 'completada' && (txResult as any).justCompleted) {
+      if (savedRound.status === 'completada' && (txResult as any).justCompleted && !Boolean(round?.silentReopenUpdate)) {
         getAdminUserIdsServer(savedRound.technicianId).then((adminIds) => {
           if (adminIds.length > 0) {
             return createNotificationsForUsersServer({
@@ -5761,7 +5768,7 @@ const handleUpdateRoundRoute = async (req: express.Request, res: express.Respons
     const eventType = savedRound.status === 'completada' ? 'round_completed' : 'round_updated';
     broadcastSse({ type: eventType, round: savedRound, clientId, time: Date.now() });
     broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
-    if (savedRound.status === 'completada' && (txResult as any).justCompleted) {
+    if (savedRound.status === 'completada' && (txResult as any).justCompleted && !Boolean(req.body?.silentReopenUpdate)) {
       getAdminUserIdsServer(savedRound.technicianId).then((adminIds) => {
         if (adminIds.length > 0) {
           return createNotificationsForUsersServer({
@@ -6356,8 +6363,69 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
     return { ok: false, status: 410, error: "Deleted" };
   }
 
-  // 1. Check direct memory stored_files cache / table first
+  const store = getCachedData();
+  let doc: any = null;
+
+  // 1. Check uploaded_documents FIRST so original_xlsx_buffer / sf-master-* is respected 1:1 for unmodified Excel/CSV
   if (pgPool) {
+    try {
+      const q = await pgPool.query(
+        `SELECT
+           u.id,
+           u.stored_file_id,
+           u.original_xlsx_buffer,
+           u.data->>'sheetsModifiedAfterRaw' AS sheets_modified,
+           sf.file_data AS sf_file_data,
+           sf.mime_type AS sf_mime_type,
+           sf.original_name AS sf_original_name,
+           sf.checksum AS sf_checksum,
+           msf.file_data AS master_file_data,
+           msf.checksum AS master_checksum,
+           COALESCE(NULLIF(u.data->>'rawBase64', ''), NULLIF(u.data->>'masterRawBase64', '')) AS raw_base64,
+           u.data->>'name' AS doc_name,
+           u.data->>'mimeType' AS mime_type,
+           u.data->>'type' AS doc_type,
+           u.data->>'originalExtension' AS orig_ext
+         FROM uploaded_documents u
+         LEFT JOIN stored_files sf ON sf.id = u.stored_file_id
+         LEFT JOIN stored_files msf ON msf.id = ('sf-master-' || u.id)
+         WHERE u.id = $1 OR u.stored_file_id = $1
+         LIMIT 1`,
+        [id]
+      );
+      if (q.rows && q.rows[0]) {
+        const row = q.rows[0];
+        const isSpreadsheet = row.doc_type === 'excel' || row.doc_type === 'csv';
+        const sheetsUnmodified = row.sheets_modified !== 'true';
+        const rawBinCandidate = (isSpreadsheet && sheetsUnmodified)
+          ? (row.original_xlsx_buffer || row.master_file_data || row.sf_file_data)
+          : (row.sf_file_data || row.original_xlsx_buffer || row.master_file_data);
+        if (rawBinCandidate) {
+          const buffer = Buffer.isBuffer(rawBinCandidate) ? rawBinCandidate : Buffer.from(rawBinCandidate);
+          const { fileName, ext, rawMime } = resolveFileMetaServer(
+            row.doc_name || row.sf_original_name || `documento_${row.id}`,
+            row.sf_mime_type || row.mime_type,
+            row.orig_ext,
+            row.doc_type
+          );
+          const checksum = ((isSpreadsheet && sheetsUnmodified) ? row.master_checksum : row.sf_checksum) ||
+            crypto.createHash('sha256').update(buffer).digest('hex');
+          return { ok: true, status: 200, doc: { id: row.id, name: row.doc_name }, buffer, fileName, rawMime, ext, checksum };
+        }
+        doc = {
+          id: row.id,
+          rawBase64: row.raw_base64,
+          name: row.doc_name,
+          mimeType: row.mime_type,
+          type: row.doc_type,
+          originalExtension: row.orig_ext
+        };
+      }
+    } catch {}
+  }
+
+  // 2. Check direct stored_files table / memory cache (photos, attachments, direct sf-* IDs)
+  if (!doc && pgPool) {
     try {
       const sfQ = await pgPool.query(
         `SELECT id, original_name, mime_type, file_data, checksum
@@ -6374,59 +6442,10 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
         return { ok: true, status: 200, buffer, fileName, rawMime, ext, checksum };
       }
     } catch {}
-  } else if (memoryStoredFiles.has(id)) {
+  } else if (!doc && memoryStoredFiles.has(id)) {
     const sf = memoryStoredFiles.get(id)!;
     const { fileName, ext, rawMime } = resolveFileMetaServer(sf.originalName || id, sf.mimeType);
     return { ok: true, status: 200, buffer: sf.fileData, fileName, rawMime, ext, checksum: sf.checksum };
-  }
-
-  // 2. Check uploaded_documents (JOIN stored_files OR legacy rawBase64/masterRawBase64)
-  const store = getCachedData();
-  let doc: any = null;
-  if (pgPool) {
-    try {
-      const q = await pgPool.query(
-        `SELECT
-           u.id,
-           u.stored_file_id,
-           sf.file_data AS sf_file_data,
-           sf.mime_type AS sf_mime_type,
-           sf.original_name AS sf_original_name,
-           sf.checksum AS sf_checksum,
-           COALESCE(NULLIF(u.data->>'rawBase64', ''), NULLIF(u.data->>'masterRawBase64', '')) AS raw_base64,
-           u.data->>'name' AS doc_name,
-           u.data->>'mimeType' AS mime_type,
-           u.data->>'type' AS doc_type,
-           u.data->>'originalExtension' AS orig_ext
-         FROM uploaded_documents u
-         LEFT JOIN stored_files sf ON sf.id = u.stored_file_id
-         WHERE u.id = $1 OR u.stored_file_id = $1
-         LIMIT 1`,
-        [id]
-      );
-      if (q.rows && q.rows[0]) {
-        const row = q.rows[0];
-        if (row.sf_file_data) {
-          const buffer = Buffer.isBuffer(row.sf_file_data) ? row.sf_file_data : Buffer.from(row.sf_file_data);
-          const { fileName, ext, rawMime } = resolveFileMetaServer(
-            row.doc_name || row.sf_original_name || `documento_${row.id}`,
-            row.sf_mime_type || row.mime_type,
-            row.orig_ext,
-            row.doc_type
-          );
-          const checksum = row.sf_checksum || crypto.createHash('sha256').update(buffer).digest('hex');
-          return { ok: true, status: 200, doc: { id: row.id, name: row.doc_name }, buffer, fileName, rawMime, ext, checksum };
-        }
-        doc = {
-          id: row.id,
-          rawBase64: row.raw_base64,
-          name: row.doc_name,
-          mimeType: row.mime_type,
-          type: row.doc_type,
-          originalExtension: row.orig_ext
-        };
-      }
-    } catch {}
   }
 
   // 3. Check round_photos fallback (JOIN stored_files OR legacy data_url)
@@ -6909,7 +6928,7 @@ app.post("/api/uploaded-documents/:id/binary", uploadMemory.single('file'), asyn
          ON CONFLICT (id) DO UPDATE SET
            data = uploaded_documents.data || $2::jsonb,
            stored_file_id = EXCLUDED.stored_file_id,
-           original_xlsx_buffer = COALESCE(uploaded_documents.original_xlsx_buffer, EXCLUDED.original_xlsx_buffer),
+           original_xlsx_buffer = COALESCE(EXCLUDED.original_xlsx_buffer, uploaded_documents.original_xlsx_buffer),
            updated_at = CURRENT_TIMESTAMP`,
         [id, JSON.stringify(updatedDoc), targetSfId, isSpreadsheetMaster ? incoming.buffer : null]
       );
@@ -7098,7 +7117,7 @@ const handleUpsertUploadedDocument = async (req: express.Request, res: express.R
            ON CONFLICT (id) DO UPDATE SET
              data = EXCLUDED.data,
              stored_file_id = COALESCE(EXCLUDED.stored_file_id, uploaded_documents.stored_file_id),
-             original_xlsx_buffer = COALESCE(uploaded_documents.original_xlsx_buffer, EXCLUDED.original_xlsx_buffer),
+             original_xlsx_buffer = COALESCE(EXCLUDED.original_xlsx_buffer, uploaded_documents.original_xlsx_buffer),
              updated_at = CURRENT_TIMESTAMP
            RETURNING updated_at`,
           [docId, JSON.stringify(dbJsonDoc), persistedStoredFileId, masterBufferForPg]
@@ -7517,6 +7536,40 @@ app.post("/api/meter-readings", async (req, res) => {
   const clientId = req.headers['x-client-id'] || null;
   broadcastSse({ type: 'meter_reading_added', reading, clientId, time: Date.now() });
   broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
+
+  setImmediate(async () => {
+    try {
+      const actor = await resolveRequestActorServer(req);
+      const excludeActorId = actor?.id || reading.technicianId || undefined;
+      const adminIds = await getAdminUserIdsServer(excludeActorId);
+      const valText = reading.currentValue !== undefined ? ` (${reading.currentValue}${reading.unit ? ` ${reading.unit}` : ''})` : '';
+      const notifTitle = `📊 Lectura de Contador: ${reading.meterName || reading.meterCode || 'Medidor'}`;
+      const notifMsg = `${reading.technicianName || actor?.displayName || 'Técnico'} registró lectura${valText}${reading.anomalyDetected ? ' • ⚠️ Anomalía detectada' : ''}`;
+      if (adminIds.length > 0) {
+        await createNotificationsForUsersServer({
+          userIds: adminIds,
+          type: 'meter_reading',
+          title: notifTitle,
+          message: notifMsg,
+          referenceId: reading.id,
+          sseClientId: clientId
+        });
+      }
+      await dispatchPushNotificationServer({
+        category: 'contadores',
+        adminOnly: true,
+        title: notifTitle,
+        body: notifMsg,
+        url: '/?tab=contadores',
+        tag: `meter-${reading.id}`,
+        excludeUserId: excludeActorId,
+        data: reading
+      });
+    } catch (e) {
+      console.warn('[Async meter reading notification warning]:', (e as any)?.message || e);
+    }
+  });
+
   res.json({ success: true, reading });
 });
 
@@ -7537,53 +7590,89 @@ app.delete("/api/meter-readings/:id", async (req, res) => {
   res.json({ status: "deleted", id });
 });
 
+function getBogotaNowFullServer(): { date: string; time: string; shift: 'manana' | 'tarde' | 'noche' } {
+  const { dateStr, timeStr } = getBogotaDateTimeNowServer();
+  const hour = parseInt(timeStr.split(':')[0] || '0', 10) || 0;
+  let shift: 'manana' | 'tarde' | 'noche' = 'noche';
+  if (hour >= 6 && hour < 14) shift = 'manana';
+  else if (hour >= 14 && hour < 22) shift = 'tarde';
+  return { date: dateStr, time: timeStr, shift };
+}
+
 // Bitácora Técnica (Permanent PostgreSQL Operational Logbook)
 app.get("/api/bitacora", async (_req, res) => {
   const store = getCachedData();
+  const deletedSet = await getAuthoritativeDeletedIdsSet();
   if (pgPool) {
     try {
       const q = await pgPool.query('SELECT id, data FROM bitacora_tecnica ORDER BY updated_at DESC');
       const pgBitacora = (q.rows || [])
         .map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null)
-        .filter(Boolean);
+        .filter((b: any) => b && b.id && !deletedSet.has(b.id));
       store.bitacora = pgBitacora;
       return res.json(pgBitacora);
     } catch (e) {
       console.warn("[PostgreSQL] Notice loading bitacora_tecnica from DB:", (e as any)?.message || e);
     }
   }
-  res.json(store.bitacora || []);
+  res.json((store.bitacora || []).filter((b: any) => b && b.id && !deletedSet.has(b.id)));
 });
 
 app.post("/api/bitacora", async (req, res) => {
   const item = req.body;
   if (!item || !item.id) return res.status(400).json({ error: "Invalid bitacora entry" });
+  if (await isIdDeletedInServer(item.id)) {
+    return res.status(410).json({ error: "Deleted", id: item.id });
+  }
   const store = getCachedData();
   if (!Array.isArray(store.bitacora)) store.bitacora = [];
 
-  const photos = mergeUniquePhotosServer(item.photos, item.photoUrl);
-  const entry = {
-    ...item,
-    ...(photos.length > 0 ? { photos, photoUrl: photos[photos.length - 1] } : {}),
-    createdAt: item.createdAt || new Date().toISOString(),
-    updatedAt: new Date().toISOString()
-  };
+  const actor = await resolveRequestActorServer(req);
+  const idx = store.bitacora.findIndex((b: any) => b && b.id === item.id);
+  const existing = idx >= 0 ? store.bitacora[idx] : (pgPool ? await pgGet('bitacora_tecnica', item.id) : null);
 
-  const idx = store.bitacora.findIndex((b: any) => b && b.id === entry.id);
-  if (idx >= 0) {
-    const existing = store.bitacora[idx];
-    const mergedPhotos = mergeUniquePhotosServer(existing.photos, existing.photoUrl, entry.photos, entry.photoUrl);
-    store.bitacora[idx] = {
-      ...existing,
-      ...entry,
-      ...(mergedPhotos.length > 0 ? { photos: mergedPhotos, photoUrl: mergedPhotos[mergedPhotos.length - 1] } : {})
-    };
-  } else {
-    store.bitacora.unshift(entry);
+  if (existing && (!actor || !isAdminUserServer(actor))) {
+    return res.status(403).json({
+      error: "Solo un Administrador puede editar registros existentes en la Bitácora."
+    });
   }
 
-  const savedEntry = idx >= 0 ? store.bitacora[idx] : entry;
-  await pgUpsert('bitacora_tecnica', savedEntry.id, savedEntry, false);
+  const bogotaNow = getBogotaNowFullServer();
+  const rawInputPhotos = mergeUniquePhotosServer(item.photos, item.photoUrl);
+  const storedPhotos = await persistInlinePhotoListToStoredFilesServer(`bit-${item.id}`, rawInputPhotos);
+
+  let savedEntry: any;
+  if (existing) {
+    const mergedPhotos = mergeUniquePhotosServer(existing.photos, existing.photoUrl, storedPhotos);
+    savedEntry = {
+      ...existing,
+      ...item,
+      ...(mergedPhotos.length > 0 ? { photos: mergedPhotos, photoUrl: mergedPhotos[mergedPhotos.length - 1] } : {}),
+      updatedAt: monotonicUpdatedAt(existing, item.updatedAt),
+      updatedBy: actor?.displayName || actor?.name || item.updatedBy
+    };
+  } else {
+    savedEntry = {
+      ...item,
+      date: bogotaNow.date,
+      time: bogotaNow.time,
+      shift: bogotaNow.shift,
+      technicianId: actor?.id || item.technicianId,
+      technicianName: actor?.displayName || actor?.name || item.technicianName || 'Técnico de Turno',
+      photos: storedPhotos,
+      ...(storedPhotos.length > 0 ? { photoUrl: storedPhotos[storedPhotos.length - 1] } : {}),
+      createdAt: item.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+  }
+
+  const pgOk = await pgUpsert('bitacora_tecnica', savedEntry.id, savedEntry, false);
+  if (pgPool && !pgOk) {
+    return res.status(503).json({ error: "PostgreSQL save failed for bitacora entry" });
+  }
+
+  if (idx >= 0) store.bitacora[idx] = savedEntry;
+  else store.bitacora.unshift(savedEntry);
   scheduleSaveToDisk();
 
   const clientId = req.headers['x-client-id'] || null;
@@ -7592,22 +7681,78 @@ app.post("/api/bitacora", async (req, res) => {
   res.json({ success: true, entry: savedEntry });
 });
 
-const handleUpdateBitacoraRoute = async (req: express.Request, res: express.Response) => {
+app.post("/api/bitacora/:id/comments", async (req, res) => {
   const { id } = req.params;
   if (!id) return res.status(400).json({ error: "Bitacora ID is required" });
+  if (await isIdDeletedInServer(id)) return res.status(410).json({ error: "Deleted", id });
+  const text = String(req.body?.text || '').trim();
+  if (!text) return res.status(400).json({ error: "El comentario no puede estar vacío" });
+
+  const actor = await resolveRequestActorServer(req);
+  const store = getCachedData();
+  if (!Array.isArray(store.bitacora)) store.bitacora = [];
+  const idx = store.bitacora.findIndex((b: any) => b && b.id === id);
+  const existing = idx >= 0 ? store.bitacora[idx] : (pgPool ? await pgGet('bitacora_tecnica', id) : null);
+  if (!existing) return res.status(404).json({ error: "Registro de bitácora no encontrado" });
+
+  const comment = {
+    id: String(req.body?.id || `bcom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`),
+    userName: actor?.displayName || actor?.name || String(req.body?.userName || 'Técnico de Turno'),
+    text,
+    timestamp: String(req.body?.timestamp || new Date().toISOString())
+  };
+  const updatedEntry = {
+    ...existing,
+    comments: [...(Array.isArray(existing.comments) ? existing.comments : []), comment],
+    updatedAt: monotonicUpdatedAt(existing)
+  };
+  const pgOk = await pgUpsert('bitacora_tecnica', id, updatedEntry, false);
+  if (pgPool && !pgOk) return res.status(503).json({ error: "PostgreSQL save failed for comment" });
+
+  if (idx >= 0) store.bitacora[idx] = updatedEntry;
+  else store.bitacora.unshift(updatedEntry);
+  scheduleSaveToDisk();
+
+  const clientId = req.headers['x-client-id'] || null;
+  broadcastSse({ type: 'bitacora_updated', entry: updatedEntry, clientId, time: Date.now() });
+  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
+  res.json({ success: true, entry: updatedEntry, comment });
+});
+
+const handleUpdateBitacoraRoute = async (req: express.Request, res: express.Response) => {
+  const actor = await requireStrictAdminActorServer(req, res);
+  if (!actor) return;
+  const { id } = req.params;
+  if (!id) return res.status(400).json({ error: "Bitacora ID is required" });
+  if (await isIdDeletedInServer(id)) return res.status(410).json({ error: "Deleted", id });
+
   const store = getCachedData();
   if (!Array.isArray(store.bitacora)) store.bitacora = [];
 
   const idx = store.bitacora.findIndex((b: any) => b && b.id === id);
   const existing = (idx >= 0 ? store.bitacora[idx] : (pgPool ? await pgGet('bitacora_tecnica', id) : null)) || {};
-  const mergedPhotos = mergeUniquePhotosServer(existing.photos, existing.photoUrl, req.body?.photos, req.body?.photoUrl);
-  const updatedEntry = {
+
+  let nextPhotos: string[] = mergeUniquePhotosServer(existing.photos, existing.photoUrl);
+  if (Array.isArray(req.body?.photos)) {
+    nextPhotos = await persistInlinePhotoListToStoredFilesServer(`bit-${id}`, req.body.photos);
+  } else if (req.body?.photoUrl !== undefined) {
+    const incomingUrlPhotos = req.body.photoUrl ? await persistInlinePhotoListToStoredFilesServer(`bit-${id}`, [req.body.photoUrl]) : [];
+    nextPhotos = mergeUniquePhotosServer(existing.photos, existing.photoUrl, incomingUrlPhotos);
+  }
+
+  const updatedEntry: any = {
     ...existing,
     ...(req.body || {}),
     id,
-    ...(mergedPhotos.length > 0 ? { photos: mergedPhotos, photoUrl: mergedPhotos[mergedPhotos.length - 1] } : {}),
+    photos: nextPhotos,
+    updatedBy: req.body?.updatedBy || actor.displayName || actor.name || 'Administrador',
     updatedAt: monotonicUpdatedAt(existing, req.body?.updatedAt)
   };
+  if (nextPhotos.length > 0) {
+    updatedEntry.photoUrl = nextPhotos[nextPhotos.length - 1];
+  } else {
+    delete updatedEntry.photoUrl;
+  }
 
   const pgOk = await pgUpsert('bitacora_tecnica', id, updatedEntry, false);
   if (pgPool && !pgOk) return res.status(503).json({ error: "PostgreSQL save failed for bitacora entry" });
@@ -7624,6 +7769,24 @@ const handleUpdateBitacoraRoute = async (req: express.Request, res: express.Resp
 };
 app.put("/api/bitacora/:id", handleUpdateBitacoraRoute);
 app.patch("/api/bitacora/:id", handleUpdateBitacoraRoute);
+
+app.delete("/api/bitacora/:id", async (req, res) => {
+  const actor = await requireStrictAdminActorServer(req, res);
+  if (!actor) return;
+  const { id } = req.params;
+  if (!id) return res.status(400).json({ error: "Bitacora ID is required" });
+  const clientId = req.headers['x-client-id'] || null;
+  registerDeletion(id);
+  const store = getCachedData();
+  if (Array.isArray(store.bitacora)) {
+    store.bitacora = store.bitacora.filter((b: any) => b && b.id !== id);
+  }
+  await pgDelete('bitacora_tecnica', id);
+  scheduleSaveToDisk();
+  broadcastSse({ type: 'bitacora_deleted', bitacoraId: id, clientId, time: Date.now() });
+  broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
+  res.json({ status: "deleted", id });
+});
 
 // Generic entity CRUD endpoints
 // 1. Rounds
@@ -7733,6 +7896,7 @@ app.post("/api/requests", async (req, res) => {
   const store = getCachedData();
   if (!Array.isArray(store.requests)) store.requests = [];
   let savedReq: any = null;
+  let wasExisting = false;
 
   if (pgPool) {
     const client = await pgPool.connect();
@@ -7751,6 +7915,7 @@ app.post("/api/requests", async (req, res) => {
       const existingRes = await client.query('SELECT data FROM requests WHERE id = $1 FOR UPDATE', [rawItem.id]);
       const idx = store.requests.findIndex((r: any) => r.id === rawItem.id);
       const existing = existingRes.rows[0]?.data || (idx >= 0 ? store.requests[idx] : null);
+      wasExisting = Boolean(existing);
       savedReq = { ...(existing || {}), ...item, id: rawItem.id, updatedAt: monotonicUpdatedAt(existing, item.updatedAt) };
       await client.query(
         `INSERT INTO requests (id, data, status, updated_at)
@@ -7774,6 +7939,7 @@ app.post("/api/requests", async (req, res) => {
     if (forceRestore) unregisterDeletion(rawItem.id);
     const idx = store.requests.findIndex((r: any) => r.id === rawItem.id);
     const existing = idx >= 0 ? store.requests[idx] : null;
+    wasExisting = Boolean(existing);
     savedReq = { ...(existing || {}), ...item, id: rawItem.id, updatedAt: monotonicUpdatedAt(existing, item.updatedAt) };
   }
 
@@ -7786,18 +7952,57 @@ app.post("/api/requests", async (req, res) => {
   broadcastSse({ type: 'request_updated', request: savedReq, clientId, time: Date.now() });
   broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
 
-  if (pushMeta && pushMeta.skipPush !== true) {
+  const actor = await resolveRequestActorServer(req);
+  const excludeActorId = pushMeta?.excludeUserId || actor?.id || savedReq.requestedById || undefined;
+  const notifTitle = pushMeta?.title || `🛎️ Nueva Solicitud: ${savedReq.title}`;
+  const notifBody = pushMeta?.body || `${savedReq.requestedBy || 'Hotel'}${savedReq.location ? ` (${savedReq.location})` : ''} • Prioridad: ${(savedReq.priority || 'media').toUpperCase()}`;
+
+  if (!wasExisting) {
+    setImmediate(async () => {
+      try {
+        const targetIds = new Set<string>(await getAdminUserIdsServer(excludeActorId));
+        if (savedReq.assignedToId) targetIds.add(String(savedReq.assignedToId));
+        if (savedReq.assignedTo) {
+          const allUsers = await getAllUsersAuthoritativeServer();
+          const assignNorm = normalizeExactFullNameServer(savedReq.assignedTo);
+          for (const u of allUsers) {
+            if (!u || !u.id) continue;
+            const uName = normalizeExactFullNameServer(u.displayName || u.name);
+            const uDept = normalizeExactFullNameServer(u.department);
+            if ((assignNorm && uName === assignNorm) || uDept === 'mantenimiento' || uDept === 'ingenieria') {
+              targetIds.add(String(u.id));
+            }
+          }
+        }
+        if (excludeActorId) targetIds.delete(String(excludeActorId));
+        if (targetIds.size > 0) {
+          await createNotificationsForUsersServer({
+            userIds: Array.from(targetIds),
+            type: 'request_created',
+            title: notifTitle,
+            message: notifBody,
+            referenceId: savedReq.id,
+            sseClientId: clientId
+          });
+        }
+      } catch (e) {
+        console.warn('[Async request created notification warning]:', (e as any)?.message || e);
+      }
+    });
+  }
+
+  if (pushMeta?.skipPush !== true) {
     dispatchPushNotificationServer({
       category: 'solicitudes',
-      title: pushMeta.title || `🛎️ Nueva Solicitud: ${savedReq.title}`,
-      body: pushMeta.body || `${savedReq.requestedBy} (${savedReq.department}) • Prioridad: ${(savedReq.priority || 'media').toUpperCase()}`,
-      url: sanitizeRelativePushUrlServer(pushMeta.url || '/?tab=solicitudes', '/?tab=solicitudes'),
-      tag: pushMeta.tag || `req-new-${savedReq.id}`,
-      targetUserId: pushMeta.targetUserId || savedReq.assignedToId,
-      targetDepartment: pushMeta.targetDepartment || savedReq.assignedTo,
-      excludeUserId: pushMeta.excludeUserId,
-      excludeEmail: pushMeta.excludeEmail,
-      excludeEndpoint: pushMeta.excludeEndpoint,
+      title: notifTitle,
+      body: notifBody,
+      url: sanitizeRelativePushUrlServer(pushMeta?.url || '/?tab=solicitudes', '/?tab=solicitudes'),
+      tag: pushMeta?.tag || `req-new-${savedReq.id}`,
+      targetUserId: pushMeta?.targetUserId || savedReq.assignedToId,
+      targetDepartment: pushMeta?.targetDepartment || savedReq.assignedTo,
+      excludeUserId: excludeActorId,
+      excludeEmail: pushMeta?.excludeEmail,
+      excludeEndpoint: pushMeta?.excludeEndpoint,
       data: savedReq
     }).catch((err) => console.warn('[Push post-COMMIT request error]:', err));
   }
@@ -7820,6 +8025,7 @@ const handleUpdateRequestRoute = async (req: express.Request, res: express.Respo
   const store = getCachedData();
   if (!Array.isArray(store.requests)) store.requests = [];
   let item: any = null;
+  let prevStatus: any = undefined;
 
   if (pgPool) {
     const client = await pgPool.connect();
@@ -7833,6 +8039,7 @@ const handleUpdateRequestRoute = async (req: express.Request, res: express.Respo
       const existingRes = await client.query('SELECT data FROM requests WHERE id = $1 FOR UPDATE', [id]);
       const idx = store.requests.findIndex((r: any) => r && r.id === id);
       const existing = existingRes.rows[0]?.data || (idx >= 0 ? store.requests[idx] : null);
+      prevStatus = existing?.status;
       item = { ...(existing || {}), ...cleanUpdates, id, updatedAt: monotonicUpdatedAt(existing, cleanUpdates.updatedAt) };
       await client.query(
         `INSERT INTO requests (id, data, status, updated_at)
@@ -7853,6 +8060,7 @@ const handleUpdateRequestRoute = async (req: express.Request, res: express.Respo
     if (await isIdDeletedInServer(id)) return res.status(410).json({ error: "Deleted", id });
     const idx = store.requests.findIndex((r: any) => r && r.id === id);
     const existing = idx >= 0 ? store.requests[idx] : null;
+    prevStatus = existing?.status;
     item = { ...(existing || {}), ...cleanUpdates, id, updatedAt: monotonicUpdatedAt(existing, cleanUpdates.updatedAt) };
   }
 
@@ -7865,18 +8073,55 @@ const handleUpdateRequestRoute = async (req: express.Request, res: express.Respo
   broadcastSse({ type: 'request_updated', request: item, clientId, time: Date.now() });
   broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
 
-  if (pushMeta && pushMeta.skipPush !== true) {
+  const actor = await resolveRequestActorServer(req);
+  const excludeActorId = pushMeta?.excludeUserId || actor?.id || undefined;
+  const statusChanged = prevStatus !== undefined && prevStatus !== item.status;
+  const notifTitle = pushMeta?.title || `🛎️ Actualización de Solicitud: ${item.title}`;
+  const notifBody = pushMeta?.body || `Estado: ${item.status}${item.location ? ` • ${item.location}` : ''}`;
+
+  if (statusChanged) {
+    setImmediate(async () => {
+      try {
+        const targetIds = new Set<string>(await getAdminUserIdsServer(excludeActorId));
+        if (item.requestedById) targetIds.add(String(item.requestedById));
+        if (item.requestedBy) {
+          const allUsers = await getAllUsersAuthoritativeServer();
+          const reqNameNorm = normalizeExactFullNameServer(item.requestedBy);
+          for (const u of allUsers) {
+            if (u && u.id && reqNameNorm && normalizeExactFullNameServer(u.displayName || u.name) === reqNameNorm) {
+              targetIds.add(String(u.id));
+            }
+          }
+        }
+        if (excludeActorId) targetIds.delete(String(excludeActorId));
+        if (targetIds.size > 0) {
+          await createNotificationsForUsersServer({
+            userIds: Array.from(targetIds),
+            type: 'request_updated',
+            title: notifTitle,
+            message: notifBody,
+            referenceId: id,
+            sseClientId: clientId
+          });
+        }
+      } catch (e) {
+        console.warn('[Async request update notification warning]:', (e as any)?.message || e);
+      }
+    });
+  }
+
+  if (pushMeta?.skipPush !== true && (pushMeta || statusChanged)) {
     dispatchPushNotificationServer({
       category: 'solicitudes',
-      title: pushMeta.title || `🛎️ Actualización de Solicitud: ${item.title}`,
-      body: pushMeta.body || `Estado: ${item.status}`,
-      url: sanitizeRelativePushUrlServer(pushMeta.url || '/?tab=solicitudes', '/?tab=solicitudes'),
-      tag: pushMeta.tag || `req-update-${id}-${Date.now()}`,
-      targetUserId: pushMeta.targetUserId || item.requestedById,
-      targetDepartment: pushMeta.targetDepartment || item.department,
-      excludeUserId: pushMeta.excludeUserId,
-      excludeEmail: pushMeta.excludeEmail,
-      excludeEndpoint: pushMeta.excludeEndpoint,
+      title: notifTitle,
+      body: notifBody,
+      url: sanitizeRelativePushUrlServer(pushMeta?.url || '/?tab=solicitudes', '/?tab=solicitudes'),
+      tag: pushMeta?.tag || `req-update-${id}-${Date.now()}`,
+      targetUserId: pushMeta?.targetUserId || item.requestedById,
+      targetDepartment: pushMeta?.targetDepartment || item.department,
+      excludeUserId: excludeActorId,
+      excludeEmail: pushMeta?.excludeEmail,
+      excludeEndpoint: pushMeta?.excludeEndpoint,
       data: item
     }).catch((err) => console.warn('[Push post-COMMIT request update error]:', err));
   }
@@ -8401,6 +8646,15 @@ async function executeTaskMutationServer(params: {
     }
 
     const item = normalizeTaskAssigneesServer(mergedRaw);
+    const prevAssigneeIds = new Set<string>(
+      [
+        ...(Array.isArray(existing?.assignedToIds) ? existing.assignedToIds : []),
+        ...(existing?.assignedToId ? [existing.assignedToId] : [])
+      ].map((x: any) => String(x || '').trim()).filter(Boolean)
+    );
+    const newlyAddedIds = (Array.isArray(item.assignedToIds) ? item.assignedToIds : [])
+      .map((x: any) => String(x || '').trim())
+      .filter((x: string) => x && !prevAssigneeIds.has(x) && (!actorId || x !== String(actorId).trim()));
 
     // Determine audit action + side effects
     const prevDueDate = String(existing?.dueDate || '').trim();
@@ -8441,7 +8695,7 @@ async function executeTaskMutationServer(params: {
       auditDetails.priority = item.priority;
     }
 
-    return { item, existing, wasCompleted, isReopenRequest, dueChanged, auditAction, auditDetails, actorId, actorName };
+    return { item, existing, wasCompleted, isReopenRequest, dueChanged, newlyAddedIds, auditAction, auditDetails, actorId, actorName };
   };
 
   let resultData: Awaited<ReturnType<typeof applyTaskMutation>>;
@@ -8540,7 +8794,7 @@ async function executeTaskMutationServer(params: {
     }
   }
 
-  const { item, wasCompleted, isReopenRequest, dueChanged, auditDetails, actorId, actorName } = resultData;
+  const { item, wasCompleted, isReopenRequest, dueChanged, newlyAddedIds, auditDetails, actorId, actorName } = resultData;
   const idx = store.tasks.findIndex((t: any) => t && t.id === id);
   if (idx >= 0) store.tasks[idx] = item;
   else store.tasks.unshift(item);
@@ -8554,6 +8808,29 @@ async function executeTaskMutationServer(params: {
 
       const isNowCompleted = item.status === 'completada';
       const defaultTaskUrl = `/?tab=tareas&taskId=${encodeURIComponent(id)}`;
+
+      if (newlyAddedIds && newlyAddedIds.length > 0 && !isNowCompleted) {
+        await createNotificationsForUsersServer({
+          userIds: newlyAddedIds,
+          type: 'task_assigned',
+          title: `📋 Tarea Asignada: ${item.title}`,
+          message: `${actorName} te asignó esta tarea (${item.area || 'Hotel'})${item.dueDate ? ` • Vence: ${item.dueDate}` : ''}`,
+          referenceId: id,
+          sseClientId: clientId
+        });
+        for (const targetUid of newlyAddedIds) {
+          dispatchPushNotificationServer({
+            category: 'tareas',
+            title: `📋 Tarea Asignada: ${item.title}`,
+            body: `${actorName} te asignó esta tarea (${item.area || 'Hotel'})`,
+            url: sanitizeRelativePushUrlServer(defaultTaskUrl, defaultTaskUrl),
+            tag: `task-assigned-${id}-${targetUid}`,
+            targetUserId: targetUid,
+            excludeUserId: actorId || undefined,
+            data: item
+          }).catch(() => {});
+        }
+      }
 
       if (isReopenRequest) {
         const targetIds = await resolveTargetUserIdsForTaskServer(item, actorId || undefined);

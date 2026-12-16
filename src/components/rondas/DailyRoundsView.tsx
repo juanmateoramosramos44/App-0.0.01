@@ -1385,9 +1385,29 @@ export const DailyRoundsView: React.FC = () => {
                 <span className="relative inline-flex rounded-full h-3 w-3 bg-blue-600"></span>
               </span>
               <div>
-                <h3 className="text-base font-bold text-slate-900">
-                  Ronda en Curso: Turno {formatShiftName(activeRound.shift, true)}
-                </h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-base font-bold text-slate-900">
+                    Ronda en Curso: Turno {formatShiftName(activeRound.shift, true)}
+                  </h3>
+                  {activeRound.isReopened && strictIsAdmin && (
+                    <select
+                      value={activeRound.shift}
+                      onChange={(e) => {
+                        const nextShift = e.target.value as RoundShift;
+                        if (nextShift && nextShift !== activeRound.shift) {
+                          void updateRound(activeRound.id, { shift: nextShift });
+                        }
+                      }}
+                      aria-label="Cambiar turno de la ronda reabierta"
+                      title="Cambiar turno de esta ronda reabierta (Solo Administrador)"
+                      className="px-2 py-0.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 text-xs font-bold cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                    >
+                      <option value="manana">Turno Mañana</option>
+                      <option value="tarde">Turno Tarde</option>
+                      <option value="noche">Turno Noche</option>
+                    </select>
+                  )}
+                </div>
                 <p className="text-xs text-slate-500">
                   Técnico responsable: <span className="font-semibold text-slate-800">{activeRound.technicianName}</span> • Fecha: {activeRound.date} a las {activeRound.time}
                 </p>
@@ -1712,10 +1732,11 @@ export const DailyRoundsView: React.FC = () => {
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Seleccione Turno Operativo
                 </label>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-3 gap-2">
                   {[
-                    { id: 'manana', label: 'Mañana', desc: '06:00 - 15:00' },
+                    { id: 'manana', label: 'Mañana', desc: '06:00 - 14:00' },
                     { id: 'tarde', label: 'Tarde', desc: '14:00 - 22:00' },
+                    { id: 'noche', label: 'Turno Noche', desc: '22:00 - 06:00' },
                   ].map(shift => (
                     <button
                       key={shift.id}

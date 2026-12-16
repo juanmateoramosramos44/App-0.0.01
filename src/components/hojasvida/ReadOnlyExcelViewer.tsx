@@ -23,6 +23,18 @@ const formatFontFamilyCss = (family?: string): string => {
   return `"${clean}", Arial, sans-serif`;
 };
 
+const sumAxisPx = (coordFloat: number, sizes: number[], fallbackPx: number): number => {
+  const safe = Math.max(0, coordFloat);
+  const whole = Math.floor(safe);
+  const frac = safe - whole;
+  let total = 0;
+  for (let i = 0; i < whole; i++) {
+    total += sizes[i] ?? fallbackPx;
+  }
+  total += frac * (sizes[whole] ?? fallbackPx);
+  return total;
+};
+
 export const ReadOnlyExcelViewer: React.FC<ReadOnlyExcelViewerProps> = ({
   docId,
   docName,
@@ -150,6 +162,8 @@ export const ReadOnlyExcelViewer: React.FC<ReadOnlyExcelViewerProps> = ({
       rows,
       numCols,
       numRows,
+      defaultColPx,
+      defaultRowPx,
       colWidths,
       rowHeights,
       totalTableWidth,
@@ -187,6 +201,8 @@ export const ReadOnlyExcelViewer: React.FC<ReadOnlyExcelViewerProps> = ({
   const {
     rows,
     numCols,
+    defaultColPx,
+    defaultRowPx,
     colWidths,
     rowHeights,
     totalTableWidth,
@@ -310,24 +326,48 @@ export const ReadOnlyExcelViewer: React.FC<ReadOnlyExcelViewerProps> = ({
                     overflow: 'hidden'
                   }}
                 >
-                  {images.map((img, iIdx) => (
-                    <img
-                      key={img.id || `excel-img-${iIdx}`}
-                      src={img.src}
-                      alt={`Imagen ${iIdx + 1}`}
-                      draggable={false}
-                      style={{
-                        position: 'absolute',
-                        left: `${Math.max(0, Number(img.left) || 0)}px`,
-                        top: `${Math.max(0, Number(img.top) || 0)}px`,
-                        width: `${Math.max(12, Number(img.width) || 120)}px`,
-                        height: `${Math.max(12, Number(img.height) || 60)}px`,
-                        objectFit: 'contain',
-                        pointerEvents: 'none',
-                        userSelect: 'none'
-                      }}
-                    />
-                  ))}
+                  {images.map((img, iIdx) => {
+                    const leftPx =
+                      typeof img.tlCol === 'number'
+                        ? Math.max(0, Math.round(sumAxisPx(img.tlCol, colWidths, defaultColPx)))
+                        : Math.max(0, Number(img.left) || 0);
+                    const topPx =
+                      typeof img.tlRow === 'number'
+                        ? Math.max(0, Math.round(sumAxisPx(img.tlRow, rowHeights, defaultRowPx)))
+                        : Math.max(0, Number(img.top) || 0);
+                    let widthPx = Math.max(12, Number(img.width) || 120);
+                    let heightPx = Math.max(12, Number(img.height) || 60);
+                    if (
+                      typeof img.brCol === 'number' &&
+                      typeof img.brRow === 'number' &&
+                      img.brCol > (img.tlCol ?? 0) &&
+                      img.brRow > (img.tlRow ?? 0)
+                    ) {
+                      const boxW = Math.max(12, Math.round(sumAxisPx(img.brCol, colWidths, defaultColPx) - leftPx));
+                      const boxH = Math.max(12, Math.round(sumAxisPx(img.brRow, rowHeights, defaultRowPx) - topPx));
+                      widthPx = Math.min(widthPx, boxW);
+                      heightPx = Math.min(heightPx, boxH);
+                    }
+                    return (
+                      <img
+                        key={img.id || `excel-img-${iIdx}`}
+                        src={img.src}
+                        alt={`Imagen ${iIdx + 1}`}
+                        draggable={false}
+                        style={{
+                          position: 'absolute',
+                          left: `${leftPx}px`,
+                          top: `${topPx}px`,
+                          width: `${widthPx}px`,
+                          height: `${heightPx}px`,
+                          objectFit: 'contain',
+                          objectPosition: 'left top',
+                          pointerEvents: 'none',
+                          userSelect: 'none'
+                        }}
+                      />
+                    );
+                  })}
                 </div>
               )}
 

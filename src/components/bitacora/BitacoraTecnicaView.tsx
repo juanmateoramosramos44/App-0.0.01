@@ -39,33 +39,48 @@ import {
   ChevronRight,
   Timer,
   Sparkles,
-  AlertTriangle
+  AlertTriangle,
+  Trash2,
+  ShieldCheck
 } from 'lucide-react';
 import { SmartMeterScannerModal, MeterScanResult } from '../rondas/SmartMeterScannerModal';
 import { compressImageFile, mergeUniquePhotos } from '../../utils/imageCompression';
+import { isAdminUserRecord } from '../../utils/taskVisibility';
+import { DoubleConfirmDeleteModal } from '../common/DoubleConfirmDeleteModal';
 
-const getLocalDateIso = (offsetDays = 0): string => {
-  const now = new Date();
-  if (offsetDays !== 0) {
-    now.setDate(now.getDate() + offsetDays);
+const getBogotaNowInfo = (offsetDays = 0): { date: string; time: string; shift: BitacoraShift } => {
+  try {
+    const base = new Date(Date.now() + offsetDays * 86400000);
+    const date = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Bogota',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(base);
+    const time = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'America/Bogota',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }).format(base).slice(0, 5);
+    const hour = parseInt(time.split(':')[0] || '0', 10) || 0;
+    let shift: BitacoraShift = 'noche';
+    if (hour >= 6 && hour < 14) shift = 'manana';
+    else if (hour >= 14 && hour < 22) shift = 'tarde';
+    return { date, time, shift };
+  } catch {
+    const now = new Date(Date.now() + offsetDays * 86400000);
+    const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const time = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const h = now.getHours();
+    const shift: BitacoraShift = h >= 6 && h < 14 ? 'manana' : h >= 14 && h < 22 ? 'tarde' : 'noche';
+    return { date, time, shift };
   }
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
 };
 
-const getLocalTimeHm = (): string => {
-  const now = new Date();
-  return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-};
-
-const detectCurrentShift = (): BitacoraShift => {
-  const h = new Date().getHours();
-  if (h >= 6 && h < 15) return 'manana';
-  if (h >= 15 && h < 21) return 'tarde';
-  return 'noche';
-};
+const getLocalDateIso = (offsetDays = 0): string => getBogotaNowInfo(offsetDays).date;
+const getLocalTimeHm = (): string => getBogotaNowInfo(0).time;
+const detectCurrentShift = (): BitacoraShift => getBogotaNowInfo(0).shift;
 
 const formatDateLabel = (iso: string, todayIso: string, yesterdayIso: string): string => {
   if (!iso) return 'Sin fecha';
@@ -74,7 +89,7 @@ const formatDateLabel = (iso: string, todayIso: string, yesterdayIso: string): s
   try {
     const [y, m, d] = iso.split('-').map(Number);
     const dt = new Date(y, m - 1, d);
-    const formatted = dt.toLocaleDateString('es-ES', {
+    const formatted = dt.toLocaleDateString('es-CO', {
       weekday: 'long',
       day: 'numeric',
       month: 'short',
@@ -86,11 +101,13 @@ const formatDateLabel = (iso: string, todayIso: string, yesterdayIso: string): s
   }
 };
 
-const SHIFT_META: Record<BitacoraShift, { label: string; shortLabel: string; range: string; badgeClass: string }> = {
-  manana: { label: 'Turno Mañana', shortLabel: 'Mañana', range: '06:00 - 15:00', badgeClass: 'bg-amber-50 text-amber-900 border-amber-300' },
-  tarde: { label: 'Turno Tarde', shortLabel: 'Tarde', range: '15:00 - 21:00', badgeClass: 'bg-blue-50 text-blue-900 border-blue-300' },
-  noche: { label: 'Turno Noche', shortLabel: 'Noche', range: '21:00 - 06:00', badgeClass: 'bg-indigo-50 text-indigo-900 border-indigo-300' }
+const SHIFT_META: Record<BitacoraShift, { label: string; shortLabel: string; range: string; badgeClass: string; accentClass: string }> = {
+  manana: { label: 'Turno Mañana', shortLabel: 'Mañana', range: '06:00 - 13:59', badgeClass: 'bg-amber-50 text-amber-900 border-amber-300', accentClass: 'border-amber-200 bg-amber-50/50 text-amber-900' },
+  tarde: { label: 'Turno Tarde', shortLabel: 'Tarde', range: '14:00 - 21:59', badgeClass: 'bg-sky-50 text-sky-900 border-sky-300', accentClass: 'border-sky-200 bg-sky-50/50 text-sky-900' },
+  noche: { label: 'Turno Noche', shortLabel: 'Noche', range: '22:00 - 05:59', badgeClass: 'bg-indigo-50 text-indigo-900 border-indigo-300', accentClass: 'border-indigo-200 bg-indigo-50/50 text-indigo-900' }
 };
+
+const SHIFT_ORDER: BitacoraShift[] = ['manana', 'tarde', 'noche'];
 
 const CATEGORY_META: Record<BitacoraCategory, { label: string; badgeClass: string }> = {
   mantenimiento_diario: { label: 'Mantenimiento Diario', badgeClass: 'bg-sky-50 text-sky-800 border-sky-200' },
@@ -191,19 +208,23 @@ export const BitacoraTecnicaView: React.FC = () => {
     bitacora,
     addBitacoraEntry,
     updateBitacoraEntry,
+    deleteBitacoraEntry,
+    addBitacoraComment,
     users,
     currentUser,
     settings,
-    isCloudSynced,
     notify
   } = useMaintenance();
 
-  const todayIso = getLocalDateIso(0);
+  const isStrictAdmin = isAdminUserRecord(currentUser);
+
+  const bogotaNow = getBogotaNowInfo(0);
+  const todayIso = bogotaNow.date;
   const yesterdayIso = getLocalDateIso(-1);
   const weekStartIso = getLocalDateIso(-6);
-  const currentShiftNow = detectCurrentShift();
+  const currentShiftNow = bogotaNow.shift;
 
-  // Creative View & Filter State
+  // View & Filter State
   const [viewMode, setViewMode] = useState<ViewMode>('timeline');
   const [dateRangeMode, setDateRangeMode] = useState<DateRangeMode>('all');
   const [searchTerm, setSearchTerm] = useState('');
@@ -214,14 +235,15 @@ export const BitacoraTecnicaView: React.FC = () => {
   const [filterTechnician, setFilterTechnician] = useState<string>('todos');
   const [onlyHandover, setOnlyHandover] = useState(false);
 
-  // Create / Edit Modal state
+  // Create / Edit Modal & Delete Confirm state
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingEntry, setEditingEntry] = useState<BitacoraEntry | null>(null);
+  const [entryToDelete, setEntryToDelete] = useState<BitacoraEntry | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isExportingPdf, setIsExportingPdf] = useState(false);
 
   const [formDate, setFormDate] = useState(todayIso);
-  const [formTime, setFormTime] = useState(getLocalTimeHm());
+  const [formTime, setFormTime] = useState(bogotaNow.time);
   const [formShift, setFormShift] = useState<BitacoraShift>(currentShiftNow);
   const [formTechName, setFormTechName] = useState(currentUser?.displayName || '');
   const [formArea, setFormArea] = useState('');
@@ -321,9 +343,14 @@ export const BitacoraTecnicaView: React.FC = () => {
     onlyHandover
   ]);
 
-  // Group entries by date for Timeline view
+  // Group entries by date and shift for Timeline view
   const groupedByDate = useMemo(() => {
-    const groups: Array<{ date: string; label: string; items: BitacoraEntry[] }> = [];
+    const groups: Array<{
+      date: string;
+      label: string;
+      items: BitacoraEntry[];
+      shifts: Array<{ shift: BitacoraShift; items: BitacoraEntry[] }>;
+    }> = [];
     const map = new Map<string, BitacoraEntry[]>();
     for (const entry of filteredEntries) {
       const d = entry.date || todayIso;
@@ -334,10 +361,15 @@ export const BitacoraTecnicaView: React.FC = () => {
     Array.from(map.entries())
       .sort((a, b) => b[0].localeCompare(a[0]))
       .forEach(([date, items]) => {
+        const shifts = SHIFT_ORDER.map(s => ({
+          shift: s,
+          items: items.filter(it => (it.shift || 'manana') === s)
+        })).filter(sg => sg.items.length > 0);
         groups.push({
           date,
           label: formatDateLabel(date, todayIso, yesterdayIso),
-          items
+          items,
+          shifts
         });
       });
     return groups;
@@ -378,11 +410,12 @@ export const BitacoraTecnicaView: React.FC = () => {
   }, [bitacora, todayIso]);
 
   const openCreateModal = (preset?: QuickTemplate) => {
+    const nowBogota = getBogotaNowInfo(0);
     setEditingEntry(null);
-    setFormDate(getLocalDateIso());
-    setFormTime(getLocalTimeHm());
-    setFormShift(detectCurrentShift());
-    setFormTechName(currentUser?.displayName || users?.[0]?.displayName || 'Técnico de Turno');
+    setFormDate(nowBogota.date);
+    setFormTime(nowBogota.time);
+    setFormShift(nowBogota.shift);
+    setFormTechName(currentUser?.displayName || 'Técnico de Turno');
     setFormArea(preset?.area || '');
     setFormEquipmentRef('');
     setFormCategory(preset?.category || 'mantenimiento_diario');
@@ -398,6 +431,10 @@ export const BitacoraTecnicaView: React.FC = () => {
   };
 
   const openEditModal = (entry: BitacoraEntry) => {
+    if (!isStrictAdmin) {
+      notify('Acceso restringido: Solo un Administrador puede editar o reajustar registros.');
+      return;
+    }
     setEditingEntry(entry);
     setFormDate(entry.date || getLocalDateIso());
     setFormTime(entry.time || getLocalTimeHm());
@@ -432,7 +469,7 @@ export const BitacoraTecnicaView: React.FC = () => {
     const compressed: string[] = [];
     for (const file of files) {
       try {
-        const img = await compressImageFile(file, 1080, 0.74);
+        const img = await compressImageFile(file, 960, 0.72);
         if (img) compressed.push(img);
       } catch (err) {
         console.warn('Error comprimiendo imagen de bitácora:', err);
@@ -465,32 +502,53 @@ export const BitacoraTecnicaView: React.FC = () => {
       const parsedDuration = parseInt(formDurationMinutes, 10);
       const eqRefTrimmed = formEquipmentRef.trim();
 
-      const payload: Partial<BitacoraEntry> = {
-        date: formDate || getLocalDateIso(),
-        time: formTime || getLocalTimeHm(),
-        shift: formShift,
-        technicianId: currentUser?.id,
-        technicianName: formTechName.trim() || currentUser?.displayName || 'Técnico de Turno',
-        area: formArea.trim(),
-        category: formCategory,
-        status: formStatus,
-        title: formTitle.trim(),
-        description: formDescription.trim(),
-        materialsUsed: formMaterials.trim() || undefined,
-        observations: formObservations.trim() || undefined,
-        equipmentId: editingEntry?.equipmentId || undefined,
-        equipmentTag: eqRefTrimmed ? undefined : undefined,
-        equipmentName: eqRefTrimmed || undefined,
-        durationMinutes: !isNaN(parsedDuration) && parsedDuration > 0 ? parsedDuration : undefined,
-        handoverHighlighted: formHandoverHighlighted,
-        photos: cleanPhotos.length > 0 ? cleanPhotos : undefined,
-        photoUrl: cleanPhotos[cleanPhotos.length - 1] || undefined
-      };
-
       if (editingEntry) {
-        await updateBitacoraEntry(editingEntry.id, payload);
+        if (!isStrictAdmin) {
+          notify('Acceso restringido: Solo un Administrador puede modificar registros.');
+          return;
+        }
+        const editPayload: Partial<BitacoraEntry> = {
+          date: formDate || editingEntry.date,
+          time: formTime || editingEntry.time,
+          shift: formShift,
+          technicianName: formTechName.trim() || editingEntry.technicianName || 'Técnico de Turno',
+          area: formArea.trim(),
+          category: formCategory,
+          status: formStatus,
+          title: formTitle.trim(),
+          description: formDescription.trim(),
+          materialsUsed: formMaterials.trim() || undefined,
+          observations: formObservations.trim() || undefined,
+          equipmentId: editingEntry.equipmentId || undefined,
+          equipmentName: eqRefTrimmed || undefined,
+          durationMinutes: !isNaN(parsedDuration) && parsedDuration > 0 ? parsedDuration : undefined,
+          handoverHighlighted: formHandoverHighlighted,
+          photos: cleanPhotos,
+          photoUrl: cleanPhotos.length > 0 ? cleanPhotos[cleanPhotos.length - 1] : undefined
+        };
+        await updateBitacoraEntry(editingEntry.id, editPayload);
       } else {
-        await addBitacoraEntry(payload as Omit<BitacoraEntry, 'id' | 'createdAt' | 'updatedAt'>);
+        const autoBogota = getBogotaNowInfo(0);
+        const createPayload: Omit<BitacoraEntry, 'id' | 'createdAt' | 'updatedAt'> = {
+          date: autoBogota.date,
+          time: autoBogota.time,
+          shift: autoBogota.shift,
+          technicianId: currentUser?.id,
+          technicianName: currentUser?.displayName || 'Técnico de Turno',
+          area: formArea.trim(),
+          category: formCategory,
+          status: formStatus,
+          title: formTitle.trim(),
+          description: formDescription.trim(),
+          materialsUsed: formMaterials.trim() || undefined,
+          observations: formObservations.trim() || undefined,
+          equipmentName: eqRefTrimmed || undefined,
+          durationMinutes: !isNaN(parsedDuration) && parsedDuration > 0 ? parsedDuration : undefined,
+          handoverHighlighted: formHandoverHighlighted,
+          photos: cleanPhotos.length > 0 ? cleanPhotos : undefined,
+          photoUrl: cleanPhotos[cleanPhotos.length - 1] || undefined
+        };
+        await addBitacoraEntry(createPayload);
       }
 
       setIsModalOpen(false);
@@ -507,17 +565,7 @@ export const BitacoraTecnicaView: React.FC = () => {
     const text = (commentDrafts[entry.id] || '').trim();
     if (!text) return;
 
-    const newComment: BitacoraComment = {
-      id: `bcmt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      userName: currentUser?.displayName || 'Compañero de Turno',
-      text,
-      timestamp: new Date().toISOString()
-    };
-
-    const existingComments = Array.isArray(entry.comments) ? entry.comments : [];
-    await updateBitacoraEntry(entry.id, {
-      comments: [...existingComments, newComment]
-    });
+    await addBitacoraComment(entry.id, text);
     setCommentDrafts(prev => ({ ...prev, [entry.id]: '' }));
     setExpandedComments(prev => ({ ...prev, [entry.id]: true }));
   };
@@ -618,15 +666,8 @@ export const BitacoraTecnicaView: React.FC = () => {
             </div>
             <span>Bitácora Diaria del Hotel</span>
           </h2>
-          <p className="text-xs text-slate-500 mt-1 flex items-center gap-2 flex-wrap">
-            <span>Diario operativo por turnos: trabajos del día, relevos, evidencias fotográficas y seguimiento entre compañeros</span>
-            <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${
-              isCloudSynced
-                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                : 'bg-amber-50 text-amber-700 border-amber-200'
-            }`}>
-              {isCloudSynced ? 'PostgreSQL Sincronizado' : 'Guardado Local'}
-            </span>
+          <p className="text-xs text-slate-500 mt-1">
+            Diario operativo por fecha y turno: actividades del equipo, evidencias fotográficas y seguimiento de relevos
           </p>
         </div>
 
@@ -644,7 +685,7 @@ export const BitacoraTecnicaView: React.FC = () => {
           <button
             type="button"
             onClick={() => openCreateModal()}
-            className="inline-flex items-center gap-2 px-4 py-2.5 bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 px-4 py-2.5 bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer whitespace-nowrap shrink-0 shadow-xs"
           >
             <PlusCircle className="w-4 h-4" />
             <span>Registrar Actividad Diaria</span>
@@ -683,10 +724,10 @@ export const BitacoraTecnicaView: React.FC = () => {
         >
           <div className="flex items-center justify-between text-[11px] font-bold text-amber-800">
             <span className="flex items-center gap-1"><Sun className="w-3.5 h-3.5 text-amber-500" /> Mañana</span>
-            {currentShiftNow === 'manana' && <span className="text-[9px] bg-amber-200 px-1.5 py-0.5 rounded font-bold">Activo</span>}
+            {currentShiftNow === 'manana' && <span className="text-[9px] bg-amber-200 px-1.5 py-0.5 rounded font-bold">En curso</span>}
           </div>
           <div className="text-2xl font-black text-slate-900 mt-1 tabular-nums">{shiftStats.manana}</div>
-          <div className="text-[11px] text-slate-500 tabular-nums">06:00 - 15:00</div>
+          <div className="text-[11px] text-slate-500 tabular-nums">06:00 - 13:59</div>
         </button>
 
         <button
@@ -694,16 +735,16 @@ export const BitacoraTecnicaView: React.FC = () => {
           onClick={() => { setDateRangeMode('today'); setFilterShift('tarde'); }}
           className={`rounded-2xl p-3.5 border text-left transition-colors cursor-pointer ${
             filterShift === 'tarde'
-              ? 'bg-blue-50 border-blue-400 ring-1 ring-blue-400'
-              : 'bg-white border-slate-200 hover:border-blue-300'
+              ? 'bg-sky-50 border-sky-400 ring-1 ring-sky-400'
+              : 'bg-white border-slate-200 hover:border-sky-300'
           }`}
         >
-          <div className="flex items-center justify-between text-[11px] font-bold text-blue-800">
-            <span className="flex items-center gap-1"><Sunset className="w-3.5 h-3.5 text-blue-500" /> Tarde</span>
-            {currentShiftNow === 'tarde' && <span className="text-[9px] bg-blue-200 px-1.5 py-0.5 rounded font-bold">Activo</span>}
+          <div className="flex items-center justify-between text-[11px] font-bold text-sky-800">
+            <span className="flex items-center gap-1"><Sunset className="w-3.5 h-3.5 text-sky-500" /> Tarde</span>
+            {currentShiftNow === 'tarde' && <span className="text-[9px] bg-sky-200 px-1.5 py-0.5 rounded font-bold">En curso</span>}
           </div>
           <div className="text-2xl font-black text-slate-900 mt-1 tabular-nums">{shiftStats.tarde}</div>
-          <div className="text-[11px] text-slate-500 tabular-nums">15:00 - 21:00</div>
+          <div className="text-[11px] text-slate-500 tabular-nums">14:00 - 21:59</div>
         </button>
 
         <button
@@ -717,10 +758,10 @@ export const BitacoraTecnicaView: React.FC = () => {
         >
           <div className="flex items-center justify-between text-[11px] font-bold text-indigo-800">
             <span className="flex items-center gap-1"><Moon className="w-3.5 h-3.5 text-indigo-500" /> Noche</span>
-            {currentShiftNow === 'noche' && <span className="text-[9px] bg-indigo-200 px-1.5 py-0.5 rounded font-bold">Activo</span>}
+            {currentShiftNow === 'noche' && <span className="text-[9px] bg-indigo-200 px-1.5 py-0.5 rounded font-bold">En curso</span>}
           </div>
           <div className="text-2xl font-black text-slate-900 mt-1 tabular-nums">{shiftStats.noche}</div>
-          <div className="text-[11px] text-slate-500 tabular-nums">21:00 - 06:00</div>
+          <div className="text-[11px] text-slate-500 tabular-nums">22:00 - 05:59</div>
         </button>
 
         <button
@@ -979,116 +1020,145 @@ export const BitacoraTecnicaView: React.FC = () => {
           </button>
         </div>
       ) : viewMode === 'timeline' ? (
-        /* VIEW 1: DAILY CHRONOLOGICAL TIMELINE GROUPED BY DAY */
-        <div className="space-y-6">
+        /* VIEW 1: DAILY CHRONOLOGICAL TIMELINE GROUPED BY DATE & SHIFT */
+        <div className="space-y-7">
           {groupedByDate.map(group => (
-            <div key={group.date} className="space-y-3">
-              {/* Day Sticky Header */}
-              <div className="flex items-center justify-between px-3 py-2 bg-slate-100/90 border border-slate-200 rounded-xl">
+            <div key={group.date} className="space-y-4">
+              {/* Day Header */}
+              <div className="flex items-center justify-between px-4 py-2.5 bg-slate-900 text-white rounded-2xl">
                 <div className="flex items-center gap-2">
-                  <Calendar className="w-4 h-4 text-teal-700" />
-                  <span className="text-xs font-extrabold text-slate-900">{group.label}</span>
+                  <Calendar className="w-4 h-4 text-teal-400" />
+                  <span className="text-xs sm:text-sm font-bold tracking-tight">{group.label}</span>
                 </div>
-                <span className="text-[11px] font-bold text-slate-600 tabular-nums">
+                <span className="text-[11px] font-semibold text-slate-300 tabular-nums">
                   {group.items.length} {group.items.length === 1 ? 'registro' : 'registros'}
                 </span>
               </div>
 
-              <div className="space-y-3 pl-2 sm:pl-4 border-l-2 border-teal-200">
-                {group.items.map(entry => {
-                  const shiftInfo = SHIFT_META[entry.shift] || SHIFT_META.manana;
-                  const catInfo = CATEGORY_META[entry.category] || CATEGORY_META.mantenimiento_diario;
-                  const statusInfo = STATUS_META[entry.status] || STATUS_META.normal;
-                  const entryPhotos = mergeUniquePhotos(entry.photos, entry.photoUrl ? [entry.photoUrl] : []);
-                  const comments = Array.isArray(entry.comments) ? entry.comments : [];
-                  const isCommentsOpen = Boolean(expandedComments[entry.id] || comments.length > 0);
-
+              <div className="space-y-4">
+                {group.shifts.map(shiftGroup => {
+                  const sgMeta = SHIFT_META[shiftGroup.shift] || SHIFT_META.manana;
                   return (
-                    <div
-                      key={entry.id}
-                      className={`bg-white rounded-2xl p-4 sm:p-5 border transition-all ${
-                        entry.category === 'emergencia'
-                          ? 'border-rose-300 ring-1 ring-rose-100'
-                          : entry.handoverHighlighted || entry.status === 'pendiente'
-                          ? 'border-amber-300'
-                          : 'border-slate-200 hover:border-teal-300'
-                      }`}
-                    >
-                      {/* Top Meta Row */}
-                      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 pb-3 border-b border-slate-100">
-                        <div className="space-y-1.5 min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-slate-900 text-white text-[11px] font-bold font-mono tabular-nums">
-                              <Clock className="w-3 h-3 text-teal-400" />
-                              <span>{entry.time} hs</span>
-                            </span>
-                            <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold border uppercase ${shiftInfo.badgeClass}`}>
-                              {shiftInfo.label}
-                            </span>
-                            <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${catInfo.badgeClass}`}>
-                              {catInfo.label}
-                            </span>
-                            <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${statusInfo.badgeClass}`}>
-                              {statusInfo.label}
-                            </span>
-                            {entry.handoverHighlighted && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
-                                <Star className="w-3 h-3 fill-amber-500 text-amber-600" />
-                                <span>Entrega de Turno</span>
-                              </span>
-                            )}
-                            {entry.durationMinutes && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-slate-100 text-slate-700 border border-slate-200 tabular-nums">
-                                <Timer className="w-3 h-3 text-slate-500" />
-                                <span>{entry.durationMinutes} min</span>
-                              </span>
-                            )}
-                          </div>
-
-                          <h3 className="text-base font-extrabold text-slate-900 leading-snug">
-                            {entry.title}
-                          </h3>
-
-                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
-                            <span className="inline-flex items-center gap-1 font-semibold text-slate-800">
-                              <MapPin className="w-3.5 h-3.5 text-teal-600 shrink-0" />
-                              <span>{entry.area}</span>
-                            </span>
-                            <span className="inline-flex items-center gap-1 font-semibold text-slate-700">
-                              <User className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                              <span>{entry.technicianName}</span>
-                            </span>
-                            {entry.equipmentTag && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200 font-mono text-[11px] font-bold">
-                                <Wrench className="w-3 h-3" />
-                                <span>{entry.equipmentTag}{entry.equipmentName ? ` • ${entry.equipmentName}` : ''}</span>
-                              </span>
-                            )}
-                          </div>
+                    <div key={`${group.date}-${shiftGroup.shift}`} className="space-y-2.5">
+                      <div className={`flex items-center justify-between px-3.5 py-2 rounded-xl border ${sgMeta.accentClass}`}>
+                        <div className="flex items-center gap-2 text-xs font-bold">
+                          {shiftGroup.shift === 'manana' ? <Sun className="w-3.5 h-3.5 text-amber-600" /> : shiftGroup.shift === 'tarde' ? <Sunset className="w-3.5 h-3.5 text-sky-600" /> : <Moon className="w-3.5 h-3.5 text-indigo-600" />}
+                          <span>{sgMeta.label}</span>
+                          <span className="font-normal opacity-75 text-[11px]">({sgMeta.range})</span>
                         </div>
-
-                        {/* Quick Actions */}
-                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                          {entry.status !== 'resuelto' && (
-                            <button
-                              type="button"
-                              onClick={() => updateBitacoraEntry(entry.id, { status: 'resuelto' })}
-                              className="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
-                            >
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                              <span>Marcar Resuelto</span>
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(entry)}
-                            className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
-                          >
-                            <Edit2 className="w-3.5 h-3.5" />
-                            <span>Editar</span>
-                          </button>
-                        </div>
+                        <span className="text-[11px] font-semibold tabular-nums">
+                          {shiftGroup.items.length} {shiftGroup.items.length === 1 ? 'actividad' : 'actividades'}
+                        </span>
                       </div>
+
+                      <div className="space-y-3 pl-2 sm:pl-4 border-l-2 border-slate-200">
+                        {shiftGroup.items.map(entry => {
+                          const shiftInfo = SHIFT_META[entry.shift] || SHIFT_META.manana;
+                          const catInfo = CATEGORY_META[entry.category] || CATEGORY_META.mantenimiento_diario;
+                          const statusInfo = STATUS_META[entry.status] || STATUS_META.normal;
+                          const entryPhotos = mergeUniquePhotos(entry.photos, entry.photoUrl ? [entry.photoUrl] : []);
+                          const comments = Array.isArray(entry.comments) ? entry.comments : [];
+                          const isCommentsOpen = Boolean(expandedComments[entry.id] || comments.length > 0);
+
+                          return (
+                            <div
+                              key={entry.id}
+                              className={`bg-white rounded-2xl p-4 sm:p-5 border transition-colors ${
+                                entry.category === 'emergencia'
+                                  ? 'border-rose-300'
+                                  : entry.handoverHighlighted || entry.status === 'pendiente'
+                                  ? 'border-amber-300'
+                                  : 'border-slate-200 hover:border-teal-300'
+                              }`}
+                            >
+                              {/* Top Meta Row */}
+                              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 pb-3 border-b border-slate-100">
+                                <div className="space-y-1.5 min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-600">
+                                    <span className="inline-flex items-center gap-1 font-mono font-bold text-slate-900 tabular-nums">
+                                      <Calendar className="w-3 h-3 text-teal-600" />
+                                      <span>{entry.date}</span>
+                                    </span>
+                                    <span className="inline-flex items-center gap-1 font-mono font-bold text-slate-900 tabular-nums">
+                                      <Clock className="w-3 h-3 text-teal-600" />
+                                      <span>{entry.time} hs</span>
+                                    </span>
+                                    <span className="font-semibold text-slate-700">{shiftInfo.label}</span>
+                                    <span className="text-slate-300">•</span>
+                                    <span className="font-medium text-slate-700">{catInfo.label}</span>
+                                    <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${statusInfo.badgeClass}`}>
+                                      {statusInfo.label}
+                                    </span>
+                                    {entry.handoverHighlighted && (
+                                      <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-800">
+                                        <Star className="w-3 h-3 fill-amber-500 text-amber-600" />
+                                        <span>Relevo</span>
+                                      </span>
+                                    )}
+                                    {entry.durationMinutes && (
+                                      <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 tabular-nums">
+                                        <Timer className="w-3 h-3" />
+                                        <span>{entry.durationMinutes} min</span>
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <h3 className="text-base font-extrabold text-slate-900 leading-snug">
+                                    {entry.title}
+                                  </h3>
+
+                                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                                    <span className="inline-flex items-center gap-1 font-semibold text-slate-800">
+                                      <MapPin className="w-3.5 h-3.5 text-teal-600 shrink-0" />
+                                      <span>{entry.area}</span>
+                                    </span>
+                                    <span className="inline-flex items-center gap-1 font-semibold text-slate-700">
+                                      <User className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                                      <span>{entry.technicianName}</span>
+                                    </span>
+                                    {(entry.equipmentTag || entry.equipmentName) && (
+                                      <span className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-blue-800">
+                                        <Wrench className="w-3 h-3" />
+                                        <span>{entry.equipmentTag || entry.equipmentName}</span>
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {/* Admin-Only Quick Actions */}
+                                {isStrictAdmin && (
+                                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                    {entry.status !== 'resuelto' && (
+                                      <button
+                                        type="button"
+                                        onClick={() => updateBitacoraEntry(entry.id, { status: 'resuelto' })}
+                                        className="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                                      >
+                                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                        <span>Resuelto</span>
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditModal(entry)}
+                                      className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                                      title="Reajustar o editar registro (Administrador)"
+                                    >
+                                      <Edit2 className="w-3.5 h-3.5" />
+                                      <span>Editar / Reajustar</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEntryToDelete(entry)}
+                                      className="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                                      title="Eliminar registro permanentemente (Administrador)"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                      <span>Eliminar</span>
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
 
                       {/* Body */}
                       <div className="pt-3 space-y-3">
@@ -1207,6 +1277,10 @@ export const BitacoraTecnicaView: React.FC = () => {
                   );
                 })}
               </div>
+            </div>
+                    );
+                  })}
+                </div>
             </div>
           ))}
         </div>
@@ -1327,13 +1401,27 @@ export const BitacoraTecnicaView: React.FC = () => {
                         )}
                       </td>
                       <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => openEditModal(entry)}
-                          className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold cursor-pointer"
-                        >
-                          Editar
-                        </button>
+                        {isStrictAdmin ? (
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(entry)}
+                              className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold cursor-pointer"
+                            >
+                              Editar / Reajustar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEntryToDelete(entry)}
+                              className="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-bold cursor-pointer"
+                              title="Eliminar"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-slate-400">Solo lectura</span>
+                        )}
                       </td>
                     </tr>
                   );
@@ -1390,77 +1478,100 @@ export const BitacoraTecnicaView: React.FC = () => {
             )}
 
             <form onSubmit={handleSubmit} className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Fecha *</label>
-                  <input
-                    type="date"
-                    required
-                    value={formDate}
-                    onChange={(e) => setFormDate(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-mono"
-                  />
+              {!editingEntry ? (
+                <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3.5 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                  <div>
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Fecha (Colombia)</div>
+                    <div className="font-mono font-bold text-slate-900 mt-0.5">{formDate}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Hora Automática</div>
+                    <div className="font-mono font-bold text-slate-900 mt-0.5">{formTime} hs</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Turno Detectado</div>
+                    <div className="font-bold text-teal-800 mt-0.5">{SHIFT_META[formShift]?.label || formShift}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Registrado por</div>
+                    <div className="font-bold text-slate-900 mt-0.5 truncate">{currentUser?.displayName || formTechName}</div>
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Hora *</label>
-                  <input
-                    type="time"
-                    required
-                    value={formTime}
-                    onChange={(e) => setFormTime(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-mono"
-                  />
+              ) : (
+                <div className="space-y-3 p-3.5 rounded-2xl bg-amber-50/50 border border-amber-200">
+                  <div className="flex items-center gap-1.5 text-[11px] font-bold text-amber-900">
+                    <ShieldCheck className="w-4 h-4 text-amber-700" />
+                    <span>Modo Reajuste de Administrador</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Fecha *</label>
+                      <input
+                        type="date"
+                        required
+                        value={formDate}
+                        onChange={(e) => setFormDate(e.target.value)}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Hora *</label>
+                      <input
+                        type="time"
+                        required
+                        value={formTime}
+                        onChange={(e) => setFormTime(e.target.value)}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Turno Operativo *</label>
+                      <select
+                        value={formShift}
+                        onChange={(e) => setFormShift(e.target.value as BitacoraShift)}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold bg-white"
+                      >
+                        <option value="manana">Mañana (06:00 - 13:59)</option>
+                        <option value="tarde">Tarde (14:00 - 21:59)</option>
+                        <option value="noche">Noche (22:00 - 05:59)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Técnico Responsable *</label>
+                      <input
+                        type="text"
+                        required
+                        list="bitacora-tech-list"
+                        value={formTechName}
+                        onChange={(e) => setFormTechName(e.target.value)}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold"
+                      />
+                      <datalist id="bitacora-tech-list">
+                        {uniqueTechnicians.map(name => (
+                          <option key={name} value={name} />
+                        ))}
+                      </datalist>
+                    </div>
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Turno Operativo *</label>
-                  <select
-                    value={formShift}
-                    onChange={(e) => setFormShift(e.target.value as BitacoraShift)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold bg-white"
-                  >
-                    <option value="manana">Mañana (06:00 - 15:00)</option>
-                    <option value="tarde">Tarde (15:00 - 21:00)</option>
-                    <option value="noche">Noche (21:00 - 06:00)</option>
-                  </select>
-                </div>
-              </div>
+              )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Técnico Responsable *</label>
-                  <input
-                    type="text"
-                    required
-                    list="bitacora-tech-list"
-                    value={formTechName}
-                    onChange={(e) => setFormTechName(e.target.value)}
-                    placeholder="Nombre del técnico"
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold"
-                  />
-                  <datalist id="bitacora-tech-list">
-                    {uniqueTechnicians.map(name => (
-                      <option key={name} value={name} />
-                    ))}
-                  </datalist>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Área / Ubicación del Hotel *</label>
-                  <input
-                    type="text"
-                    required
-                    list="bitacora-area-list"
-                    value={formArea}
-                    onChange={(e) => setFormArea(e.target.value)}
-                    placeholder="Ej. Sótano 2 - Cuarto de Bombas, Piso 8..."
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
-                  />
-                  <datalist id="bitacora-area-list">
-                    {COMMON_HOTEL_AREAS.map(area => (
-                      <option key={area} value={area} />
-                    ))}
-                  </datalist>
-                </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Área / Ubicación del Hotel *</label>
+                <input
+                  type="text"
+                  required
+                  list="bitacora-area-list"
+                  value={formArea}
+                  onChange={(e) => setFormArea(e.target.value)}
+                  placeholder="Ej. Sótano 2 - Cuarto de Bombas, Piso 8..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                />
+                <datalist id="bitacora-area-list">
+                  {COMMON_HOTEL_AREAS.map(area => (
+                    <option key={area} value={area} />
+                  ))}
+                </datalist>
               </div>
 
               {/* Category, Status, Equipment & Duration */}
@@ -1770,6 +1881,22 @@ export const BitacoraTecnicaView: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Admin-Only Double Confirmation Delete Modal */}
+      <DoubleConfirmDeleteModal
+        isOpen={Boolean(entryToDelete)}
+        onClose={() => setEntryToDelete(null)}
+        onConfirm={async () => {
+          if (entryToDelete) {
+            await deleteBitacoraEntry(entryToDelete.id);
+            setEntryToDelete(null);
+          }
+        }}
+        title="¿Eliminar registro de Bitácora?"
+        itemName={entryToDelete ? `${entryToDelete.date} ${entryToDelete.time} — ${entryToDelete.title || entryToDelete.area}` : undefined}
+        description="Esta acción eliminará permanentemente el registro y sus referencias de la base de datos PostgreSQL."
+        confirmLabel="Eliminar registro"
+      />
     </div>
   );
 };

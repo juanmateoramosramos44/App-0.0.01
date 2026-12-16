@@ -62,6 +62,7 @@ import { UploadedDocument, DocumentFolder, UploadedDocumentSheet } from '../../t
 import {
   openDocumentInComputerExcel,
   parseExcelFileToUploadedDocument,
+  reparseExcelBufferToSheets,
   formatNumberWithExcelNumFmt,
   inferMimeFromFile
 } from '../../utils/excelEngine';
@@ -459,6 +460,11 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   const [isUpdatingExcelId, setIsUpdatingExcelId] = useState<string | null>(null);
   const replaceExcelInputRef = useRef<HTMLInputElement | null>(null);
   const replaceExcelTargetRef = useRef<UploadedDocument | null>(null);
+  const reparsedSheetsCacheRef = useRef<Map<string, UploadedDocumentSheet[]>>(new Map());
+  const [reparsedSheetsState, setReparsedSheetsState] = useState<{
+    key: string;
+    sheets: UploadedDocumentSheet[];
+  } | null>(null);
   const [docxHtml, setDocxHtml] = useState<string>('');
   const [docxRenderedOk, setDocxRenderedOk] = useState<boolean>(false);
   const docxBodyRef = useRef<HTMLDivElement>(null);
@@ -936,6 +942,81 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     [currentDoc]
   );
 
+  const currentSpreadsheetCacheKey = useMemo(() => {
+    if (!currentDoc?.id || currentVisualType !== 'spreadsheet') return '';
+    return `${currentDoc.id}|${currentDoc.updatedAt || ''}|${currentDoc.sizeBytes || 0}`;
+  }, [currentDoc?.id, currentDoc?.updatedAt, currentDoc?.sizeBytes, currentVisualType]);
+
+  // Re-parsear silenciosamente en memoria el binario original de PostgreSQL al abrir un Excel para aplicar mejoras de fechas y logos sin mutar la BD ni parpadear
+  useEffect(() => {
+    if (
+      !isViewerModalOpen ||
+      !currentDoc?.id ||
+      currentVisualType !== 'spreadsheet' ||
+      currentDoc.isDeferredPayload ||
+      currentDoc.sheetsModifiedAfterRaw
+    ) {
+      return;
+    }
+    const cacheKey = currentSpreadsheetCacheKey;
+    if (!cacheKey) return;
+
+    const cachedReparse = reparsedSheetsCacheRef.current.get(cacheKey);
+    if (cachedReparse) {
+      setReparsedSheetsState((prev) => (prev?.key === cacheKey ? prev : { key: cacheKey, sheets: cachedReparse }));
+      return;
+    }
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const versionSuffix = currentDoc.updatedAt ? `?v=${encodeURIComponent(currentDoc.updatedAt)}` : '';
+        const loadRes = await loadDocumentBinaryDetailed({
+          ...currentDoc,
+          viewUrl: `/api/uploaded-documents/${encodeURIComponent(currentDoc.id)}/download${versionSuffix}`
+        });
+        if (cancelled || loadRes.status !== 'ok' || loadRes.data.buffer.byteLength <= 0) return;
+
+        const freshSheets = await reparseExcelBufferToSheets(loadRes.data.buffer.slice(0), {
+          originalExtension: currentDoc.originalExtension,
+          isCsv: currentDoc.type === 'csv'
+        });
+        if (cancelled || !Array.isArray(freshSheets) || freshSheets.length === 0) return;
+
+        reparsedSheetsCacheRef.current.set(cacheKey, freshSheets);
+        setReparsedSheetsState({ key: cacheKey, sheets: freshSheets });
+      } catch (err) {
+        console.warn('[Visor Excel] No se pudo re-parsear binario en memoria (usando snapshot guardado):', err);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isViewerModalOpen,
+    currentDoc,
+    currentVisualType,
+    currentSpreadsheetCacheKey
+  ]);
+
+  const effectiveSpreadsheetSheets = useMemo(() => {
+    if (!currentDoc) return [];
+    if (
+      currentSpreadsheetCacheKey &&
+      reparsedSheetsState?.key === currentSpreadsheetCacheKey &&
+      Array.isArray(reparsedSheetsState.sheets) &&
+      reparsedSheetsState.sheets.length > 0
+    ) {
+      return reparsedSheetsState.sheets;
+    }
+    if (currentSpreadsheetCacheKey) {
+      const fromMap = reparsedSheetsCacheRef.current.get(currentSpreadsheetCacheKey);
+      if (fromMap && fromMap.length > 0) return fromMap;
+    }
+    return currentDoc.sheets || [];
+  }, [currentDoc, currentSpreadsheetCacheKey, reparsedSheetsState]);
+
   // Decode Word (.docx/.doc via docx-preview), SVG, Text, Presentations, Archives & Binary inline previews inside modal
   useEffect(() => {
     let cancelled = false;
@@ -1358,6 +1439,11 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       if (targetDoc.storedFileId) {
         invalidateCachedDocumentBinary(targetDoc.storedFileId);
       }
+      for (const key of Array.from(reparsedSheetsCacheRef.current.keys())) {
+        if (key.startsWith(`${targetDoc.id}|`)) {
+          reparsedSheetsCacheRef.current.delete(key);
+        }
+      }
 
       try {
         const rawBuf = await file.arrayBuffer();
@@ -1389,6 +1475,12 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         uploadedBy: uploader,
         updatedAt: updatedAtIso
       };
+
+      const nextCacheKey = `${updatedDoc.id}|${updatedDoc.updatedAt || ''}|${updatedDoc.sizeBytes || 0}`;
+      if (Array.isArray(updatedDoc.sheets) && updatedDoc.sheets.length > 0) {
+        reparsedSheetsCacheRef.current.set(nextCacheKey, updatedDoc.sheets);
+        setReparsedSheetsState({ key: nextCacheKey, sheets: updatedDoc.sheets });
+      }
 
       if (latestDocRef.current?.id === targetDoc.id) {
         latestDocRef.current = updatedDoc;
@@ -1479,7 +1571,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       setPrintPayload({
         kind: 'spreadsheet',
         title: targetDoc.name,
-        sheets: targetDoc.sheets || []
+        sheets: effectiveSpreadsheetSheets.length > 0 ? effectiveSpreadsheetSheets : (targetDoc.sheets || [])
       });
       return;
     }
@@ -3280,7 +3372,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
               <ReadOnlyExcelViewer
                 docId={currentDoc.id}
                 docName={currentDoc.name}
-                sheets={currentDoc.sheets || []}
+                sheets={effectiveSpreadsheetSheets}
                 zoom={sheetZoom}
                 isFullscreen={isFullscreen}
                 isLoading={

@@ -1181,8 +1181,8 @@ export const TasksView: React.FC = () => {
         const revDate = task.reviewedAt ? formatTaskDateTimeReadable(task.reviewedAt) : '';
         return {
           status: 'approved' as const,
-          label: `Visto bueno${task.reviewedByName ? ` • ${task.reviewedByName}` : ''}${revDate ? ` • ${revDate}` : ''}`,
-          shortLabel: 'Visto bueno',
+          label: `Visto bueno por: ${task.reviewedByName || 'Administrador'}${revDate ? ` • ${revDate}` : ''}`,
+          shortLabel: `Visto bueno por: ${task.reviewedByName || 'Administrador'}`,
           comment: task.reviewComment || '',
           badgeClass: 'bg-emerald-100 text-emerald-900 border-emerald-300',
           bannerClass: 'bg-emerald-50 border-emerald-200 text-emerald-900'
@@ -2394,7 +2394,7 @@ export const TasksView: React.FC = () => {
                           title={revInfo.label}
                         >
                           <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                          <span className="truncate max-w-[200px]">{revInfo.shortLabel}</span>
+                          <span className="truncate max-w-[260px]">{revInfo.shortLabel}</span>
                         </span>
                       );
                     })()}

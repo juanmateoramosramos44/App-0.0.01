@@ -474,6 +474,8 @@ interface MaintenanceContextType {
   bitacora: BitacoraEntry[];
   addBitacoraEntry: (entry: Omit<BitacoraEntry, 'id' | 'createdAt' | 'updatedAt'>) => Promise<BitacoraEntry>;
   updateBitacoraEntry: (id: string, data: Partial<BitacoraEntry>) => Promise<void>;
+  deleteBitacoraEntry: (id: string) => Promise<void>;
+  addBitacoraComment: (id: string, text: string) => Promise<void>;
 }
 
 const MaintenanceContext = createContext<MaintenanceContextType | null>(null);
@@ -507,6 +509,28 @@ const DELETED_METER_READINGS_STORAGE_KEY = 'hotel_maint_deleted_meter_readings_v
 const DELETED_UPLOADED_DOCS_STORAGE_KEY = 'hotel_maint_deleted_doc_ids';
 const DELETED_DOC_FOLDERS_STORAGE_KEY = 'hotel_maint_deleted_folder_ids';
 const DELETED_SHIFT_SWAPS_STORAGE_KEY = 'hotel_maint_deleted_swap_ids';
+const DELETED_BITACORA_STORAGE_KEY = 'hotel_maint_deleted_bitacora_v1';
+
+const getDeletedBitacoraIds = (): Set<string> => {
+  const set = new Set<string>();
+  try {
+    const raw = localStorage.getItem(DELETED_BITACORA_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) parsed.forEach(id => { if (typeof id === 'string' && id) set.add(id); });
+    }
+  } catch {}
+  return set;
+};
+
+const markDeletedBitacoraId = (id: string) => {
+  if (!id) return;
+  try {
+    const current = getDeletedBitacoraIds();
+    current.add(id);
+    localStorage.setItem(DELETED_BITACORA_STORAGE_KEY, JSON.stringify(Array.from(current)));
+  } catch {}
+};
 
 const DEMO_METER_IDS: string[] = [];
 const DEMO_READING_IDS: string[] = [];
@@ -6232,9 +6256,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }
 
       if (Array.isArray(data.bitacora) && !shouldSkipStale('bitacora')) {
+        const deletedBitIds = getDeletedBitacoraIds();
         const bitMap = new Map<string, BitacoraEntry>();
         const upsertBit = (b: BitacoraEntry) => {
-          if (!b || !b.id) return;
+          if (!b || !b.id || deletedBitIds.has(b.id) || isRecentlyLocallyDeleted(b.id)) return;
           const prev = bitMap.get(b.id);
           if (!prev) {
             bitMap.set(b.id, b);
@@ -6246,7 +6271,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         };
         data.bitacora.forEach(upsertBit);
         (bitacoraRef.current || []).forEach(b => {
-          if (b && b.id && (pendingCreations.has(b.id) || !bitMap.has(b.id))) {
+          if (b && b.id && !deletedBitIds.has(b.id) && !isRecentlyLocallyDeleted(b.id) && (pendingCreations.has(b.id) || !bitMap.has(b.id))) {
             upsertBit(b);
           }
         });
@@ -6854,13 +6879,22 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             safeSetItem('hotel_doc_folders', JSON.stringify(updatedFolders));
           } else if (payload && payload.type === 'bitacora_updated' && payload.entry) {
             const incomingEntry = payload.entry as BitacoraEntry;
-            if (!incomingEntry || !incomingEntry.id) return;
+            if (!incomingEntry || !incomingEntry.id || getDeletedBitacoraIds().has(incomingEntry.id) || isRecentlyLocallyDeleted(incomingEntry.id)) return;
             const prevList = bitacoraRef.current || [];
             const nextList = [incomingEntry, ...prevList.filter(b => b && b.id !== incomingEntry.id)].sort((a, b) => {
               const tA = new Date(a.createdAt || `${a.date || '1970-01-01'}T${a.time || '00:00'}:00`).getTime() || 0;
               const tB = new Date(b.createdAt || `${b.date || '1970-01-01'}T${b.time || '00:00'}:00`).getTime() || 0;
               return tB - tA;
             });
+            bitacoraRef.current = nextList;
+            setBitacora(nextList);
+            safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(nextList));
+            idbSet(STORAGE_KEYS.BITACORA, nextList).catch(() => {});
+          } else if (payload && payload.type === 'bitacora_deleted' && payload.bitacoraId) {
+            const delId = payload.bitacoraId;
+            trackLocalDeletion(delId);
+            markDeletedBitacoraId(delId);
+            const nextList = (bitacoraRef.current || []).filter(b => b && b.id !== delId);
             bitacoraRef.current = nextList;
             setBitacora(nextList);
             safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(nextList));
@@ -7170,7 +7204,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         localStorage.setItem(STORAGE_KEYS.METER_READINGS_LOG, JSON.stringify(updated));
       } else if (e.data && e.data.type === 'bitacora_updated' && e.data.entry) {
         const incomingEntry = e.data.entry as BitacoraEntry;
-        if (!incomingEntry?.id) return;
+        if (!incomingEntry?.id || getDeletedBitacoraIds().has(incomingEntry.id) || isRecentlyLocallyDeleted(incomingEntry.id)) return;
         const updated = [incomingEntry, ...(bitacoraRef.current || []).filter(b => b && b.id !== incomingEntry.id)].sort((a, b) => {
           const tA = new Date(a.createdAt || `${a.date || '1970-01-01'}T${a.time || '00:00'}:00`).getTime() || 0;
           const tB = new Date(b.createdAt || `${b.date || '1970-01-01'}T${b.time || '00:00'}:00`).getTime() || 0;
@@ -7179,6 +7213,15 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         bitacoraRef.current = updated;
         setBitacora(updated);
         safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(updated));
+      } else if (e.data && e.data.type === 'bitacora_deleted' && e.data.bitacoraId) {
+        const delId = e.data.bitacoraId;
+        trackLocalDeletion(delId);
+        markDeletedBitacoraId(delId);
+        const updated = (bitacoraRef.current || []).filter(b => b && b.id !== delId);
+        bitacoraRef.current = updated;
+        setBitacora(updated);
+        safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(updated));
+        idbSet(STORAGE_KEYS.BITACORA, updated).catch(() => {});
       } else if (e.data && e.data.type === 'uploaded_document_updated' && e.data.document) {
         const docItem = e.data.document as UploadedDocument;
         if (!docItem?.id || getDeletedUploadedDocumentIds().has(docItem.id) || isRecentlyLocallyDeleted(docItem.id)) return;
@@ -8468,9 +8511,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     } catch (e) {}
 
     try {
+      const actor = currentUserRef.current || currentUser;
       const res = await fetch('/api/meter-readings', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Client-Id': clientSessionId.current },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        },
         body: JSON.stringify(newRecord)
       });
       if (!res.ok) throw new Error('Meter reading POST failed');
@@ -8519,11 +8567,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const addBitacoraEntry = async (
     entryData: Omit<BitacoraEntry, 'id' | 'createdAt' | 'updatedAt'>
   ): Promise<BitacoraEntry> => {
+    const actor = currentUserRef.current || currentUser;
     const nowIso = new Date().toISOString();
     const cleanPhotos = mergeUniquePhotos(entryData.photos, entryData.photoUrl ? [entryData.photoUrl] : []);
     const newEntry: BitacoraEntry = {
       ...entryData,
       id: `bit-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+      technicianId: entryData.technicianId || actor?.id,
+      technicianName: entryData.technicianName || actor?.displayName || 'Técnico de Turno',
       photos: cleanPhotos.length > 0 ? cleanPhotos : undefined,
       photoUrl: entryData.photoUrl || cleanPhotos[cleanPhotos.length - 1] || undefined,
       createdAt: nowIso,
@@ -8545,18 +8596,21 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       roundsChannel.current?.postMessage({ type: 'bitacora_updated', entry: newEntry });
     } catch {}
 
+    let savedEntryResult = newEntry;
     try {
       const res = await fetch('/api/bitacora', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Client-Id': clientSessionId.current
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
         },
         body: JSON.stringify(newEntry)
       });
       if (res.ok) {
         const data = await res.json().catch(() => null);
         if (data?.entry) {
+          savedEntryResult = data.entry;
           const synced = [data.entry, ...(bitacoraRef.current || []).filter(b => b && b.id !== data.entry.id)].sort((a, b) =>
             new Date(b.createdAt || b.date || 0).getTime() - new Date(a.createdAt || a.date || 0).getTime()
           );
@@ -8574,16 +8628,22 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       hasPendingLocalChanges.current = true;
     }
 
-    notify('✅ Registro guardado en la Bitácora Técnica');
-    return newEntry;
+    notify('✅ Registro guardado en la Bitácora');
+    return savedEntryResult;
   };
 
   const updateBitacoraEntry = async (id: string, data: Partial<BitacoraEntry>) => {
-    const existing = (bitacoraRef.current || []).find(b => b && b.id === id);
+    const actor = currentUserRef.current || currentUser;
+    if (!isAdminUserRecord(actor)) {
+      notify('Acceso restringido: Solo un Administrador puede editar o reajustar registros de la Bitácora.');
+      return;
+    }
+    const previousSnapshot = bitacoraRef.current || [];
+    const existing = previousSnapshot.find(b => b && b.id === id);
     if (!existing) return;
 
     const nowIso = new Date().toISOString();
-    const mergedPhotos = data.photos !== undefined
+    const nextPhotos = data.photos !== undefined
       ? mergeUniquePhotos(data.photos, data.photoUrl ? [data.photoUrl] : [])
       : mergeUniquePhotos(existing.photos, existing.photoUrl ? [existing.photoUrl] : [], data.photoUrl ? [data.photoUrl] : []);
 
@@ -8591,15 +8651,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       ...existing,
       ...data,
       id,
-      photos: mergedPhotos.length > 0 ? mergedPhotos : undefined,
-      photoUrl: data.photoUrl !== undefined
-        ? (data.photoUrl || mergedPhotos[mergedPhotos.length - 1] || undefined)
-        : (mergedPhotos[mergedPhotos.length - 1] || undefined),
+      photos: nextPhotos,
+      photoUrl: nextPhotos.length > 0 ? nextPhotos[nextPhotos.length - 1] : undefined,
+      updatedBy: actor?.displayName || 'Administrador',
       updatedAt: nowIso
     };
 
     localActionIds.current.add(id);
-    const updated = (bitacoraRef.current || []).map(b => b && b.id === id ? updatedEntry : b);
+    const updated = previousSnapshot.map(b => b && b.id === id ? updatedEntry : b);
     bitacoraRef.current = updated;
     setBitacora(updated);
     safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(updated));
@@ -8610,19 +8669,30 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     } catch {}
 
     beginDbSave();
+    let rejectedByServer = false;
     try {
-      const res = await fetch(`/api/bitacora/${id}`, {
+      const res = await fetch(`/api/bitacora/${encodeURIComponent(id)}`, {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
-          'X-Client-Id': clientSessionId.current
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
         },
         body: JSON.stringify(updatedEntry)
       });
       if (res.ok) {
+        const resData = await res.json().catch(() => null);
+        if (resData?.entry) {
+          const synced = (bitacoraRef.current || []).map(b => b && b.id === id ? resData.entry : b);
+          bitacoraRef.current = synced;
+          setBitacora(synced);
+          safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(synced));
+          idbSet(STORAGE_KEYS.BITACORA, synced).catch(() => {});
+        }
         endDbSave(true);
       } else {
-        hasPendingLocalChanges.current = true;
+        if (res.status >= 400 && res.status < 500) rejectedByServer = true;
+        else hasPendingLocalChanges.current = true;
         endDbSave(false);
       }
     } catch (e) {
@@ -8631,7 +8701,105 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       endDbSave(false);
     }
 
-    notify('✅ Registro de Bitácora actualizado');
+    if (rejectedByServer) {
+      bitacoraRef.current = previousSnapshot;
+      setBitacora(previousSnapshot);
+      safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(previousSnapshot));
+      idbSet(STORAGE_KEYS.BITACORA, previousSnapshot).catch(() => {});
+      notify('Acceso restringido: Solo un Administrador puede modificar la Bitácora.');
+      return;
+    }
+
+    notify('Bitácora actualizada');
+  };
+
+  const addBitacoraComment = async (id: string, text: string) => {
+    const cleanText = String(text || '').trim();
+    if (!cleanText) return;
+    const actor = currentUserRef.current || currentUser;
+    const existing = (bitacoraRef.current || []).find(b => b && b.id === id);
+    if (!existing) return;
+
+    const newComment = {
+      id: `bcom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      userName: actor?.displayName || 'Técnico de Turno',
+      text: cleanText,
+      timestamp: new Date().toISOString()
+    };
+    const updatedEntry: BitacoraEntry = {
+      ...existing,
+      comments: [...(existing.comments || []), newComment],
+      updatedAt: new Date().toISOString()
+    };
+    const updated = (bitacoraRef.current || []).map(b => b && b.id === id ? updatedEntry : b);
+    bitacoraRef.current = updated;
+    setBitacora(updated);
+    safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(updated));
+    idbSet(STORAGE_KEYS.BITACORA, updated).catch(() => {});
+
+    try {
+      roundsChannel.current?.postMessage({ type: 'bitacora_updated', entry: updatedEntry });
+    } catch {}
+
+    try {
+      const res = await fetch(`/api/bitacora/${encodeURIComponent(id)}/comments`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        },
+        body: JSON.stringify(newComment)
+      });
+      if (res.ok) {
+        const resData = await res.json().catch(() => null);
+        if (resData?.entry) {
+          const synced = (bitacoraRef.current || []).map(b => b && b.id === id ? resData.entry : b);
+          bitacoraRef.current = synced;
+          setBitacora(synced);
+          safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(synced));
+          idbSet(STORAGE_KEYS.BITACORA, synced).catch(() => {});
+        }
+      }
+    } catch {}
+    notify('Comentario agregado');
+  };
+
+  const deleteBitacoraEntry = async (id: string) => {
+    const actor = currentUserRef.current || currentUser;
+    if (!isAdminUserRecord(actor)) {
+      notify('Acceso restringido: Solo un Administrador puede eliminar registros de la Bitácora.');
+      return;
+    }
+    const previousSnapshot = bitacoraRef.current || [];
+    localActionIds.current.delete(id);
+    trackLocalDeletion(id);
+    markDeletedBitacoraId(id);
+
+    const updated = previousSnapshot.filter(b => b && b.id !== id);
+    bitacoraRef.current = updated;
+    setBitacora(updated);
+    safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(updated));
+    idbSet(STORAGE_KEYS.BITACORA, updated).catch(() => {});
+
+    try {
+      roundsChannel.current?.postMessage({ type: 'bitacora_deleted', bitacoraId: id });
+    } catch {}
+
+    beginDbSave();
+    try {
+      const res = await fetch(`/api/bitacora/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
+      });
+      endDbSave(res.ok);
+    } catch {
+      endDbSave(false);
+    }
+    notify('Registro de Bitácora eliminado');
   };
 
   const updateRequest = async (id: string, data: Partial<HotelRequest>) => {
@@ -8826,7 +8994,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Client-Id': clientSessionId.current
+          'X-Client-Id': clientSessionId.current,
+          ...(currentUser?.id ? { 'X-User-Id': currentUser.id } : {})
         },
         body: JSON.stringify({ ...newTask, _pushMeta: taskPushMeta })
       });
@@ -8903,7 +9072,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           method: 'PUT',
           headers: {
             'Content-Type': 'application/json',
-            'X-Client-Id': clientSessionId.current
+            'X-Client-Id': clientSessionId.current,
+            ...(currentUser?.id ? { 'X-User-Id': currentUser.id } : {})
           },
           body: JSON.stringify({ ...updatedTask, _pushMeta: taskPushMeta })
         });
@@ -11256,6 +11426,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       };
     });
 
+    const wasReopened = Boolean(currentActive.isReopened || currentActive.reopenedAt || (currentActive.status as string) === 'reabierta');
     const resolvedClosingTechName = (signature && signature.trim()) ? signature.trim() : currentActive.technicianName;
     const prevRoundTs = new Date(currentActive.reopenedAt || currentActive.lastUpdated || 0).getTime() || 0;
     const closeIso = new Date(Math.max(Date.now(), prevRoundTs + 1)).toISOString();
@@ -11320,7 +11491,9 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       });
     });
 
-    notify('✅ Ronda cerrada al instante. Sincronizando fotos y registros en PostgreSQL...');
+    if (!wasReopened) {
+      notify('✅ Ronda cerrada al instante. Sincronizando fotos y registros en PostgreSQL...');
+    }
 
     try {
       roundsChannel.current?.postMessage({ type: 'round_completed', round: optimisticCompleted });
@@ -11345,9 +11518,11 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         idbSet(STORAGE_KEYS.ROUNDS, compressedList).catch(() => {});
 
         const removedPhotoKeys = Array.from(removedRoundPhotoKeysRef.current.get(compressedRound.id) || []);
-        const atomicBody = JSON.stringify(
-          removedPhotoKeys.length > 0 ? { ...compressedRound, removedPhotoKeys } : compressedRound
-        );
+        const atomicBody = JSON.stringify({
+          ...compressedRound,
+          ...(removedPhotoKeys.length > 0 ? { removedPhotoKeys } : {}),
+          ...(wasReopened ? { silentReopenUpdate: true } : {})
+        });
 
         const retryDelays = [1200, 2500];
         let authoritativeRound: DailyRound | null = null;
@@ -11418,26 +11593,30 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(syncedList));
         idbSet(STORAGE_KEYS.ROUNDS, syncedList).catch(() => {});
 
-        notify('✅ Ronda guardada y confirmada en PostgreSQL');
+        if (wasReopened) {
+          notify('Ronda actualizada');
+        } else {
+          notify('✅ Ronda guardada y confirmada en PostgreSQL');
 
-        const compShift = authoritativeRound.shift === 'manana' ? 'Turno Mañana' : authoritativeRound.shift === 'tarde' ? 'Turno Tarde' : 'Turno Noche';
-        const anomaliesCount = authoritativeRound.anomaliesCount || (authoritativeRound.anomalies ? authoritativeRound.anomalies.length : 0);
+          const compShift = authoritativeRound.shift === 'manana' ? 'Turno Mañana' : authoritativeRound.shift === 'tarde' ? 'Turno Tarde' : 'Turno Noche';
+          const anomaliesCount = authoritativeRound.anomaliesCount || (authoritativeRound.anomalies ? authoritativeRound.anomalies.length : 0);
 
-        sendSystemNotification('📋 ✅ Ronda Guardada en Base de Datos', {
-          body: `Ronda finalizada por ${signature || currentActive.technicianName}.\n• Turno: ${compShift}\n• Puntos confirmados: ${savedCheckpointsCount}/${authoritativeRound.checkpoints.length}`,
-          tag: `round-saved-${authoritativeRound.id}`,
-          icon: '/pwa-192x192.png'
-        });
-        broadcastServerPushNotification({
-          category: 'rondas',
-          title: '📋 ✅ Ronda Técnica Guardada',
-          body: `Ronda finalizada por ${signature || currentActive.technicianName} (${compShift})\n• Cumplimiento: 100%\n• Anomalías detectadas: ${anomaliesCount}`,
-          url: '/?tab=rondas',
-          tag: `round-completed-${authoritativeRound.id}`,
-          excludeUserId: currentUser?.id,
-          excludeEmail: currentUser?.email
-        });
-        playAlertSound();
+          sendSystemNotification('📋 ✅ Ronda Guardada en Base de Datos', {
+            body: `Ronda finalizada por ${signature || currentActive.technicianName}.\n• Turno: ${compShift}\n• Puntos confirmados: ${savedCheckpointsCount}/${authoritativeRound.checkpoints.length}`,
+            tag: `round-saved-${authoritativeRound.id}`,
+            icon: '/pwa-192x192.png'
+          });
+          broadcastServerPushNotification({
+            category: 'rondas',
+            title: '📋 ✅ Ronda Técnica Guardada',
+            body: `Ronda finalizada por ${signature || currentActive.technicianName} (${compShift})\n• Cumplimiento: 100%\n• Anomalías detectadas: ${anomaliesCount}`,
+            url: '/?tab=rondas',
+            tag: `round-completed-${authoritativeRound.id}`,
+            excludeUserId: currentUser?.id,
+            excludeEmail: currentUser?.email
+          });
+          playAlertSound();
+        }
 
         try {
           roundsChannel.current?.postMessage({ type: 'round_completed', round: authoritativeRound });
@@ -12228,7 +12407,9 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         deleteMeterReading,
         bitacora,
         addBitacoraEntry,
-        updateBitacoraEntry
+        updateBitacoraEntry,
+        deleteBitacoraEntry,
+        addBitacoraComment
       }}
     >
       {children}
