@@ -417,9 +417,13 @@ async function initPostgresSchema() {
           );
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS stored_file_id VARCHAR(255);
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS original_xlsx_buffer BYTEA;
+          ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS sha256 TEXT;
+          ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1;
           ALTER TABLE round_photos ADD COLUMN IF NOT EXISTS stored_file_id VARCHAR(255);
           ALTER TABLE round_photos ADD COLUMN IF NOT EXISTS client_photo_id VARCHAR(128);
           ALTER TABLE stored_files ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
+          ALTER TABLE stored_files ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1;
+          ALTER TABLE rounds ADD COLUMN IF NOT EXISTS client_mutation_id VARCHAR(128);
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS started_at TIMESTAMP;
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS closed_at TIMESTAMP;
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS due_date VARCHAR(50);
@@ -429,6 +433,16 @@ async function initPostgresSchema() {
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reviewed_by_name VARCHAR(255);
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_comment TEXT;
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_rounds_client_mutation_uniq ON rounds(client_mutation_id) WHERE client_mutation_id IS NOT NULL;
+          CREATE INDEX IF NOT EXISTS idx_rounds_status_updated ON rounds(status, updated_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_rounds_date_shift ON rounds(date, shift);
+          CREATE INDEX IF NOT EXISTS idx_schedules_updated ON schedules(updated_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_meters_updated ON meters(updated_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_meter_readings_updated ON meter_readings_log(updated_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_users_updated ON users(updated_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_doc_folders_updated ON document_folders(updated_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_incidents_status_updated ON incidents(status, updated_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_requests_status_updated ON requests(status, updated_at DESC);
           CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at DESC);
           CREATE INDEX IF NOT EXISTS idx_tasks_assigned_ids_gin ON tasks USING GIN (assigned_to_ids);
           CREATE INDEX IF NOT EXISTS idx_tasks_assigned_names_gin ON tasks USING GIN (assigned_to_names);
@@ -1480,6 +1494,8 @@ const PG_UPLOADED_DOCS_LITE_SQL = `
   SELECT
     u.id,
     u.stored_file_id,
+    COALESCE(u.sha256, sf.checksum, u.data->>'sha256') AS sha256,
+    COALESCE(u.version, sf.version, 1) AS version,
     (u.data - 'rawBase64' - 'masterRawBase64' - 'sheets') AS meta,
     (
       (sf.file_data IS NOT NULL AND octet_length(sf.file_data) > 0)
@@ -1514,10 +1530,14 @@ const PG_UPLOADED_DOCS_LITE_SQL = `
 function mapPgLiteDocRow(r: any) {
   if (!r || !r.meta || typeof r.meta !== 'object') return null;
   const storedFileId = r.stored_file_id || r.meta.storedFileId || undefined;
+  const sha256 = r.sha256 || r.meta.sha256 || undefined;
+  const version = Number(r.version || r.meta.version || 1);
   return {
     ...r.meta,
     id: r.meta.id || r.id,
     ...(storedFileId ? { storedFileId } : {}),
+    ...(sha256 ? { sha256 } : {}),
+    version: Number.isFinite(version) && version > 0 ? version : 1,
     sheets: Array.isArray(r.lite_sheets) ? r.lite_sheets : [],
     hasRawBinary: Boolean(r.has_raw),
     isDeferredPayload: true
@@ -3674,7 +3694,7 @@ async function upsertStoredFileBinaryServer(
   originalName: string,
   mimeType: string,
   dbClient?: pg.PoolClient
-): Promise<{ id: string; checksum: string; fileSize: number; byte_size: number; updated_at: string; mimeType: string }> {
+): Promise<{ id: string; checksum: string; fileSize: number; byte_size: number; updated_at: string; mimeType: string; version: number }> {
   if (!buffer || !Buffer.isBuffer(buffer) || buffer.length <= 0) {
     throw new Error('Archivo binario vacío o inválido (0 bytes)');
   }
@@ -3684,19 +3704,21 @@ async function upsertStoredFileBinaryServer(
   const fileSize = buffer.length;
   let verifiedByteSize = fileSize;
   let verifiedUpdatedAt = new Date().toISOString();
+  let verifiedVersion = 1;
 
   const executeInsert = async (runner: pg.PoolClient) => {
     const q = await runner.query(
-      `INSERT INTO stored_files (id, original_name, mime_type, file_size, file_data, checksum, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+      `INSERT INTO stored_files (id, original_name, mime_type, file_size, file_data, checksum, version, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
        ON CONFLICT (id) DO UPDATE SET
          original_name = EXCLUDED.original_name,
          mime_type = EXCLUDED.mime_type,
          file_size = EXCLUDED.file_size,
          file_data = EXCLUDED.file_data,
          checksum = EXCLUDED.checksum,
+         version = COALESCE(stored_files.version, 1) + 1,
          updated_at = CURRENT_TIMESTAMP
-       RETURNING id, octet_length(file_data) AS byte_size, updated_at`,
+       RETURNING id, octet_length(file_data) AS byte_size, updated_at, version`,
       [fileId, safeName, safeMime, fileSize, buffer, checksum]
     );
     const row = q.rows?.[0];
@@ -3706,6 +3728,7 @@ async function upsertStoredFileBinaryServer(
     }
     verifiedByteSize = byteSize;
     verifiedUpdatedAt = row.updated_at ? new Date(row.updated_at).toISOString() : verifiedUpdatedAt;
+    verifiedVersion = Number(row.version || 1);
   };
 
   if (dbClient) {
@@ -3734,7 +3757,7 @@ async function upsertStoredFileBinaryServer(
     createdAt: verifiedUpdatedAt
   });
 
-  return { id: fileId, checksum, fileSize: verifiedByteSize, byte_size: verifiedByteSize, updated_at: verifiedUpdatedAt, mimeType: safeMime };
+  return { id: fileId, checksum, fileSize: verifiedByteSize, byte_size: verifiedByteSize, updated_at: verifiedUpdatedAt, mimeType: safeMime, version: verifiedVersion };
 }
 
 async function persistInlinePhotoListToStoredFilesServer(
@@ -5316,9 +5339,40 @@ async function saveRoundTransactionally(
       unregisterDeletion(roundId);
     }
 
+    const clientMutationIdRaw = incomingRound.clientMutationId || incomingRound.client_mutation_id;
+    const clientMutationId = clientMutationIdRaw ? String(clientMutationIdRaw).trim().slice(0, 128) : null;
+
+    if (clientMutationId) {
+      const dupMutRes = await client.query(
+        'SELECT id, data FROM rounds WHERE client_mutation_id = $1 LIMIT 1',
+        [clientMutationId]
+      );
+      if (dupMutRes.rows && dupMutRes.rows[0] && dupMutRes.rows[0].id !== roundId) {
+        const dupData = dupMutRes.rows[0].data;
+        await client.query('COMMIT');
+        return {
+          savedRound: dupData,
+          savedCheckpointsCount: Array.isArray(dupData?.checkpoints) ? dupData.checkpoints.length : 0,
+          savedPhotosCount: collectRoundPhotosForBulkInsert(dupMutRes.rows[0].id, dupData).length,
+          justCompleted: false
+        };
+      }
+    }
+
     // Bloqueo de fila para fusionar fotos existentes en servidor sin sobreescrituras parciales
-    const existingRes = await client.query('SELECT data FROM rounds WHERE id = $1 FOR UPDATE', [roundId]);
+    const existingRes = await client.query('SELECT data, client_mutation_id FROM rounds WHERE id = $1 FOR UPDATE', [roundId]);
     const authoritativeExisting = existingRes.rows[0]?.data || memoryExisting || null;
+    const existingMutationId = existingRes.rows[0]?.client_mutation_id || null;
+    if (clientMutationId && existingMutationId && clientMutationId === existingMutationId && authoritativeExisting?.status === 'completada' && incomingRound?.status === 'completada') {
+      await client.query('COMMIT');
+      return {
+        savedRound: authoritativeExisting,
+        savedCheckpointsCount: Array.isArray(authoritativeExisting?.checkpoints) ? authoritativeExisting.checkpoints.length : 0,
+        savedPhotosCount: collectRoundPhotosForBulkInsert(roundId, authoritativeExisting).length,
+        justCompleted: false
+      };
+    }
+
     const savedRound = mergeIncomingRoundWithExistingServer(incomingRound, authoritativeExisting);
     const checkpoints = Array.isArray(savedRound.checkpoints) ? savedRound.checkpoints : [];
 
@@ -5328,20 +5382,22 @@ async function saveRoundTransactionally(
 
     // 1. Insertar o actualizar cabecera y documento JSONB maestro de la ronda
     await client.query(
-      `INSERT INTO rounds (id, data, date, shift, status, updated_at)
-       VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)
+      `INSERT INTO rounds (id, data, date, shift, status, client_mutation_id, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)
        ON CONFLICT (id) DO UPDATE SET
          data = EXCLUDED.data,
          date = EXCLUDED.date,
          shift = EXCLUDED.shift,
          status = EXCLUDED.status,
+         client_mutation_id = COALESCE(EXCLUDED.client_mutation_id, rounds.client_mutation_id),
          updated_at = CURRENT_TIMESTAMP`,
       [
         roundId,
         JSON.stringify(savedRound),
         savedRound.date ? String(savedRound.date) : null,
         savedRound.shift ? String(savedRound.shift) : null,
-        savedRound.status ? String(savedRound.status) : null
+        savedRound.status ? String(savedRound.status) : null,
+        clientMutationId
       ]
     );
 
@@ -5775,6 +5831,194 @@ app.post("/api/rounds", async (req, res) => {
       rolledBack: true,
       error: err?.message || 'Error guardando ronda en PostgreSQL (ROLLBACK ejecutado).'
     });
+  }
+});
+
+// Endpoint multipart desacoplado para subir fotos binarias de rondas (sin JSON gigante ni bloqueo de estado)
+app.post("/api/rounds/:id/photos/upload", uploadMemory.single('file'), async (req, res) => {
+  const roundId = String(req.params.id || '').trim();
+  if (!roundId) return res.status(400).json({ ok: false, saved: false, error: "ID de ronda requerido" });
+
+  if (await isIdDeletedInServer(roundId)) {
+    return res.status(410).json({ ok: false, saved: false, error: "La ronda fue eliminada previamente" });
+  }
+
+  const incoming = extractIncomingBinaryServer(req);
+  if (!incoming || !incoming.buffer || incoming.buffer.length <= 0) {
+    return res.status(400).json({ ok: false, saved: false, error: "Se requiere archivo binario de imagen válido" });
+  }
+
+  const body = (req.body && typeof req.body === 'object') ? req.body : {};
+  const rawCid = String(body.client_photo_id || body.clientPhotoId || '').trim();
+  const clientPhotoId = (rawCid || `auto-${crypto.createHash('sha256').update(incoming.buffer).digest('hex').slice(0, 24)}`).slice(0, 120);
+  const sourceType = String(body.source_type || body.sourceType || 'checkpoint').trim().slice(0, 50);
+  const checkpointId = body.checkpoint_id || body.point_id || body.checkpointId ? String(body.checkpoint_id || body.point_id || body.checkpointId).trim() : null;
+  const fieldIndexRaw = body.field_index !== undefined ? body.field_index : body.fieldIndex;
+  const fieldIndex = (fieldIndexRaw !== undefined && fieldIndexRaw !== null && fieldIndexRaw !== '' && Number.isFinite(Number(fieldIndexRaw)))
+    ? Number(fieldIndexRaw)
+    : null;
+
+  const mimeType = incoming.mimeType && incoming.mimeType.startsWith('image/') ? incoming.mimeType : 'image/jpeg';
+  const ext = mimeType.includes('webp') ? 'webp' : mimeType.includes('png') ? 'png' : 'jpg';
+  const safeCidPart = clientPhotoId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  const safeRndPart = roundId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
+  const sfId = `sf-rnd-${safeRndPart}-${safeCidPart}`;
+  const viewUrl = `/api/files/${sfId}/view`;
+  const photoRowId = `${roundId}::cid_${clientPhotoId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80)}`;
+
+  const current = getCachedData();
+  if (!Array.isArray(current.rounds)) current.rounds = [];
+
+  const attachUrlToRoundObject = (roundObj: any) => {
+    if (!roundObj || typeof roundObj !== 'object') return roundObj;
+    const nextRound = { ...roundObj };
+    const idbPlaceholder = `idb-photo://${clientPhotoId}`;
+
+    const attachToHolder = (holder: any, listKey: string, singleKey: string, cidMapKey: string) => {
+      if (!holder || typeof holder !== 'object') return;
+      const existingList = Array.isArray(holder[listKey])
+        ? holder[listKey].filter((u: any) => typeof u === 'string' && u.trim() !== idbPlaceholder && u.trim() !== '')
+        : [];
+      const curSingle = typeof holder[singleKey] === 'string' && holder[singleKey].trim() !== idbPlaceholder ? holder[singleKey].trim() : '';
+      if (curSingle && !existingList.includes(curSingle)) existingList.push(curSingle);
+      if (!existingList.includes(viewUrl)) existingList.push(viewUrl);
+      holder[listKey] = existingList;
+      holder[singleKey] = existingList[existingList.length - 1] || viewUrl;
+      const cidMap: Record<string, string> = (holder[cidMapKey] && typeof holder[cidMapKey] === 'object') ? { ...holder[cidMapKey] } : {};
+      delete cidMap[idbPlaceholder];
+      cidMap[viewUrl] = clientPhotoId;
+      holder[cidMapKey] = cidMap;
+    };
+
+    if ((sourceType === 'checkpoint' || sourceType === 'checkpoint_field') && Array.isArray(nextRound.checkpoints) && checkpointId) {
+      nextRound.checkpoints = nextRound.checkpoints.map((chk: any) => {
+        if (!chk || chk.id !== checkpointId) return chk;
+        const copyChk = { ...chk };
+        if (sourceType === 'checkpoint_field' && fieldIndex !== null && Array.isArray(copyChk.measurementFields)) {
+          copyChk.measurementFields = copyChk.measurementFields.map((mf: any, idx: number) => {
+            if (!mf || idx !== fieldIndex) return mf;
+            const copyMf = { ...mf };
+            attachToHolder(copyMf, 'photos', 'photoUrl', 'photoClientIds');
+            return copyMf;
+          });
+        } else {
+          attachToHolder(copyChk, 'photos', 'photoUrl', 'photoClientIds');
+        }
+        return copyChk;
+      });
+    } else if (sourceType.startsWith('meter_') && nextRound.meterReadings && typeof nextRound.meterReadings === 'object') {
+      const mr = { ...nextRound.meterReadings };
+      if (sourceType === 'meter_water') attachToHolder(mr, 'waterMeterPhotos', 'waterMeterPhotoUrl', 'waterPhotoClientIds');
+      else if (sourceType === 'meter_electric') attachToHolder(mr, 'electricMeterPhotos', 'electricMeterPhotoUrl', 'electricPhotoClientIds');
+      else if (sourceType === 'meter_gas') attachToHolder(mr, 'gasMeterPhotos', 'gasMeterPhotoUrl', 'gasPhotoClientIds');
+      else if (sourceType === 'meter_custom' && checkpointId) {
+        const cmKey = checkpointId.replace(/^custom:/, '');
+        const customMeters = { ...(mr.customMeters || {}) };
+        const cm = { ...(customMeters[cmKey] || {}) };
+        attachToHolder(cm, 'photos', 'photoUrl', 'photoClientIds');
+        customMeters[cmKey] = cm;
+        mr.customMeters = customMeters;
+      }
+      nextRound.meterReadings = mr;
+    } else if (sourceType === 'anomaly' && Array.isArray(nextRound.anomalies) && checkpointId) {
+      nextRound.anomalies = nextRound.anomalies.map((a: any) => {
+        if (!a || a.id !== checkpointId) return a;
+        const copyA = { ...a };
+        attachToHolder(copyA, 'photos', 'photoUrl', 'photoClientIds');
+        return copyA;
+      });
+    } else {
+      attachToHolder(nextRound, 'photos', 'photoUrl', 'photoClientIds');
+    }
+    return nextRound;
+  };
+
+  if (!pgPool) {
+    const savedBin = await upsertStoredFileBinaryServer(sfId, incoming.buffer, `${sfId}.${ext}`, mimeType);
+    const idx = current.rounds.findIndex((r: any) => r && r.id === roundId);
+    if (idx >= 0) {
+      current.rounds[idx] = attachUrlToRoundObject(current.rounds[idx]);
+      scheduleSaveToDisk();
+    }
+    return res.json({
+      ok: true,
+      saved: true,
+      client_photo_id: clientPhotoId,
+      storedFileId: sfId,
+      url: viewUrl,
+      sha256: savedBin.checksum,
+      byte_size: savedBin.byte_size
+    });
+  }
+
+  const client = await pgPool.connect();
+  try {
+    await client.query('BEGIN');
+    const savedBin = await upsertStoredFileBinaryServer(sfId, incoming.buffer, `${sfId}.${ext}`, mimeType, client);
+
+    await client.query(
+      `INSERT INTO round_photos
+         (id, round_id, source_type, checkpoint_id, field_index, client_photo_id, data_url, size_bytes, stored_file_id, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CURRENT_TIMESTAMP)
+       ON CONFLICT (round_id, client_photo_id) WHERE client_photo_id IS NOT NULL DO UPDATE SET
+         data_url = EXCLUDED.data_url,
+         size_bytes = EXCLUDED.size_bytes,
+         stored_file_id = EXCLUDED.stored_file_id,
+         updated_at = CURRENT_TIMESTAMP`,
+      [photoRowId, roundId, sourceType, checkpointId, fieldIndex, clientPhotoId, viewUrl, savedBin.byte_size, sfId]
+    );
+
+    const rQ = await client.query('SELECT data FROM rounds WHERE id = $1 FOR UPDATE', [roundId]);
+    let updatedRound: any = null;
+    if (rQ.rows && rQ.rows[0]?.data) {
+      updatedRound = attachUrlToRoundObject(rQ.rows[0].data);
+      await client.query('UPDATE rounds SET data = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1', [roundId, JSON.stringify(updatedRound)]);
+      if ((sourceType === 'checkpoint' || sourceType === 'checkpoint_field') && checkpointId && Array.isArray(updatedRound.checkpoints)) {
+        const chkIdx = updatedRound.checkpoints.findIndex((c: any) => c && c.id === checkpointId);
+        if (chkIdx >= 0) {
+          await client.query(
+            'UPDATE round_checkpoints SET data = $3, updated_at = CURRENT_TIMESTAMP WHERE round_id = $1 AND checkpoint_index = $2',
+            [roundId, chkIdx, JSON.stringify(updatedRound.checkpoints[chkIdx])]
+          );
+        }
+      }
+    }
+
+    await client.query('COMMIT');
+
+    if (updatedRound) {
+      const idx = current.rounds.findIndex((r: any) => r && r.id === roundId);
+      if (idx >= 0) current.rounds[idx] = updatedRound;
+      scheduleSaveToDisk();
+    }
+
+    const clientId = req.headers['x-client-id'] || null;
+    broadcastSse({
+      type: 'round_photo_synced',
+      roundId,
+      client_photo_id: clientPhotoId,
+      url: viewUrl,
+      checkpointId,
+      sourceType,
+      clientId,
+      time: Date.now()
+    });
+
+    return res.json({
+      ok: true,
+      saved: true,
+      client_photo_id: clientPhotoId,
+      storedFileId: sfId,
+      url: viewUrl,
+      sha256: savedBin.checksum,
+      byte_size: savedBin.byte_size
+    });
+  } catch (err: any) {
+    try { await client.query('ROLLBACK'); } catch {}
+    console.error(`[PostgreSQL] Error subiendo foto de ronda ${roundId}:`, err?.message || err);
+    return res.status(500).json({ ok: false, saved: false, error: err?.message || 'Error guardando foto en PostgreSQL' });
+  } finally {
+    client.release();
   }
 });
 
@@ -6280,14 +6524,22 @@ app.get("/api/uploaded-documents/:id", async (req, res) => {
   if (pgPool) {
     try {
       const q = await pgPool.query(
-        `SELECT u.id, u.data, u.stored_file_id, u.original_xlsx_buffer, sf.file_data, sf.mime_type
+        `SELECT u.id, u.data, u.stored_file_id, u.original_xlsx_buffer,
+                COALESCE(u.sha256, sf.checksum, u.data->>'sha256') AS sha256,
+                COALESCE(u.version, sf.version, 1) AS version,
+                sf.file_data, sf.mime_type
          FROM uploaded_documents u
          LEFT JOIN stored_files sf ON sf.id = u.stored_file_id
          WHERE u.id = $1 LIMIT 1`,
         [id]
       );
       if (q.rows && q.rows[0]?.data) {
-        doc = { ...q.rows[0].data, id: q.rows[0].data.id || q.rows[0].id };
+        doc = {
+          ...q.rows[0].data,
+          id: q.rows[0].data.id || q.rows[0].id,
+          ...(q.rows[0].sha256 ? { sha256: q.rows[0].sha256 } : {}),
+          version: Number(q.rows[0].version || q.rows[0].data?.version || 1)
+        };
         storedFileId = q.rows[0].stored_file_id || doc.storedFileId || null;
         if (storedFileId) doc.storedFileId = storedFileId;
         if (!doc.rawBase64 && q.rows[0].file_data) {
@@ -6553,12 +6805,15 @@ function streamBinaryResponse(
   const etag = `"${checksum}"`;
 
   res.setTimeout(0);
-  res.setHeader("Cache-Control", disposition === 'inline' ? "private, max-age=86400" : "no-store");
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
   res.setHeader("ETag", etag);
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Accept-Ranges", "bytes");
 
-  if (disposition === 'inline' && req.headers['if-none-match'] === etag && !req.headers.range) {
+  const forceFresh = req.query.nocache !== undefined || req.query.force === '1';
+  if (!forceFresh && disposition === 'inline' && req.headers['if-none-match'] === etag && !req.headers.range) {
     return res.status(304).end();
   }
 
@@ -6728,6 +6983,46 @@ app.post("/api/files/upload", uploadMemory.single('file'), async (req, res) => {
   }
 });
 
+function validateMagicBytesForFileServer(
+  buffer: Buffer,
+  ext: string,
+  mimeType: string
+): { ok: boolean; error?: string } {
+  if (!buffer || buffer.length <= 0) {
+    return { ok: false, error: "El archivo está vacío (0 bytes)." };
+  }
+  const lowerExt = String(ext || '').toLowerCase().replace(/^\./, '');
+  const lowerMime = String(mimeType || '').toLowerCase();
+
+  if (lowerExt === 'pdf' || lowerMime.includes('pdf')) {
+    const head = buffer.subarray(0, Math.min(buffer.length, 1024));
+    if (!head.includes(Buffer.from('%PDF-'))) {
+      return { ok: false, error: "El archivo no corresponde a un PDF válido (cabecera %PDF- ausente)." };
+    }
+  } else if (['xlsx', 'xlsm', 'docx', 'pptx', 'zip'].includes(lowerExt)) {
+    if (buffer.length < 4 || buffer[0] !== 0x50 || buffer[1] !== 0x4b) {
+      return { ok: false, error: `El archivo .${lowerExt} está corrupto o no tiene firma OOXML (PK).` };
+    }
+  } else if (lowerExt === 'xls') {
+    const isOle = buffer.length >= 4 && buffer[0] === 0xd0 && buffer[1] === 0xcf && buffer[2] === 0x11 && buffer[3] === 0xe0;
+    const isZip = buffer.length >= 2 && buffer[0] === 0x50 && buffer[1] === 0x4b;
+    const headAscii = buffer.subarray(0, Math.min(buffer.length, 256)).toString('utf8').trimStart();
+    const isXmlOrHtml = headAscii.startsWith('<');
+    if (!isOle && !isZip && !isXmlOrHtml) {
+      return { ok: false, error: "El archivo .xls no tiene una firma binaria válida." };
+    }
+  } else if (lowerExt === 'png' || lowerMime === 'image/png') {
+    if (buffer.length < 8 || buffer[0] !== 0x89 || buffer[1] !== 0x50 || buffer[2] !== 0x4e || buffer[3] !== 0x47) {
+      return { ok: false, error: "La imagen PNG no es válida." };
+    }
+  } else if (lowerExt === 'jpg' || lowerExt === 'jpeg' || lowerMime === 'image/jpeg') {
+    if (buffer.length < 3 || buffer[0] !== 0xff || buffer[1] !== 0xd8 || buffer[2] !== 0xff) {
+      return { ok: false, error: "La imagen JPEG no es válida." };
+    }
+  }
+  return { ok: true };
+}
+
 async function executeAtomicReplaceFileOrDoc(
   req: express.Request,
   res: express.Response,
@@ -6746,21 +7041,21 @@ async function executeAtomicReplaceFileOrDoc(
 
   const client = pgPool ? await pgPool.connect() : null;
   try {
-    if (client) await client.query('BEGIN');
-
     let docId: string | null = lookupMode === 'doc_only' ? paramId : null;
     let existingDoc: any = null;
     let targetSfId = paramId;
+    let currentDbVersion = 0;
 
     if (client) {
       const qDoc = await client.query(
-        `SELECT id, data, stored_file_id FROM uploaded_documents WHERE id = $1 OR stored_file_id = $1 LIMIT 1`,
+        `SELECT id, data, stored_file_id, version FROM uploaded_documents WHERE id = $1 OR stored_file_id = $1 LIMIT 1`,
         [paramId]
       );
       if (qDoc.rows && qDoc.rows[0]) {
         docId = qDoc.rows[0].id;
         existingDoc = qDoc.rows[0].data ? { ...qDoc.rows[0].data, id: qDoc.rows[0].id } : { id: qDoc.rows[0].id };
         targetSfId = qDoc.rows[0].stored_file_id || existingDoc.storedFileId || `sf-${docId}`;
+        currentDbVersion = Number(qDoc.rows[0].version || existingDoc.version || 1);
       } else if (lookupMode === 'doc_only') {
         targetSfId = `sf-${paramId}`;
       }
@@ -6770,6 +7065,7 @@ async function executeAtomicReplaceFileOrDoc(
         docId = memMatch.id;
         existingDoc = memMatch;
         targetSfId = memMatch.storedFileId || `sf-${memMatch.id}`;
+        currentDbVersion = Number(memMatch.version || 1);
       } else if (lookupMode === 'doc_only') {
         targetSfId = `sf-${paramId}`;
       }
@@ -6785,6 +7081,13 @@ async function executeAtomicReplaceFileOrDoc(
     const finalMime = incoming.mimeType && incoming.mimeType !== 'application/octet-stream'
       ? incoming.mimeType
       : resolvedMeta.rawMime;
+
+    const magicCheck = validateMagicBytesForFileServer(incoming.buffer, resolvedMeta.ext, finalMime);
+    if (!magicCheck.ok) {
+      return res.status(400).json({ saved: false, error: magicCheck.error || "Archivo corrupto o formato inválido" });
+    }
+
+    if (client) await client.query('BEGIN');
 
     const savedBin = await upsertStoredFileBinaryServer(
       targetSfId,
@@ -6820,6 +7123,8 @@ async function executeAtomicReplaceFileOrDoc(
         );
       }
 
+      const nextVersion = Math.max(currentDbVersion + 1, Number(savedBin.version || 1), 1);
+
       updatedDoc = {
         ...(existingDoc || { id: docId }),
         id: docId,
@@ -6831,7 +7136,10 @@ async function executeAtomicReplaceFileOrDoc(
         storedFileId: targetSfId,
         hasRawBinary: true,
         sheetsModifiedAfterRaw: false,
-        ...(Array.isArray(incoming.sheets) ? { sheets: incoming.sheets } : {}),
+        sha256: savedBin.checksum,
+        version: nextVersion,
+        // Nunca heredar sheets viejos ni logotipos previos del archivo reemplazado
+        sheets: Array.isArray(incoming.sheets) ? incoming.sheets : [],
         updatedAt: savedBin.updated_at || monotonicUpdatedAt(existingDoc)
       };
       delete updatedDoc.rawBase64;
@@ -6841,14 +7149,16 @@ async function executeAtomicReplaceFileOrDoc(
         await client.query(`DELETE FROM deleted_ids WHERE id = $1`, [docId]).catch(() => {});
         const masterReplaceBuf = (docTypeLower === 'excel' || docTypeLower === 'csv') ? incoming.buffer : null;
         await client.query(
-          `INSERT INTO uploaded_documents (id, data, stored_file_id, original_xlsx_buffer, updated_at)
-           VALUES ($1, $2::jsonb, $3, $4, CURRENT_TIMESTAMP)
+          `INSERT INTO uploaded_documents (id, data, stored_file_id, original_xlsx_buffer, sha256, version, updated_at)
+           VALUES ($1, $2::jsonb, $3, $4, $5, $6, CURRENT_TIMESTAMP)
            ON CONFLICT (id) DO UPDATE SET
              data = EXCLUDED.data,
              stored_file_id = EXCLUDED.stored_file_id,
-             original_xlsx_buffer = COALESCE(EXCLUDED.original_xlsx_buffer, uploaded_documents.original_xlsx_buffer),
+             original_xlsx_buffer = EXCLUDED.original_xlsx_buffer,
+             sha256 = EXCLUDED.sha256,
+             version = EXCLUDED.version,
              updated_at = CURRENT_TIMESTAMP`,
-          [docId, JSON.stringify(updatedDoc), targetSfId, masterReplaceBuf]
+          [docId, JSON.stringify(updatedDoc), targetSfId, masterReplaceBuf, savedBin.checksum, nextVersion]
         );
       }
       unregisterDeletion(docId);
@@ -6871,6 +7181,8 @@ async function executeAtomicReplaceFileOrDoc(
       status: 'success',
       id: paramId,
       storedFileId: targetSfId,
+      sha256: savedBin.checksum,
+      version: updatedDoc?.version || savedBin.version || 1,
       byte_size: savedBin.byte_size,
       sizeBytes: savedBin.byte_size,
       updated_at: savedBin.updated_at,
@@ -7157,21 +7469,27 @@ const handleUpsertUploadedDocument = async (req: express.Request, res: express.R
           dbJsonDoc.storedFileId = persistedStoredFileId;
           dbJsonDoc.hasRawBinary = true;
         }
+        const shaVal = savedDoc.sha256 || null;
+        const verVal = Number(savedDoc.version || 1);
         const docUpsertQ = await client.query(
-          `INSERT INTO uploaded_documents (id, data, stored_file_id, original_xlsx_buffer, updated_at)
-           VALUES ($1, $2::jsonb, $3, $4, CURRENT_TIMESTAMP)
+          `INSERT INTO uploaded_documents (id, data, stored_file_id, original_xlsx_buffer, sha256, version, updated_at)
+           VALUES ($1, $2::jsonb, $3, $4, $5, $6, CURRENT_TIMESTAMP)
            ON CONFLICT (id) DO UPDATE SET
              data = EXCLUDED.data,
              stored_file_id = COALESCE(EXCLUDED.stored_file_id, uploaded_documents.stored_file_id),
              original_xlsx_buffer = COALESCE(EXCLUDED.original_xlsx_buffer, uploaded_documents.original_xlsx_buffer),
+             sha256 = COALESCE(EXCLUDED.sha256, uploaded_documents.sha256),
+             version = COALESCE(uploaded_documents.version, 1),
              updated_at = CURRENT_TIMESTAMP
-           RETURNING updated_at`,
-          [docId, JSON.stringify(dbJsonDoc), persistedStoredFileId, masterBufferForPg]
+           RETURNING updated_at, sha256, version`,
+          [docId, JSON.stringify(dbJsonDoc), persistedStoredFileId, masterBufferForPg, shaVal, verVal]
         );
         if (docUpsertQ.rows?.[0]?.updated_at) {
           verifiedUpdatedAt = new Date(docUpsertQ.rows[0].updated_at).toISOString();
           savedDoc.updatedAt = verifiedUpdatedAt;
         }
+        if (docUpsertQ.rows?.[0]?.sha256) savedDoc.sha256 = docUpsertQ.rows[0].sha256;
+        if (docUpsertQ.rows?.[0]?.version) savedDoc.version = Number(docUpsertQ.rows[0].version);
         await client.query('COMMIT');
       }
     } catch (txErr: any) {

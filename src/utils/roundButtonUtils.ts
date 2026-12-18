@@ -203,7 +203,7 @@ export function isValidPhotoUrl(url: any): url is string {
     typeof url === 'string' &&
     url.trim().length >= 12 &&
     !url.includes('cached_in_db') &&
-    (url.startsWith('data:image/') || url.startsWith('/api/files/') || url.startsWith('http://') || url.startsWith('https://'))
+    (url.startsWith('data:image/') || url.startsWith('idb-photo://') || url.startsWith('/api/files/') || url.startsWith('http://') || url.startsWith('https://'))
   );
 }
 

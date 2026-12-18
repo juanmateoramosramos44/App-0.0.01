@@ -10,9 +10,10 @@ import {
   Loader2,
   AlertCircle,
   FileText,
-  Upload
+  Upload,
+  Download
 } from 'lucide-react';
-import { getCachedDocumentBinary, loadDocumentBinaryDetailed } from '../../utils/documentBinaryCache';
+import { computeDocVersionKey, getCachedDocumentBinary, loadDocumentBinaryDetailed } from '../../utils/documentBinaryCache';
 
 // Local bundled Vite worker (zero external CDNs)
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -21,6 +22,8 @@ interface PdfCanvasViewerProps {
   docId?: string;
   storedFileId?: string;
   updatedAt?: string;
+  sha256?: string;
+  version?: number;
   rawBase64?: string;
   viewUrl?: string;
   fileName: string;
@@ -37,6 +40,8 @@ interface PdfPageCanvasProps {
   onBecameVisible?: (pageNum: number) => void;
   registerPageEl: (pageNum: number, el: HTMLDivElement | null) => void;
 }
+
+const MAX_CANVAS_PIXELS = 16_000_000;
 
 const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
   ({ pdfDoc, pageNumber, totalPages, zoomScale, fitWidthPx, onBecameVisible, registerPageEl }) => {
@@ -101,22 +106,27 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
           if (cancelled) return;
 
           const baseViewport = page.getViewport({ scale: 1 });
-          const targetContainerWidth = Math.max(260, fitWidthPx - 32);
-          const autoFitScale = targetContainerWidth / baseViewport.width;
+          const safeFitWidth = fitWidthPx > 120 ? fitWidthPx : 820;
+          const targetContainerWidth = Math.max(260, safeFitWidth - 32);
+          const autoFitScale = targetContainerWidth / Math.max(1, baseViewport.width);
           const effectiveScale = Math.max(0.35, Math.min(4, autoFitScale * zoomScale));
           const viewport = page.getViewport({ scale: effectiveScale });
-          const outputScale = Math.max(1, Math.min(window.devicePixelRatio || 1, 3));
+
+          const rawOutputScale = Math.max(1, Math.min(window.devicePixelRatio || 1, 2));
+          const cssPixelArea = Math.max(1, viewport.width * viewport.height);
+          const maxScaleForGpu = Math.sqrt(MAX_CANVAS_PIXELS / cssPixelArea);
+          const outputScale = Math.max(0.5, Math.min(rawOutputScale, maxScaleForGpu));
+
+          const cssW = Math.max(1, Math.floor(viewport.width));
+          const cssH = Math.max(1, Math.floor(viewport.height));
 
           if (!cancelled) {
-            setPageDims({
-              width: Math.floor(viewport.width),
-              height: Math.floor(viewport.height)
-            });
+            setPageDims({ width: cssW, height: cssH });
           }
 
           const canvas = canvasRef.current;
           if (!canvas || cancelled) return;
-          const ctx = canvas.getContext('2d');
+          const ctx = canvas.getContext('2d', { alpha: false });
           if (!ctx) return;
 
           if (renderTaskRef.current) {
@@ -126,10 +136,15 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
             renderTaskRef.current = null;
           }
 
-          canvas.width = Math.floor(viewport.width * outputScale);
-          canvas.height = Math.floor(viewport.height * outputScale);
-          canvas.style.width = `${Math.floor(viewport.width)}px`;
-          canvas.style.height = `${Math.floor(viewport.height)}px`;
+          canvas.width = Math.max(1, Math.floor(viewport.width * outputScale));
+          canvas.height = Math.max(1, Math.floor(viewport.height * outputScale));
+          canvas.style.width = `${cssW}px`;
+          canvas.style.height = `${cssH}px`;
+
+          ctx.save();
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.restore();
 
           const transform = outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : undefined;
           const renderTask = page.render({
@@ -176,7 +191,7 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
             Página {pageNumber}
           </div>
         )}
-        <canvas ref={canvasRef} className="block max-w-full h-auto" />
+        <canvas ref={canvasRef} className="block max-w-full h-auto bg-white" />
         <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded bg-slate-900/70 text-white text-[10px] font-bold tabular-nums pointer-events-none">
           Pág. {pageNumber}
         </span>
@@ -189,6 +204,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   docId,
   storedFileId,
   updatedAt,
+  sha256,
+  version,
   rawBase64,
   viewUrl,
   fileName,
@@ -198,9 +215,11 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const pageElementsRef = useRef<Map<number, HTMLDivElement>>(new Map());
   const replaceInputRef = useRef<HTMLInputElement | null>(null);
-  const hasSyncCache = Boolean(getCachedDocumentBinary(docId, updatedAt) || rawBase64);
+  const docVersionKey = computeDocVersionKey({ sha256, version, updatedAt });
+  const hasSyncCache = Boolean(getCachedDocumentBinary(docId, docVersionKey) || rawBase64);
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
   const [numPages, setNumPages] = useState<number>(0);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [zoomScale, setZoomScale] = useState<number>(1);
@@ -223,7 +242,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     if (!el) return;
     const updateWidth = () => {
       const w = el.clientWidth;
-      if (w > 0) setContainerWidth(w);
+      if (w > 120) setContainerWidth(w);
     };
     updateWidth();
     if (typeof ResizeObserver !== 'undefined') {
@@ -239,12 +258,14 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     let cancelled = false;
     let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
     let loadedProxy: pdfjsLib.PDFDocumentProxy | null = null;
+    let createdBlobUrl: string | null = null;
 
-    const cachedImmediate = getCachedDocumentBinary(docId, updatedAt);
+    const cachedImmediate = getCachedDocumentBinary(docId, docVersionKey);
     setIsLoading(!cachedImmediate && !rawBase64);
     setLoadError(null);
     setIsMissingInServer(false);
     setPdfDoc(null);
+    setPdfBlobUrl(null);
     setNumPages(0);
     setCurrentPage(1);
 
@@ -259,6 +280,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             mimeType: 'application/pdf',
             rawBase64,
             updatedAt,
+            sha256,
+            version,
             viewUrl
           });
           if (cancelled) return;
@@ -284,10 +307,19 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
           return;
         }
 
+        try {
+          createdBlobUrl = URL.createObjectURL(new Blob([bufferToRender], { type: 'application/pdf' }));
+          if (!cancelled) setPdfBlobUrl(createdBlobUrl);
+        } catch {}
+
         // Pass a fresh slice so pdf.js worker transfer never detaches the cached Map ArrayBuffer
         const workerCopy = new Uint8Array(bufferToRender.slice(0));
         loadingTask = pdfjsLib.getDocument({
           data: workerCopy,
+          cMapUrl: '/pdfjs/cmaps/',
+          cMapPacked: true,
+          standardFontDataUrl: '/pdfjs/standard_fonts/',
+          useSystemFonts: true,
           disableAutoFetch: false,
           disableStream: false
         });
@@ -317,6 +349,11 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
 
     return () => {
       cancelled = true;
+      if (createdBlobUrl) {
+        try {
+          URL.revokeObjectURL(createdBlobUrl);
+        } catch {}
+      }
       if (loadedProxy) {
         try {
           void loadedProxy.cleanup();
@@ -328,7 +365,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         } catch {}
       }
     };
-  }, [docId, storedFileId, updatedAt, rawBase64, viewUrl, fileName]);
+  }, [docId, storedFileId, docVersionKey, updatedAt, sha256, version, rawBase64, viewUrl, fileName]);
 
   const scrollToPage = useCallback((targetPage: number) => {
     const clamped = Math.max(1, Math.min(numPages || 1, targetPage));
@@ -338,6 +375,17 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   }, [numPages]);
+
+  const handleDownloadPdf = useCallback(() => {
+    if (!pdfBlobUrl) return;
+    const a = document.createElement('a');
+    a.href = pdfBlobUrl;
+    a.download = fileName || 'documento.pdf';
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  }, [pdfBlobUrl, fileName]);
 
   const handleZoomOut = () => setZoomScale((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))));
   const handleZoomIn = () => setZoomScale((z) => Math.min(2.8, Number((z + 0.15).toFixed(2))));
@@ -407,6 +455,17 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             <Maximize className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Ajustar</span>
           </button>
+          {pdfBlobUrl && (
+            <button
+              type="button"
+              onClick={handleDownloadPdf}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-semibold text-white cursor-pointer"
+              title="Descargar PDF"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Descargar PDF</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -429,41 +488,53 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               <span>{fileName}</span>
             </p>
             <p className="text-xs font-semibold text-rose-700">{loadError}</p>
-            {isMissingInServer && onReplaceMissingFile && (
-              <div className="pt-1">
-                <input
-                  ref={replaceInputRef}
-                  type="file"
-                  accept="application/pdf,.pdf"
-                  className="hidden"
-                  onChange={async (e) => {
-                    const f = e.target.files?.[0];
-                    e.target.value = '';
-                    if (!f) return;
-                    setIsReplacing(true);
-                    try {
-                      await onReplaceMissingFile(f);
-                    } finally {
-                      setIsReplacing(false);
-                    }
-                  }}
-                />
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              {pdfBlobUrl && (
                 <button
                   type="button"
-                  disabled={isReplacing}
-                  onClick={() => replaceInputRef.current?.click()}
-                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold shadow-sm cursor-pointer transition-colors"
+                  onClick={handleDownloadPdf}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold shadow-sm cursor-pointer transition-colors"
                 >
-                  {isReplacing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
-                  <span>{isReplacing ? 'Subiendo reemplazo...' : 'Reemplazar archivo'}</span>
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Descargar PDF original</span>
                 </button>
-              </div>
-            )}
+              )}
+              {isMissingInServer && onReplaceMissingFile && (
+                <div>
+                  <input
+                    ref={replaceInputRef}
+                    type="file"
+                    accept="application/pdf,.pdf"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!f) return;
+                      setIsReplacing(true);
+                      try {
+                        await onReplaceMissingFile(f);
+                      } finally {
+                        setIsReplacing(false);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={isReplacing}
+                    onClick={() => replaceInputRef.current?.click()}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold shadow-sm cursor-pointer transition-colors"
+                  >
+                    {isReplacing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                    <span>{isReplacing ? 'Subiendo reemplazo...' : 'Reemplazar archivo'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         ) : pdfDoc ? (
           Array.from({ length: numPages }, (_, idx) => idx + 1).map((pageNum) => (
             <PdfPageCanvas
-              key={pageNum}
+              key={`${docVersionKey || '0'}-p${pageNum}`}
               pdfDoc={pdfDoc}
               pageNumber={pageNum}
               totalPages={numPages}

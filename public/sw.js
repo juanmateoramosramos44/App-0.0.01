@@ -1,7 +1,7 @@
 // public/sw.js
 // Service Worker para instalación PWA en Teléfono y Computador, soporte Offline y Notificaciones Push
 
-const CACHE_NAME = 'wake-maintenance-pwa-v10';
+const CACHE_NAME = 'wake-maintenance-pwa-v11';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -23,7 +23,13 @@ self.addEventListener('install', (event) => {
       );
     })
   );
-  self.skipWaiting();
+  // No ejecutar skipWaiting() automático durante rondas activas; solo bajo solicitud explícita
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
@@ -36,7 +42,7 @@ self.addEventListener('activate', (event) => {
           }
         })
       );
-    }).then(() => self.clients.claim())
+    })
   );
 });
 
@@ -243,9 +249,105 @@ function writeIdbPendingRounds(list) {
   });
 }
 
+function openOfflineRoundsDbSw() {
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open('ManteProRoundsOfflineDB', 1);
+      req.onupgradeneeded = (e) => {
+        try {
+          const db = e.target.result;
+          if (!db.objectStoreNames.contains('round_drafts')) {
+            const drafts = db.createObjectStore('round_drafts', { keyPath: 'id' });
+            drafts.createIndex('sync_status', 'sync_status', { unique: false });
+            drafts.createIndex('updated_at', 'updated_at', { unique: false });
+          }
+          if (!db.objectStoreNames.contains('pending_photos')) {
+            const photos = db.createObjectStore('pending_photos', { keyPath: 'client_photo_id' });
+            photos.createIndex('round_id', 'round_id', { unique: false });
+            photos.createIndex('sync_status', 'sync_status', { unique: false });
+          }
+        } catch (err) {}
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch (e) {
+      resolve(null);
+    }
+  });
+}
+
+async function flushManteProOfflineBinaryQueueSw() {
+  const db = await openOfflineRoundsDbSw();
+  if (!db) return;
+
+  try {
+    const drafts = await new Promise((resolve) => {
+      const tx = db.transaction('round_drafts', 'readonly');
+      const r = tx.objectStore('round_drafts').getAll();
+      r.onsuccess = () => resolve(Array.isArray(r.result) ? r.result : []);
+      r.onerror = () => resolve([]);
+    });
+
+    for (const draft of drafts) {
+      if (!draft || !draft.round || !draft.round.id) continue;
+      if (draft.sync_status !== 'pending_completion' && draft.sync_status !== 'error') continue;
+      try {
+        const res = await fetch('/api/rounds/atomic', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...draft.round, clientMutationId: draft.client_mutation_id })
+        });
+        if (res.ok) {
+          await new Promise((resolve) => {
+            const tx = db.transaction('round_drafts', 'readwrite');
+            tx.objectStore('round_drafts').delete(draft.id);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+          });
+        }
+      } catch (e) {}
+    }
+
+    const photos = await new Promise((resolve) => {
+      const tx = db.transaction('pending_photos', 'readonly');
+      const r = tx.objectStore('pending_photos').getAll();
+      r.onsuccess = () => resolve(Array.isArray(r.result) ? r.result : []);
+      r.onerror = () => resolve([]);
+    });
+
+    for (const p of photos) {
+      if (!p || !p.client_photo_id || !p.round_id || !p.blob || p.sync_status === 'synced') continue;
+      try {
+        const fd = new FormData();
+        const ext = p.mime_type && p.mime_type.includes('webp') ? 'webp' : 'jpg';
+        fd.append('file', p.blob, `${p.client_photo_id}.${ext}`);
+        fd.append('client_photo_id', p.client_photo_id);
+        fd.append('source_type', p.source_type || 'checkpoint');
+        if (p.point_id) fd.append('checkpoint_id', p.point_id);
+        if (p.field_index !== undefined && p.field_index !== null) fd.append('field_index', String(p.field_index));
+
+        const res = await fetch(`/api/rounds/${encodeURIComponent(p.round_id)}/photos/upload`, {
+          method: 'POST',
+          body: fd
+        });
+        if (res.ok) {
+          await new Promise((resolve) => {
+            const tx = db.transaction('pending_photos', 'readwrite');
+            tx.objectStore('pending_photos').delete(p.client_photo_id);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+          });
+        }
+      } catch (e) {}
+    }
+  } catch (e) {}
+}
+
 self.addEventListener('sync', (event) => {
   if (event.tag === 'sync-pending-rounds') {
     event.waitUntil((async () => {
+      await flushManteProOfflineBinaryQueueSw();
+
       const pending = await readIdbPendingRounds();
       const remaining = [];
       for (const round of pending) {

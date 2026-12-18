@@ -163,6 +163,8 @@ export interface DailyRound {
   completedAt?: string;
   photosDeferred?: boolean;
   photoCount?: number;
+  clientMutationId?: string;
+  preserveServerPhotos?: boolean;
 }
 
 export interface HotelInfo {
@@ -327,6 +329,8 @@ export interface UploadedDocument {
   hasRawBinary?: boolean;
   isDeferredPayload?: boolean;
   sheetsModifiedAfterRaw?: boolean;
+  sha256?: string;
+  version?: number;
   notes?: string;
   title?: string;
   category?: string;

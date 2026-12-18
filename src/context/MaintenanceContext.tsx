@@ -128,6 +128,21 @@ import { getLocalDateTimeString, getLocalDateString, getHotelCurrentDateIso, get
 import { performStateAudit, StateAuditResult, CANONICAL_INCIDENT_MAP, correctionsToAuditLogEntries, getInitialAuditLogs } from '../utils/stateAudit';
 import { AuditLogEntry } from '../types';
 import { safeSetItem, safeGetItem, idbSet, idbGet, idbRemove } from '../utils/safeStorage';
+import {
+  isIdbPhotoRef,
+  makeIdbPhotoRef,
+  extractIdbPhotoId,
+  saveRoundDraftRecord,
+  getRoundDraftRecord,
+  getAllPendingRoundDrafts,
+  deleteRoundDraftRecord,
+  getPendingPhotosForRound,
+  markPendingPhotoStatus,
+  deletePendingRoundPhoto,
+  getTotalPendingOfflineCount,
+  revokeCachedPhotoBlobUrl,
+  revokeRoundPhotoBlobUrls
+} from '../utils/roundsOfflineDb';
 
 export const normalizeSectionId = (sec: string): string => {
   if (!sec) return '';
@@ -294,6 +309,8 @@ interface MaintenanceContextType {
   dbSyncStatus: 'idle' | 'saving' | 'saved' | 'error';
   isInitialSyncDone: boolean;
   hasNewAppVersion: boolean;
+  pendingSyncCount: number;
+  syncPendingRoundPhotos: (roundId?: string) => Promise<void>;
   reloadAppForUpdate: () => void;
   isIncidentModalOpen: boolean;
   setIsIncidentModalOpen: (open: boolean) => void;
@@ -1919,7 +1936,7 @@ const mergeRoundLists = (
   const map = new Map<string, DailyRound>();
 
   const isPhotoValid = (url?: string | null): boolean => 
-    Boolean(url && typeof url === 'string' && !url.includes('cached_in_db') && (url.startsWith('data:image/') || url.startsWith('/api/files/') || url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/assets/') || url.startsWith('blob:')));
+    Boolean(url && typeof url === 'string' && !url.includes('cached_in_db') && (url.startsWith('data:image/') || url.startsWith('idb-photo://') || url.startsWith('/api/files/') || url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/assets/') || url.startsWith('blob:')));
 
   const mergeCheckpointsWithPhotos = (
     primary: RoundCheckpoint[],
@@ -3047,11 +3064,29 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   };
 
   const reloadAppForUpdate = () => {
+    if (activeRoundRef.current) {
+      notify('Tienes una ronda en curso. La actualización se aplicará automáticamente al cerrarla.');
+      return;
+    }
     try {
       localStorage.setItem('hotel_maint_applied_version', String(initialAppVersionCodeRef.current || 4));
     } catch {}
     setHasNewAppVersion(false);
-    triggerInstantAppUpdate('Actualización manual iniciada por el usuario');
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.getRegistration().then(reg => {
+        if (reg?.waiting) {
+          reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+          navigator.serviceWorker.addEventListener('controllerchange', () => {
+            window.location.reload();
+          }, { once: true });
+          setTimeout(() => window.location.reload(), 600);
+        } else {
+          window.location.reload();
+        }
+      }).catch(() => window.location.reload());
+    } else {
+      window.location.reload();
+    }
   };
 
   const [isIncidentModalOpen, setIsIncidentModalOpen] = useState<boolean>(false);
@@ -3133,6 +3168,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const [activeRound, setActiveRound] = useState<DailyRound | null>(() => getValidLocalActiveRound());
 
   const [rounds, setRounds] = useState<DailyRound[]>(() => (activeRound ? [activeRound] : []));
+  const [pendingSyncCount, setPendingSyncCount] = useState<number>(0);
 
   const completedRoundIdsRef = useRef<Set<string>>(new Set());
   const completingAtomicRoundIdsRef = useRef<Set<string>>(new Set());
@@ -3590,15 +3626,378 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     } catch (e) {}
   }, []);
 
+  const refreshPendingSyncCount = useCallback(async () => {
+    try {
+      const counts = await getTotalPendingOfflineCount();
+      setPendingSyncCount(counts.drafts + counts.photos);
+    } catch {}
+  }, []);
+
+  const stripIdbPhotoRefsForJsonPayload = useCallback((round: DailyRound): any => {
+    if (!round || typeof round !== 'object') return round;
+    const filterList = (list?: any[]): string[] | undefined => {
+      if (!Array.isArray(list)) return undefined;
+      const kept = list.filter((u) => typeof u === 'string' && !isIdbPhotoRef(u));
+      return kept.length > 0 ? kept : undefined;
+    };
+    const pickSingle = (u?: any, keptList?: string[]): string | undefined => {
+      if (typeof u === 'string' && !isIdbPhotoRef(u)) return u;
+      return keptList && keptList.length > 0 ? keptList[keptList.length - 1] : undefined;
+    };
+
+    const nextCheckpoints = Array.isArray(round.checkpoints)
+      ? round.checkpoints.map((chk) => {
+          if (!chk) return chk;
+          const keptChkPhotos = filterList(chk.photos);
+          const nextFields = Array.isArray(chk.measurementFields)
+            ? chk.measurementFields.map((f) => {
+                if (!f) return f;
+                const keptF = filterList(f.photos);
+                return {
+                  ...f,
+                  photos: keptF,
+                  photoUrl: pickSingle(f.photoUrl, keptF)
+                };
+              })
+            : chk.measurementFields;
+          return {
+            ...chk,
+            photos: keptChkPhotos,
+            photoUrl: pickSingle(chk.photoUrl, keptChkPhotos),
+            measurementFields: nextFields
+          };
+        })
+      : round.checkpoints;
+
+    let nextMr = round.meterReadings;
+    if (nextMr && typeof nextMr === 'object') {
+      const mr: any = { ...nextMr };
+      const wList = filterList(mr.waterMeterPhotos);
+      mr.waterMeterPhotos = wList;
+      mr.waterMeterPhotoUrl = pickSingle(mr.waterMeterPhotoUrl, wList);
+
+      const eList = filterList(mr.electricMeterPhotos);
+      mr.electricMeterPhotos = eList;
+      mr.electricMeterPhotoUrl = pickSingle(mr.electricMeterPhotoUrl, eList);
+
+      const gList = filterList(mr.gasMeterPhotos);
+      mr.gasMeterPhotos = gList;
+      mr.gasMeterPhotoUrl = pickSingle(mr.gasMeterPhotoUrl, gList);
+
+      if (mr.customMeters && typeof mr.customMeters === 'object') {
+        const nextCustom: Record<string, any> = {};
+        for (const k of Object.keys(mr.customMeters)) {
+          const cm = mr.customMeters[k];
+          if (!cm) {
+            nextCustom[k] = cm;
+            continue;
+          }
+          const cmList = filterList(cm.photos);
+          nextCustom[k] = {
+            ...cm,
+            photos: cmList,
+            photoUrl: pickSingle(cm.photoUrl, cmList)
+          };
+        }
+        mr.customMeters = nextCustom;
+      }
+      nextMr = mr;
+    }
+
+    const nextAnomalies = Array.isArray(round.anomalies)
+      ? round.anomalies.map((a) => {
+          if (!a) return a;
+          const aList = filterList(a.photos);
+          return {
+            ...a,
+            photos: aList,
+            photoUrl: pickSingle(a.photoUrl, aList)
+          };
+        })
+      : round.anomalies;
+
+    const rootList = filterList(round.photos);
+
+    return {
+      ...round,
+      preserveServerPhotos: true,
+      checkpoints: nextCheckpoints,
+      meterReadings: nextMr,
+      anomalies: nextAnomalies,
+      photos: rootList
+    };
+  }, []);
+
+  const replaceIdbPhotoInRoundObject = useCallback(
+    (round: DailyRound, clientPhotoId: string, remoteUrl: string): DailyRound => {
+      if (!round || !clientPhotoId || !remoteUrl) return round;
+      const targetRef = makeIdbPhotoRef(clientPhotoId);
+      let touched = false;
+
+      const swapList = (list?: any[], cidMap?: Record<string, string>) => {
+        if (!Array.isArray(list)) return { list, cidMap };
+        let localChanged = false;
+        const nextList = list.map((u) => {
+          if (u === targetRef || extractIdbPhotoId(u) === clientPhotoId) {
+            localChanged = true;
+            touched = true;
+            return remoteUrl;
+          }
+          return u;
+        });
+        const nextCidMap = cidMap ? { ...cidMap } : {};
+        if (nextCidMap[targetRef]) {
+          delete nextCidMap[targetRef];
+          nextCidMap[remoteUrl] = clientPhotoId;
+          localChanged = true;
+        }
+        if (localChanged) {
+          const merged = mergePhotosWithClientIds([{ photos: nextList, photoClientIds: nextCidMap }]);
+          return { list: merged.photos, cidMap: merged.photoClientIds };
+        }
+        return { list, cidMap };
+      };
+
+      const swapSingle = (val?: string | null): string | undefined => {
+        if (!val) return undefined;
+        if (val === targetRef || extractIdbPhotoId(val) === clientPhotoId) {
+          touched = true;
+          return remoteUrl;
+        }
+        return val;
+      };
+
+      const nextCheckpoints = Array.isArray(round.checkpoints)
+        ? round.checkpoints.map((chk) => {
+            if (!chk) return chk;
+            const cSwapped = swapList(chk.photos, chk.photoClientIds);
+            const cSingle = swapSingle(chk.photoUrl);
+            const nextFields = Array.isArray(chk.measurementFields)
+              ? chk.measurementFields.map((f) => {
+                  if (!f) return f;
+                  const fSwapped = swapList(f.photos, f.photoClientIds);
+                  const fSingle = swapSingle(f.photoUrl);
+                  return {
+                    ...f,
+                    photoUrl: fSingle || (fSwapped.list && fSwapped.list[fSwapped.list.length - 1]) || undefined,
+                    photos: fSwapped.list && fSwapped.list.length > 0 ? fSwapped.list : undefined,
+                    photoClientIds: fSwapped.cidMap
+                  };
+                })
+              : chk.measurementFields;
+            return {
+              ...chk,
+              photoUrl: cSingle || (cSwapped.list && cSwapped.list[cSwapped.list.length - 1]) || undefined,
+              photos: cSwapped.list && cSwapped.list.length > 0 ? cSwapped.list : undefined,
+              photoClientIds: cSwapped.cidMap,
+              measurementFields: nextFields
+            };
+          })
+        : round.checkpoints;
+
+      let nextMr = round.meterReadings;
+      if (nextMr && typeof nextMr === 'object') {
+        const mr: any = { ...nextMr };
+        const w = swapList(mr.waterMeterPhotos, mr.waterPhotoClientIds);
+        mr.waterMeterPhotos = w.list;
+        mr.waterMeterPhotoUrl = swapSingle(mr.waterMeterPhotoUrl) || (w.list && w.list[w.list.length - 1]) || undefined;
+        mr.waterPhotoClientIds = w.cidMap;
+
+        const e = swapList(mr.electricMeterPhotos, mr.electricPhotoClientIds);
+        mr.electricMeterPhotos = e.list;
+        mr.electricMeterPhotoUrl = swapSingle(mr.electricMeterPhotoUrl) || (e.list && e.list[e.list.length - 1]) || undefined;
+        mr.electricPhotoClientIds = e.cidMap;
+
+        const g = swapList(mr.gasMeterPhotos, mr.gasPhotoClientIds);
+        mr.gasMeterPhotos = g.list;
+        mr.gasMeterPhotoUrl = swapSingle(mr.gasMeterPhotoUrl) || (g.list && g.list[g.list.length - 1]) || undefined;
+        mr.gasPhotoClientIds = g.cidMap;
+
+        if (mr.customMeters && typeof mr.customMeters === 'object') {
+          const nextCustom: Record<string, any> = {};
+          for (const k of Object.keys(mr.customMeters)) {
+            const cm = mr.customMeters[k];
+            if (!cm) {
+              nextCustom[k] = cm;
+              continue;
+            }
+            const cmS = swapList(cm.photos, cm.photoClientIds);
+            nextCustom[k] = {
+              ...cm,
+              photoUrl: swapSingle(cm.photoUrl) || (cmS.list && cmS.list[cmS.list.length - 1]) || undefined,
+              photos: cmS.list,
+              photoClientIds: cmS.cidMap
+            };
+          }
+          mr.customMeters = nextCustom;
+        }
+        nextMr = mr;
+      }
+
+      const nextAnomalies = Array.isArray(round.anomalies)
+        ? round.anomalies.map((a) => {
+            if (!a) return a;
+            const aS = swapList(a.photos, a.photoClientIds);
+            return {
+              ...a,
+              photoUrl: swapSingle(a.photoUrl) || (aS.list && aS.list[aS.list.length - 1]) || undefined,
+              photos: aS.list,
+              photoClientIds: aS.cidMap
+            };
+          })
+        : round.anomalies;
+
+      const rootS = swapList(round.photos, round.photoClientIds);
+      if (!touched) return round;
+
+      return {
+        ...round,
+        checkpoints: nextCheckpoints,
+        meterReadings: nextMr,
+        anomalies: nextAnomalies,
+        photos: rootS.list,
+        photoClientIds: rootS.cidMap
+      };
+    },
+    []
+  );
+
+  const photoUploadInFlightRef = useRef<Set<string>>(new Set());
+  const syncPendingRoundPhotos = useCallback(async (targetRoundId?: string) => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      await refreshPendingSyncCount();
+      return;
+    }
+    try {
+      const pending = await getPendingPhotosForRound(targetRoundId);
+      const deletedIds = getDeletedRoundIds();
+      const eligible = pending.filter((p) => {
+        if (!p || !p.client_photo_id || !p.round_id || p.round_id === 'pending-round') return false;
+        if (deletedIds.has(p.round_id) || isRecentlyLocallyDeleted(p.round_id)) {
+          void deletePendingRoundPhoto(p.client_photo_id);
+          return false;
+        }
+        return !photoUploadInFlightRef.current.has(p.client_photo_id);
+      });
+
+      if (eligible.length === 0) {
+        await refreshPendingSyncCount();
+        return;
+      }
+
+      const effectiveType = (typeof navigator !== 'undefined' && (navigator as any).connection?.effectiveType) || '';
+      const concurrency = (effectiveType === 'slow-2g' || effectiveType === '2g' || effectiveType === '3g') ? 1 : 2;
+
+      for (let i = 0; i < eligible.length; i += concurrency) {
+        const batch = eligible.slice(i, i + concurrency);
+        await Promise.all(
+          batch.map(async (photo) => {
+            photoUploadInFlightRef.current.add(photo.client_photo_id);
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 20000);
+            try {
+              const ext = photo.mime_type?.includes('webp') ? 'webp' : 'jpg';
+              const form = new FormData();
+              form.append('file', photo.blob, `${photo.client_photo_id}.${ext}`);
+              form.append('client_photo_id', photo.client_photo_id);
+              form.append('source_type', photo.source_type || 'checkpoint');
+              if (photo.point_id) form.append('checkpoint_id', photo.point_id);
+              if (photo.field_index !== undefined && photo.field_index !== null) {
+                form.append('field_index', String(photo.field_index));
+              }
+
+              const res = await fetch(`/api/rounds/${encodeURIComponent(photo.round_id)}/photos/upload`, {
+                method: 'POST',
+                headers: {
+                  'X-Client-Id': clientSessionId.current
+                },
+                body: form,
+                signal: controller.signal
+              });
+              clearTimeout(timeoutId);
+
+              if (res.status === 410) {
+                await deletePendingRoundPhoto(photo.client_photo_id);
+                return;
+              }
+              if (!res.ok) {
+                await markPendingPhotoStatus(photo.client_photo_id, 'error', undefined, `HTTP ${res.status}`);
+                return;
+              }
+              const payload = await res.json().catch(() => null);
+              const remoteUrl = payload?.photoUrl || payload?.url;
+              if (payload?.success && typeof remoteUrl === 'string' && remoteUrl.length > 0) {
+                await markPendingPhotoStatus(photo.client_photo_id, 'synced', remoteUrl);
+
+                if (activeRoundRef.current && activeRoundRef.current.id === photo.round_id) {
+                  const patchedActive = replaceIdbPhotoInRoundObject(activeRoundRef.current, photo.client_photo_id, remoteUrl);
+                  if (patchedActive !== activeRoundRef.current) {
+                    activeRoundRef.current = patchedActive;
+                    setActiveRound(patchedActive);
+                    try {
+                      const lite = stripIdbPhotoRefsForJsonPayload(patchedActive);
+                      safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(lite));
+                      idbSet(STORAGE_KEYS.ACTIVE_ROUND, patchedActive).catch(() => {});
+                      void saveRoundDraftRecord({
+                        id: patchedActive.id,
+                        updated_at: patchedActive.lastUpdated || new Date().toISOString(),
+                        client_mutation_id: patchedActive.clientMutationId || generateClientPhotoId(),
+                        sync_status: patchedActive.status === 'completada' ? 'pending_completion' : 'draft',
+                        round: patchedActive
+                      });
+                    } catch {}
+                  }
+                }
+
+                const existingRounds = roundsRef.current || [];
+                let anyRoundPatched = false;
+                const patchedRounds = existingRounds.map((r) => {
+                  if (!r || r.id !== photo.round_id) return r;
+                  const nextR = replaceIdbPhotoInRoundObject(r, photo.client_photo_id, remoteUrl);
+                  if (nextR !== r) anyRoundPatched = true;
+                  return nextR;
+                });
+                if (anyRoundPatched) {
+                  roundsRef.current = patchedRounds;
+                  setRounds(patchedRounds);
+                  safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(patchedRounds));
+                  idbSet(STORAGE_KEYS.ROUNDS, patchedRounds).catch(() => {});
+                }
+
+                setTimeout(() => {
+                  revokeCachedPhotoBlobUrl(photo.client_photo_id);
+                }, 2500);
+              }
+            } catch (err: any) {
+              clearTimeout(timeoutId);
+              await markPendingPhotoStatus(photo.client_photo_id, 'pending', undefined, err?.message || 'network');
+            } finally {
+              photoUploadInFlightRef.current.delete(photo.client_photo_id);
+            }
+          })
+        );
+      }
+    } catch {} finally {
+      await refreshPendingSyncCount();
+    }
+  }, [refreshPendingSyncCount, replaceIdbPhotoInRoundObject]);
+
   const flushPendingOfflineRounds = useCallback(async () => {
     try {
       const deletedIds = getDeletedRoundIds();
       const existingStr = localStorage.getItem(STORAGE_KEYS.PENDING_OFFLINE_ROUNDS);
       const lsList: DailyRound[] = existingStr ? JSON.parse(existingStr) : [];
-      const idbListRaw = await idbGet<DailyRound[]>(STORAGE_KEYS.PENDING_OFFLINE_ROUNDS).catch(() => []);
+      const [idbListRaw, offlineDrafts] = await Promise.all([
+        idbGet<DailyRound[]>(STORAGE_KEYS.PENDING_OFFLINE_ROUNDS).catch(() => []),
+        getAllPendingRoundDrafts().catch(() => [])
+      ]);
       const idbList: DailyRound[] = Array.isArray(idbListRaw) ? idbListRaw : [];
+      const draftRounds = offlineDrafts
+        .filter((d) => d && d.round && d.round.id && d.sync_status !== 'synced')
+        .map((d) => d.round as DailyRound);
+
       const mergedQueueMap = new Map<string, DailyRound>();
-      for (const item of [...idbList, ...(Array.isArray(lsList) ? lsList : [])]) {
+      for (const item of [...idbList, ...(Array.isArray(lsList) ? lsList : []), ...draftRounds]) {
         if (item && item.id && !deletedIds.has(item.id)) {
           mergedQueueMap.set(item.id, item);
         }
@@ -3617,15 +4016,22 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         list.push(activeRoundRef.current);
       }
 
-      if (list.length === 0) return;
+      if (list.length === 0) {
+        await syncPendingRoundPhotos();
+        return;
+      }
 
       for (const round of list) {
         if (!round || !round.id || getDeletedRoundIds().has(round.id) || isRecentlyLocallyDeleted(round.id)) {
-          if (round?.id) removePendingOfflineRound(round.id);
+          if (round?.id) {
+            removePendingOfflineRound(round.id);
+            void deleteRoundDraftRecord(round.id);
+          }
           continue;
         }
         if (round.status === 'en_progreso' && completedRoundIdsRef.current.has(round.id)) {
           removePendingOfflineRound(round.id);
+          void deleteRoundDraftRecord(round.id);
           continue;
         }
         if (
@@ -3637,9 +4043,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
         try {
           const isCompletedRound = round.status === 'completada' || Boolean(round.completedAt && round.technicianSignature);
+          const strippedRound = stripIdbPhotoRefsForJsonPayload(round);
           const preparedRound = isCompletedRound
-            ? await compressRoundPhotos(round, { maxDimension: 800, quality: 0.65, maxBytes: 120 * 1024 })
-            : round;
+            ? await compressRoundPhotos(strippedRound, { maxDimension: 800, quality: 0.65, maxBytes: 120 * 1024 })
+            : strippedRound;
 
           const targetEndpoint = isCompletedRound ? '/api/rounds/atomic' : '/api/rounds';
           const res = await fetchWithTimeout(targetEndpoint, {
@@ -3664,6 +4071,9 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             }
             if (okConfirmed) {
               removePendingOfflineRound(round.id);
+              if (isCompletedRound) {
+                void deleteRoundDraftRecord(round.id);
+              }
               markRoundSynced(round.id);
               setIsCloudSynced(true);
               if (serverRound) {
@@ -3677,11 +4087,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           } else if (res.status === 410) {
             markDeletedRoundId(round.id);
             removePendingOfflineRound(round.id);
+            void deleteRoundDraftRecord(round.id);
           }
         } catch (e) {}
       }
+
+      await syncPendingRoundPhotos();
     } catch (e) {}
-  }, [removePendingOfflineRound]);
+  }, [removePendingOfflineRound, stripIdbPhotoRefsForJsonPayload, syncPendingRoundPhotos]);
 
   useEffect(() => {
     (window as any).__hotelFlushPendingRounds = flushPendingOfflineRounds;
@@ -5597,6 +6010,32 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           activeRoundRef.current = idbActive;
           setActiveRound(idbActive);
         }
+      } else {
+        void getAllPendingRoundDrafts().then(drafts => {
+          if (activeRoundRef.current || !Array.isArray(drafts) || drafts.length === 0) return;
+          const deletedIds = getDeletedRoundIds();
+          const currUser = currentUserRef.current;
+          const sorted = drafts
+            .filter(d => d?.round?.id && !deletedIds.has(d.round.id))
+            .sort((a, b) => new Date(b.updated_at || 0).getTime() - new Date(a.updated_at || 0).getTime());
+          const latestDraft = sorted.find(d => {
+            const r = d.round as DailyRound;
+            if (!r || r.status !== 'en_progreso' || r.completedAt) return false;
+            const belongsToOtherUser = Boolean(
+              currUser?.id &&
+              r.userId &&
+              r.userId !== currUser.id &&
+              normalizeStr(r.technicianName) !== normalizeStr(currUser.displayName || currUser.name)
+            );
+            return !belongsToOtherUser;
+          });
+          if (latestDraft?.round && !activeRoundRef.current) {
+            const reconciled = reconcileActiveRoundWithTemplate(latestDraft.round, roundTemplateRef.current || roundTemplate);
+            activeRoundRef.current = reconciled;
+            setActiveRound(reconciled);
+            safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(stripIdbPhotoRefsForJsonPayload(reconciled)));
+          }
+        }).catch(() => {});
       }
     }).catch(() => {});
 
@@ -6407,6 +6846,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       if (document.visibilityState === 'visible') {
         performBackgroundSync();
         flushPendingOfflineRounds();
+        void syncPendingRoundPhotos();
         fetch(`/api/version?_t=${Date.now()}`, { cache: 'no-store' })
           .then(r => r.json())
           .then(v => {
@@ -6421,6 +6861,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     window.addEventListener('focus', onVisibilityOrFocus);
     window.addEventListener('pageshow', onVisibilityOrFocus);
     window.addEventListener('online', onVisibilityOrFocus);
+    void refreshPendingSyncCount();
+    void syncPendingRoundPhotos();
 
     // 3. Server-Sent Events (SSE) stream for ultra-fast instant sync across all screens (<30ms) with auto-reconnect
     let sseSource: EventSource | null = null;
@@ -6509,6 +6951,27 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
               localStorage.removeItem(STORAGE_KEYS.ACTIVE_ROUND);
               localStorage.removeItem('active_round_draft_backup');
               idbRemove(STORAGE_KEYS.ACTIVE_ROUND).catch(() => {});
+            }
+          } else if (payload && payload.type === 'round_photo_synced' && payload.roundId && payload.clientPhotoId && payload.photoUrl) {
+            const { roundId: pRoundId, clientPhotoId: pCid, photoUrl: pRemoteUrl } = payload;
+            if (activeRoundRef.current && activeRoundRef.current.id === pRoundId) {
+              const patchedActive = replaceIdbPhotoInRoundObject(activeRoundRef.current, pCid, pRemoteUrl);
+              if (patchedActive !== activeRoundRef.current) {
+                activeRoundRef.current = patchedActive;
+                setActiveRound(patchedActive);
+              }
+            }
+            const currRounds = roundsRef.current || [];
+            let touched = false;
+            const nextRounds = currRounds.map((r) => {
+              if (!r || r.id !== pRoundId) return r;
+              const nr = replaceIdbPhotoInRoundObject(r, pCid, pRemoteUrl);
+              if (nr !== r) touched = true;
+              return nr;
+            });
+            if (touched) {
+              roundsRef.current = nextRounds;
+              setRounds(nextRounds);
             }
           } else if (payload && payload.type === 'round_deleted' && payload.roundId) {
             const delId = payload.roundId;
@@ -6791,12 +7254,19 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             if (existingDoc) {
               const tExisting = new Date(existingDoc.updatedAt || existingDoc.uploadDate || 0).getTime() || 0;
               const tIncoming = new Date(docItem.updatedAt || docItem.uploadDate || 0).getTime() || 0;
-              if (tIncoming > 0 && tExisting > tIncoming) return;
+              const existingVer = Number(existingDoc.version || 0);
+              const incomingVer = Number(docItem.version || 0);
+              const isNewerVersion = incomingVer > existingVer || (docItem.sha256 && docItem.sha256 !== existingDoc.sha256);
+              if (!isNewerVersion && tIncoming > 0 && tExisting > tIncoming) return;
             }
             const mergedDocItem: UploadedDocument = {
               ...docItem,
-              rawBase64: docItem.rawBase64 || existingDoc?.rawBase64,
-              masterRawBase64: docItem.masterRawBase64 || existingDoc?.masterRawBase64 || existingDoc?.rawBase64,
+              rawBase64: docItem.sha256 && existingDoc?.sha256 && docItem.sha256 !== existingDoc.sha256
+                ? docItem.rawBase64
+                : (docItem.rawBase64 || existingDoc?.rawBase64),
+              masterRawBase64: docItem.sha256 && existingDoc?.sha256 && docItem.sha256 !== existingDoc.sha256
+                ? docItem.masterRawBase64
+                : (docItem.masterRawBase64 || existingDoc?.masterRawBase64 || existingDoc?.rawBase64),
               isDeferredPayload: docItem.isDeferredPayload ?? false
             };
             const prevDocsList = uploadedDocumentsRef.current || [];
@@ -8486,7 +8956,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
     try {
       const actor = currentUserRef.current || currentUser;
-      const res = await fetch('/api/meter-readings', {
+      const res = await fetchWithTimeout('/api/meter-readings', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -8494,7 +8964,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           ...(actor?.id ? { 'X-User-Id': actor.id } : {})
         },
         body: JSON.stringify(newRecord)
-      });
+      }, 12000);
       if (!res.ok) throw new Error('Meter reading POST failed');
     } catch {
       hasPendingLocalChanges.current = true;
@@ -8572,7 +9042,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
     let savedEntryResult = newEntry;
     try {
-      const res = await fetch('/api/bitacora', {
+      const res = await fetchWithTimeout('/api/bitacora', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -8580,7 +9050,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           ...(actor?.id ? { 'X-User-Id': actor.id } : {})
         },
         body: JSON.stringify(newEntry)
-      });
+      }, 12000);
       if (res.ok) {
         const data = await res.json().catch(() => null);
         if (data?.entry) {
@@ -8645,7 +9115,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     beginDbSave();
     let rejectedByServer = false;
     try {
-      const res = await fetch(`/api/bitacora/${encodeURIComponent(id)}`, {
+      const res = await fetchWithTimeout(`/api/bitacora/${encodeURIComponent(id)}`, {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -8653,7 +9123,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           ...(actor?.id ? { 'X-User-Id': actor.id } : {})
         },
         body: JSON.stringify(updatedEntry)
-      });
+      }, 12000);
       if (res.ok) {
         const resData = await res.json().catch(() => null);
         if (resData?.entry) {
@@ -8964,7 +9434,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     let taskSavedOnServer = false;
     let rejectedByServer = false;
     try {
-      const res = await fetch('/api/tasks', {
+      const res = await fetchWithTimeout('/api/tasks', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -8972,7 +9442,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           ...(currentUser?.id ? { 'X-User-Id': currentUser.id } : {})
         },
         body: JSON.stringify({ ...newTask, _pushMeta: taskPushMeta })
-      });
+      }, 12000);
       taskSavedOnServer = res.ok;
       if (!res.ok && res.status >= 400 && res.status < 500) {
         rejectedByServer = true;
@@ -9042,7 +9512,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       roundsChannel.current?.postMessage({ type: 'task_updated', task: updatedTask });
       beginDbSave();
       try {
-        const res = await fetch(`/api/tasks/${encodeURIComponent(id)}`, {
+        const res = await fetchWithTimeout(`/api/tasks/${encodeURIComponent(id)}`, {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/json',
@@ -9050,7 +9520,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             ...(currentUser?.id ? { 'X-User-Id': currentUser.id } : {})
           },
           body: JSON.stringify({ ...updatedTask, _pushMeta: taskPushMeta })
-        });
+        }, 12000);
         taskSavedOnServer = res.ok;
         if (!res.ok && res.status >= 400 && res.status < 500) {
           rejectedByServer = true;
@@ -9714,10 +10184,21 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         ok = true;
         clearPendingDocRecovery(stampedDoc.id);
         const serverUpdatedAt = resJson?.updated_at || resJson?.document?.updatedAt;
-        if (serverUpdatedAt) {
-          uploadedDocumentsRef.current = (uploadedDocumentsRef.current || []).map(d =>
-            d.id === stampedDoc.id ? { ...d, updatedAt: serverUpdatedAt } : d
+        const serverSha256 = resJson?.sha256 || resJson?.document?.sha256;
+        const serverVersion = resJson?.version ?? resJson?.document?.version;
+        if (serverUpdatedAt || serverSha256 || serverVersion !== undefined) {
+          const synced = (uploadedDocumentsRef.current || []).map(d =>
+            d.id === stampedDoc.id
+              ? {
+                  ...d,
+                  ...(serverUpdatedAt ? { updatedAt: serverUpdatedAt } : {}),
+                  ...(serverSha256 ? { sha256: serverSha256 } : {}),
+                  ...(serverVersion !== undefined ? { version: Number(serverVersion) } : {})
+                }
+              : d
           );
+          uploadedDocumentsRef.current = synced;
+          setUploadedDocuments(synced);
         }
       } else {
         savePendingDocRecovery(payloadDoc);
@@ -10063,14 +10544,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     trackLocalCreation(newUser.id);
 
     // PostgreSQL-first: nunca mutar usuarios localmente si PostgreSQL no confirmó
-    const response = await fetch('/api/users', {
+    const response = await fetchWithTimeout('/api/users', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-Client-Id': clientSessionId.current
       },
       body: JSON.stringify(newUser)
-    });
+    }, 12000);
     const resData = await response.json().catch(() => null);
     if (!response.ok) {
       const errMsg = resData?.error || 'No se pudo crear el usuario en PostgreSQL';
@@ -10127,14 +10608,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     };
 
     // PostgreSQL-first: esperar confirmación real antes de reflejar cambios en UI/sesión
-    const response = await fetch(`/api/users/${id}`, {
+    const response = await fetchWithTimeout(`/api/users/${id}`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
         'X-Client-Id': clientSessionId.current
       },
       body: JSON.stringify(updatedUserFull)
-    });
+    }, 12000);
     const resData = await response.json().catch(() => null);
     if (!response.ok) {
       const errMsg = resData?.error || 'No se pudo actualizar el usuario en PostgreSQL';
@@ -10400,16 +10881,16 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
       if (completedRoundIdsRef.current.has(roundToSync.id)) return;
 
-      const payloadToSend = buildLightweightRoundPayload(roundToSync, true);
+      const payloadToSend = stripIdbPhotoRefsForJsonPayload(buildLightweightRoundPayload(roundToSync, true));
       try {
-        const res = await fetch('/api/rounds', {
+        const res = await fetchWithTimeout('/api/rounds', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             'X-Client-Id': clientSessionId.current
           },
           body: JSON.stringify(payloadToSend)
-        });
+        }, 12000);
         if (res.ok && (!activeRoundRef.current || activeRoundRef.current.id !== roundToSync.id || activeRoundRef.current.lastUpdated === roundToSync.lastUpdated)) {
           markRoundSynced(roundToSync.id);
           removePendingOfflineRound(roundToSync.id);
@@ -10433,10 +10914,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const setRoundsDebounceTimer = useRef<any>(null);
   const queueUpdateRounds = (updatedList: DailyRound[], immediate: boolean) => {
     roundsRef.current = updatedList;
+    if (!immediate) {
+      // Evitar re-renderizar toda la lista/historial en cada tecla mientras el técnico escribe en un punto
+      return;
+    }
     if (setRoundsDebounceTimer.current) clearTimeout(setRoundsDebounceTimer.current);
     setRoundsDebounceTimer.current = setTimeout(() => {
       setRounds(roundsRef.current || updatedList);
-    }, immediate ? 250 : 1200);
+    }, 200);
   };
 
   const activeRoundStorageTimer = useRef<any>(null);
@@ -10450,12 +10935,20 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     activeRoundPendingFlushRef.current = null;
     if (!target) return;
     try {
-      const serialized = JSON.stringify(target);
+      const liteDraft = stripIdbPhotoRefsForJsonPayload(target);
+      const serialized = JSON.stringify(liteDraft);
       safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, serialized);
       safeSetItem('active_round_draft_backup', serialized);
       idbSet(STORAGE_KEYS.ACTIVE_ROUND, target).catch(() => {});
+      void saveRoundDraftRecord({
+        id: target.id,
+        updated_at: target.lastUpdated || new Date().toISOString(),
+        client_mutation_id: (target as any).clientMutationId || generateClientPhotoId(),
+        sync_status: target.status === 'completada' ? 'pending_completion' : 'draft',
+        round: target
+      });
     } catch {}
-  }, []);
+  }, [stripIdbPhotoRefsForJsonPayload]);
 
   const queueSaveActiveRoundStorage = (round: DailyRound, immediate: boolean) => {
     activeRoundPendingFlushRef.current = round;
@@ -10468,7 +10961,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     }
     activeRoundStorageTimer.current = setTimeout(() => {
       flushActiveRoundStorageNow();
-    }, 280);
+    }, 400);
   };
 
   useEffect(() => {
@@ -10945,6 +11438,12 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
   const removeActiveRoundPhoto: MaintenanceContextType['removeActiveRoundPhoto'] = (target) => {
     if (!activeRoundRef.current && !activeRound) return;
+    if (isIdbPhotoRef(target.photoUrl)) {
+      const cid = extractIdbPhotoId(target.photoUrl);
+      if (cid) {
+        void deletePendingRoundPhoto(cid).then(() => refreshPendingSyncCount());
+      }
+    }
     if (target.targetType === 'checkpoint' && target.checkpointId) {
       const chk = (activeRoundRef.current || activeRound)?.checkpoints.find(c => c.id === target.checkpointId);
       updateActiveRoundCheckpoint(
@@ -11404,8 +11903,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     const resolvedClosingTechName = (signature && signature.trim()) ? signature.trim() : currentActive.technicianName;
     const prevRoundTs = new Date(currentActive.reopenedAt || currentActive.lastUpdated || 0).getTime() || 0;
     const closeIso = new Date(Math.max(Date.now(), prevRoundTs + 1)).toISOString();
+    const mutationId = (currentActive as any).clientMutationId || generateClientPhotoId();
     const optimisticCompleted: DailyRound = {
       ...currentActive,
+      clientMutationId: mutationId,
       technicianName: resolvedClosingTechName,
       checkpoints: sanitizedCheckpoints,
       status: 'completada',
@@ -11422,7 +11923,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       compliancePercentage: 100,
       completedAt: closeIso,
       lastUpdated: closeIso
-    };
+    } as DailyRound;
 
     // 2. OPTIMISTIC UI (0ms): Cerrar la ronda al instante en UI, respaldar en IndexedDB + Cola Offline y sincronizar en segundo plano
     markCollectionMutation('rounds');
@@ -11434,6 +11935,13 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     markRoundUnsynced(optimisticCompleted.id);
     queuePendingOfflineRound(optimisticCompleted);
     completingAtomicRoundIdsRef.current.add(optimisticCompleted.id);
+    void saveRoundDraftRecord({
+      id: optimisticCompleted.id,
+      updated_at: closeIso,
+      client_mutation_id: mutationId,
+      sync_status: 'pending_completion',
+      round: optimisticCompleted
+    }).then(() => refreshPendingSyncCount());
 
     const updatedLocalList = mergeRoundLists([optimisticCompleted], roundsRef.current || [], getDeletedRoundIds());
     roundsRef.current = updatedLocalList;
@@ -11493,7 +12001,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
         const removedPhotoKeys = Array.from(removedRoundPhotoKeysRef.current.get(compressedRound.id) || []);
         const atomicBody = JSON.stringify({
-          ...compressedRound,
+          ...stripIdbPhotoRefsForJsonPayload(compressedRound),
+          clientMutationId: mutationId,
           ...(removedPhotoKeys.length > 0 ? { removedPhotoKeys } : {}),
           ...(wasReopened ? { silentReopenUpdate: true } : {})
         });
@@ -11505,6 +12014,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
           if (getDeletedRoundIds().has(compressedRound.id)) {
             removePendingOfflineRound(compressedRound.id);
+            void deleteRoundDraftRecord(compressedRound.id);
             endDbSave(true);
             return;
           }
@@ -11558,6 +12068,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
         removedRoundPhotoKeysRef.current.delete(authoritativeRound.id);
         removePendingOfflineRound(authoritativeRound.id);
+        await deleteRoundDraftRecord(authoritativeRound.id);
         markRoundSynced(authoritativeRound.id);
         endDbSave(true);
 
@@ -11566,6 +12077,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         setRounds(syncedList);
         safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(syncedList));
         idbSet(STORAGE_KEYS.ROUNDS, syncedList).catch(() => {});
+
+        // Subir cualquier foto binaria pendiente en IndexedDB para esta ronda ya creada en PostgreSQL
+        void syncPendingRoundPhotos(authoritativeRound.id);
+        setTimeout(() => revokeRoundPhotoBlobUrls(authoritativeRound.id), 4000);
 
         if (wasReopened) {
           notify('Ronda actualizada');
@@ -11658,7 +12173,13 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         trackLocalDeletion(cancelledId);
         markDeletedRoundId(cancelledId);
         removePendingOfflineRound(cancelledId);
+        revokeRoundPhotoBlobUrls(cancelledId);
+        void deleteRoundDraftRecord(cancelledId);
+        void getPendingPhotosForRound(cancelledId).then(photos => {
+          photos.forEach(p => { void deletePendingRoundPhoto(p.client_photo_id); });
+        });
       });
+      void refreshPendingSyncCount();
 
       const updated = (roundsRef.current || []).filter(r => r && !idsToCancel.has(r.id));
       roundsRef.current = updated;
@@ -11707,6 +12228,12 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     trackLocalDeletion(roundId);
     markDeletedRoundId(roundId);
     removePendingOfflineRound(roundId);
+    revokeRoundPhotoBlobUrls(roundId);
+    void deleteRoundDraftRecord(roundId);
+    void getPendingPhotosForRound(roundId).then(photos => {
+      photos.forEach(p => { void deletePendingRoundPhoto(p.client_photo_id); });
+    });
+    void refreshPendingSyncCount();
 
     const updated = (roundsRef.current || []).filter(r => r.id !== roundId);
     roundsRef.current = updated;
@@ -12276,6 +12803,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         dbSyncStatus,
         isInitialSyncDone,
         hasNewAppVersion,
+        pendingSyncCount,
+        syncPendingRoundPhotos,
         reloadAppForUpdate,
         isIncidentModalOpen,
         setIsIncidentModalOpen,

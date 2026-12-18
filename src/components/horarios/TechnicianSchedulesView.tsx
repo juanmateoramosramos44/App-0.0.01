@@ -1705,7 +1705,7 @@ export const TechnicianSchedulesView: React.FC = () => {
             {activeTechniciansNow.map(tech => (
               <div 
                 key={tech.id} 
-                className="bg-slate-800/80 backdrop-blur border border-slate-700/80 p-3 rounded-xl flex items-center justify-between gap-3 shadow-sm hover:border-indigo-500/50 transition-all"
+                className="bg-slate-800/95 border border-slate-700/80 p-3 rounded-xl flex items-center justify-between gap-3 shadow-sm hover:border-indigo-500/50 transition-all"
               >
                 <div className="flex items-center space-x-3 min-w-0">
                   <div className="w-9 h-9 rounded-full bg-indigo-600 text-white font-bold flex items-center justify-center shrink-0 text-xs shadow-md ring-2 ring-emerald-500/50">

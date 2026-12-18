@@ -2,12 +2,18 @@
 // Service Worker para Notificaciones Push del Sistema Operativo en Segundo Plano
 // Permite recibir alertas instantáneas (rondas, solicitudes, tareas) con la app cerrada o pantalla apagada.
 
-self.addEventListener('install', (event) => {
-  self.skipWaiting();
+self.addEventListener('install', () => {
+  // No interrumpir sesiones o rondas activas con skipWaiting automático
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(Promise.resolve());
 });
 
 // Manejador del evento PUSH (cuando el servidor envía una notificación web push)

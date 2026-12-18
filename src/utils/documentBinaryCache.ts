@@ -5,6 +5,7 @@ export interface CachedDocumentBinary {
   buffer: ArrayBuffer;
   mimeType: string;
   updatedAt?: string;
+  versionKey?: string;
   etag?: string;
 }
 
@@ -16,13 +17,24 @@ export type DocumentBinaryLoadResult =
 const documentBinaryMap = new Map<string, CachedDocumentBinary>();
 const inflightBinaryLoads = new Map<string, Promise<DocumentBinaryLoadResult>>();
 
+export function computeDocVersionKey(
+  doc?: { sha256?: string; version?: number | string; updatedAt?: string } | null
+): string {
+  if (!doc) return '';
+  if (doc.sha256) return String(doc.sha256);
+  if (doc.version !== undefined && doc.version !== null && String(doc.version) !== '') {
+    return `v${doc.version}|${doc.updatedAt || ''}`;
+  }
+  return doc.updatedAt || '';
+}
+
 function copyToFreshArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return copy.buffer;
 }
 
-export function getCachedDocumentBinary(docId?: string, updatedAt?: string): CachedDocumentBinary | null {
+export function getCachedDocumentBinary(docId?: string, versionOrUpdatedAt?: string): CachedDocumentBinary | null {
   if (!docId) return null;
   const entry = documentBinaryMap.get(docId);
   if (!entry) return null;
@@ -30,7 +42,8 @@ export function getCachedDocumentBinary(docId?: string, updatedAt?: string): Cac
     documentBinaryMap.delete(docId);
     return null;
   }
-  if ((updatedAt || '') !== (entry.updatedAt || '')) {
+  const entryKey = entry.versionKey ?? entry.updatedAt ?? '';
+  if ((versionOrUpdatedAt || '') !== entryKey) {
     documentBinaryMap.delete(docId);
     return null;
   }
@@ -41,13 +54,14 @@ export function setCachedDocumentBinary(
   docId: string,
   buffer: ArrayBuffer,
   mimeType: string,
-  updatedAt?: string,
+  versionOrUpdatedAt?: string,
   etag?: string
 ): CachedDocumentBinary {
   const safeEntry: CachedDocumentBinary = {
     buffer: buffer.byteLength > 0 ? buffer.slice(0) : buffer,
     mimeType: mimeType || 'application/octet-stream',
-    updatedAt,
+    updatedAt: versionOrUpdatedAt,
+    versionKey: versionOrUpdatedAt || '',
     ...(etag ? { etag } : {})
   };
   documentBinaryMap.set(docId, safeEntry);
@@ -60,15 +74,16 @@ export function invalidateCachedDocumentBinary(docId?: string): void {
 }
 
 export async function loadDocumentBinaryDetailed(
-  doc: Pick<UploadedDocument, 'id' | 'name' | 'mimeType' | 'rawBase64' | 'masterRawBase64' | 'updatedAt' | 'storedFileId'> & {
+  doc: Pick<UploadedDocument, 'id' | 'name' | 'mimeType' | 'rawBase64' | 'masterRawBase64' | 'updatedAt' | 'storedFileId' | 'sha256' | 'version'> & {
     viewUrl?: string;
   },
   options?: { forceRefresh?: boolean }
 ): Promise<DocumentBinaryLoadResult> {
   const docId = doc.id;
+  const versionKey = computeDocVersionKey(doc);
   const forceRefresh = Boolean(options?.forceRefresh);
   if (!forceRefresh) {
-    const cached = getCachedDocumentBinary(docId, doc.updatedAt);
+    const cached = getCachedDocumentBinary(docId, versionKey);
     if (cached) {
       return { status: 'ok', data: cached };
     }
@@ -80,15 +95,16 @@ export async function loadDocumentBinaryDetailed(
         const buffer = copyToFreshArrayBuffer(bytes);
         const mimeType = doc.mimeType || inferMimeFromFile(doc.name);
         const saved = docId
-          ? setCachedDocumentBinary(docId, buffer, mimeType, doc.updatedAt)
-          : { buffer, mimeType, updatedAt: doc.updatedAt };
+          ? setCachedDocumentBinary(docId, buffer, mimeType, versionKey)
+          : { buffer, mimeType, updatedAt: doc.updatedAt, versionKey };
         return { status: 'ok', data: saved };
       } catch (err) {
         console.error(`[Visor] Error decodificando binario en memoria (${doc.name || docId}):`, err);
       }
     }
-  } else if (docId) {
-    invalidateCachedDocumentBinary(docId);
+  } else {
+    if (docId) invalidateCachedDocumentBinary(docId);
+    if (doc.storedFileId) invalidateCachedDocumentBinary(doc.storedFileId);
   }
 
   const targetId = doc.storedFileId || docId;
@@ -96,7 +112,7 @@ export async function loadDocumentBinaryDetailed(
     return { status: 'missing', statusCode: 404, message: 'Archivo no encontrado en el servidor.' };
   }
 
-  const inflightKey = `${targetId || doc.viewUrl}::${doc.updatedAt || ''}${forceRefresh ? '::force' : ''}`;
+  const inflightKey = `${targetId || doc.viewUrl}::${versionKey}${forceRefresh ? '::force' : ''}`;
   if (!forceRefresh) {
     const existingPromise = inflightBinaryLoads.get(inflightKey);
     if (existingPromise) {
@@ -105,9 +121,18 @@ export async function loadDocumentBinaryDetailed(
   }
 
   const fetchPromise = (async (): Promise<DocumentBinaryLoadResult> => {
-    const cacheBust = forceRefresh ? String(Date.now()) : (doc.updatedAt || '');
-    const versionSuffix = cacheBust ? `?v=${encodeURIComponent(cacheBust)}` : '';
-    const targetUrl = doc.viewUrl || `/api/files/${encodeURIComponent(targetId)}/view${versionSuffix}`;
+    let targetUrl = doc.viewUrl || `/api/files/${encodeURIComponent(targetId)}/view`;
+    const params: string[] = [];
+    if (versionKey && !targetUrl.includes('v=')) {
+      params.push(`v=${encodeURIComponent(versionKey)}`);
+    }
+    if (forceRefresh) {
+      params.push(`nocache=${Date.now()}`);
+    }
+    if (params.length > 0) {
+      targetUrl += `${targetUrl.includes('?') ? '&' : '?'}${params.join('&')}`;
+    }
+
     const controller = new AbortController();
     const timeoutId = setTimeout(() => {
       try { controller.abort(); } catch {}
@@ -115,7 +140,7 @@ export async function loadDocumentBinaryDetailed(
 
     try {
       const res = await fetch(targetUrl, {
-        cache: forceRefresh ? 'reload' : 'default',
+        cache: forceRefresh ? 'reload' : 'no-store',
         signal: controller.signal
       });
       if (!res.ok) {
@@ -145,9 +170,9 @@ export async function loadDocumentBinaryDetailed(
       const etag = res.headers.get('ETag') || undefined;
       const mimeType = headerMime || doc.mimeType || inferMimeFromFile(doc.name);
       if (docId) {
-        return { status: 'ok', data: setCachedDocumentBinary(docId, buffer, mimeType, doc.updatedAt, etag) };
+        return { status: 'ok', data: setCachedDocumentBinary(docId, buffer, mimeType, versionKey, etag) };
       }
-      return { status: 'ok', data: { buffer, mimeType, updatedAt: doc.updatedAt, etag } };
+      return { status: 'ok', data: { buffer, mimeType, updatedAt: doc.updatedAt, versionKey, etag } };
     } catch (err: any) {
       const cause = err?.name === 'AbortError' ? 'Tiempo de espera agotado (timeout)' : (err?.message || String(err));
       console.error(`[Visor] Error de red cargando "${doc.name || docId}" (${targetUrl}):`, cause);
@@ -163,7 +188,7 @@ export async function loadDocumentBinaryDetailed(
 }
 
 export async function loadDocumentBinary(
-  doc: Pick<UploadedDocument, 'id' | 'name' | 'mimeType' | 'rawBase64' | 'masterRawBase64' | 'updatedAt' | 'storedFileId'> & {
+  doc: Pick<UploadedDocument, 'id' | 'name' | 'mimeType' | 'rawBase64' | 'masterRawBase64' | 'updatedAt' | 'storedFileId' | 'sha256' | 'version'> & {
     viewUrl?: string;
   },
   options?: { forceRefresh?: boolean }

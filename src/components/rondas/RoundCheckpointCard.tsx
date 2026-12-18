@@ -25,6 +25,7 @@ import {
   isCheckpointMissingPhoto
 } from '../../utils/roundButtonUtils';
 import { mergePhotosWithClientIds } from '../../utils/imageCompression';
+import { useResolvedRoundPhotoUrl } from '../../utils/useResolvedRoundPhotoUrl';
 
 const getStablePhotoKey = (url: string, prefix: string): string => {
   if (!url) return prefix;
@@ -35,15 +36,21 @@ const MemoRoundPhotoImg = React.memo<{
   src: string;
   alt: string;
   className?: string;
-}>(({ src, alt, className }) => (
-  <img
-    src={src}
-    alt={alt}
-    loading="eager"
-    decoding="async"
-    className={className}
-  />
-));
+}>(({ src, alt, className }) => {
+  const resolvedSrc = useResolvedRoundPhotoUrl(src);
+  if (!resolvedSrc) {
+    return <div className={className ? `${className} bg-slate-200` : 'w-full h-full bg-slate-200'} />;
+  }
+  return (
+    <img
+      src={resolvedSrc}
+      alt={alt}
+      loading="eager"
+      decoding="async"
+      className={className}
+    />
+  );
+});
 
 export interface ScannerOpenRequest {
   targetType: 'generalWater' | 'generalElectric' | 'generalGas' | 'customMeter' | 'checkpoint' | 'field';

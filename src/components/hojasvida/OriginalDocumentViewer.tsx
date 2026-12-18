@@ -67,6 +67,7 @@ import {
   inferMimeFromFile
 } from '../../utils/excelEngine';
 import {
+  computeDocVersionKey,
   getCachedDocumentBinary,
   setCachedDocumentBinary,
   loadDocumentBinary,
@@ -465,6 +466,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     key: string;
     sheets: UploadedDocumentSheet[];
   } | null>(null);
+  const [reparsingCacheKey, setReparsingCacheKey] = useState<string>('');
   const [docxHtml, setDocxHtml] = useState<string>('');
   const [docxRenderedOk, setDocxRenderedOk] = useState<boolean>(false);
   const docxBodyRef = useRef<HTMLDivElement>(null);
@@ -889,13 +891,14 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
 
     if (isSwitchingDoc) {
       setSheetZoom(1);
-      if (storeDoc.rawBase64 && storeDoc.id && !getCachedDocumentBinary(storeDoc.id, storeDoc.updatedAt)) {
+      const storeVersionKey = computeDocVersionKey(storeDoc);
+      if (storeDoc.rawBase64 && storeDoc.id && !getCachedDocumentBinary(storeDoc.id, storeVersionKey)) {
         try {
           setCachedDocumentBinary(
             storeDoc.id,
             base64ToArrayBufferSafe(storeDoc.rawBase64),
             storeDoc.mimeType || inferMimeFromFile(storeDoc.name),
-            storeDoc.updatedAt
+            storeVersionKey
           );
         } catch {}
       }
@@ -943,41 +946,49 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     [currentDoc]
   );
 
+  const currentDocVersionKey = useMemo(
+    () => computeDocVersionKey(currentDoc),
+    [currentDoc?.sha256, currentDoc?.version, currentDoc?.updatedAt]
+  );
+
   const currentSpreadsheetCacheKey = useMemo(() => {
     if (!currentDoc?.id || currentVisualType !== 'spreadsheet') return '';
-    return `${currentDoc.id}|${currentDoc.updatedAt || ''}|${currentDoc.sizeBytes || 0}`;
-  }, [currentDoc?.id, currentDoc?.updatedAt, currentDoc?.sizeBytes, currentVisualType]);
+    return `${currentDoc.id}|${currentDocVersionKey}|${currentDoc.sizeBytes || 0}`;
+  }, [currentDoc?.id, currentDocVersionKey, currentDoc?.sizeBytes, currentVisualType]);
 
-  // Re-parsear silenciosamente en memoria el binario original de PostgreSQL al abrir un Excel para aplicar mejoras de fechas y logos sin mutar la BD ni parpadear
+  // Re-parsear silenciosamente en memoria el binario original de PostgreSQL al abrir un Excel para aplicar mejoras de fechas y cero logos fantasma sin mutar la BD
   useEffect(() => {
     if (
       !isViewerModalOpen ||
       !currentDoc?.id ||
       currentVisualType !== 'spreadsheet' ||
-      currentDoc.isDeferredPayload ||
-      currentDoc.sheetsModifiedAfterRaw
+      currentDoc.isDeferredPayload
     ) {
       setReparsedSheetsState(null);
+      setReparsingCacheKey('');
       return;
     }
     const cacheKey = currentSpreadsheetCacheKey;
     if (!cacheKey) {
       setReparsedSheetsState(null);
+      setReparsingCacheKey('');
       return;
     }
 
     const cachedReparse = reparsedSheetsCacheRef.current.get(cacheKey);
     if (cachedReparse) {
       setReparsedSheetsState((prev) => (prev?.key === cacheKey ? prev : { key: cacheKey, sheets: cachedReparse }));
+      setReparsingCacheKey('');
       return;
     }
 
     setReparsedSheetsState((prev) => (prev && prev.key !== cacheKey ? null : prev));
+    setReparsingCacheKey(cacheKey);
 
     let cancelled = false;
     void (async () => {
       try {
-        const versionSuffix = currentDoc.updatedAt ? `?v=${encodeURIComponent(currentDoc.updatedAt)}` : '';
+        const versionSuffix = currentDocVersionKey ? `?v=${encodeURIComponent(currentDocVersionKey)}` : '';
         const loadRes = await loadDocumentBinaryDetailed({
           ...currentDoc,
           viewUrl: `/api/uploaded-documents/${encodeURIComponent(currentDoc.id)}/download${versionSuffix}`
@@ -994,6 +1005,10 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         setReparsedSheetsState({ key: cacheKey, sheets: freshSheets });
       } catch (err) {
         console.warn('[Visor Excel] No se pudo re-parsear binario en memoria (usando snapshot guardado):', err);
+      } finally {
+        if (!cancelled) {
+          setReparsingCacheKey((prev) => (prev === cacheKey ? '' : prev));
+        }
       }
     })();
 
@@ -1004,6 +1019,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     isViewerModalOpen,
     currentDoc,
     currentVisualType,
+    currentDocVersionKey,
     currentSpreadsheetCacheKey
   ]);
 
@@ -1289,11 +1305,11 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     }
 
     setMissingBinaryError(null);
-    const syncCached = getCachedDocumentBinary(currentDoc.id, currentDoc.updatedAt);
+    const syncCached = getCachedDocumentBinary(currentDoc.id, currentDocVersionKey);
     if (syncCached) {
       const mime = syncCached.mimeType || currentDoc.mimeType || inferMimeFromFile(currentDoc.name);
       createdUrl = URL.createObjectURL(new Blob([syncCached.buffer], { type: mime }));
-      setMediaPreviewState({ docId: currentDoc.id, updatedAt: currentDoc.updatedAt, url: createdUrl });
+      setMediaPreviewState({ docId: currentDoc.id, updatedAt: currentDocVersionKey, url: createdUrl });
       return () => {
         if (createdUrl) URL.revokeObjectURL(createdUrl);
       };
@@ -1315,7 +1331,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       const mime = loadRes.data.mimeType || currentDoc.mimeType || inferMimeFromFile(currentDoc.name);
       createdUrl = URL.createObjectURL(new Blob([loadRes.data.buffer], { type: mime }));
       if (!cancelled) {
-        setMediaPreviewState({ docId: currentDoc.id, updatedAt: currentDoc.updatedAt, url: createdUrl });
+        setMediaPreviewState({ docId: currentDoc.id, updatedAt: currentDocVersionKey, url: createdUrl });
       } else {
         URL.revokeObjectURL(createdUrl);
         createdUrl = null;
@@ -1328,22 +1344,22 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         URL.revokeObjectURL(createdUrl);
       }
     };
-  }, [currentDoc?.id, currentDoc?.storedFileId, currentDoc?.updatedAt, currentDoc?.rawBase64, currentDoc?.name, currentDoc?.mimeType, currentVisualType]);
+  }, [currentDoc?.id, currentDoc?.storedFileId, currentDocVersionKey, currentDoc?.rawBase64, currentDoc?.name, currentDoc?.mimeType, currentVisualType]);
 
   const previewBlobUrl =
     currentDoc &&
     mediaPreviewState &&
     mediaPreviewState.docId === currentDoc.id &&
-    mediaPreviewState.updatedAt === currentDoc.updatedAt
+    mediaPreviewState.updatedAt === currentDocVersionKey
       ? mediaPreviewState.url
       : null;
 
   const inlineDocumentViewUrl = useMemo(() => {
     if (!currentDoc?.id) return null;
     const targetId = currentDoc.storedFileId || currentDoc.id;
-    const versionSuffix = currentDoc.updatedAt ? `?v=${encodeURIComponent(currentDoc.updatedAt)}` : '';
+    const versionSuffix = currentDocVersionKey ? `?v=${encodeURIComponent(currentDocVersionKey)}` : '';
     return `/api/files/${encodeURIComponent(targetId)}/view${versionSuffix}`;
-  }, [currentDoc?.id, currentDoc?.storedFileId, currentDoc?.updatedAt]);
+  }, [currentDoc?.id, currentDoc?.storedFileId, currentDocVersionKey]);
 
   const handleReplaceMissingBinary = useCallback(async (file: File) => {
     if (!currentDoc?.id || !file) return;
@@ -1373,10 +1389,14 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         invalidateCachedDocumentBinary(currentDoc.storedFileId);
       }
 
+      const nextSha256 = payload.sha256 || payload.document?.sha256;
+      const nextVersion = payload.version ?? payload.document?.version;
       const updatedDoc: UploadedDocument = {
         ...currentDoc,
         ...payload.document,
         storedFileId: payload.storedFileId || payload.document.storedFileId,
+        ...(nextSha256 ? { sha256: nextSha256 } : {}),
+        ...(nextVersion !== undefined ? { version: Number(nextVersion) } : {}),
         rawBase64: undefined,
         masterRawBase64: undefined,
         hasRawBinary: true,
@@ -1452,17 +1472,25 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         }
       }
 
+      const updatedAtIso = payload.updated_at || payload.document?.updatedAt || new Date().toISOString();
+      const nextSha256 = payload.sha256 || payload.document?.sha256;
+      const nextVersion = payload.version ?? payload.document?.version;
+      const nextVersionKey = computeDocVersionKey({
+        sha256: nextSha256,
+        version: nextVersion,
+        updatedAt: updatedAtIso
+      });
+
       try {
         const rawBuf = await file.arrayBuffer();
         setCachedDocumentBinary(
           targetDoc.id,
           rawBuf,
           fileMime,
-          payload.updated_at || new Date().toISOString()
+          nextVersionKey
         );
       } catch {}
 
-      const updatedAtIso = payload.updated_at || payload.document?.updatedAt || new Date().toISOString();
       const updatedDoc: UploadedDocument = {
         ...targetDoc,
         name: file.name,
@@ -1474,6 +1502,8 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         hasRawBinary: true,
         isDeferredPayload: false,
         sheetsModifiedAfterRaw: false,
+        ...(nextSha256 ? { sha256: nextSha256 } : {}),
+        ...(nextVersion !== undefined ? { version: Number(nextVersion) } : {}),
         sheets: parsedReplacement.sheets,
         totalRows: parsedReplacement.totalRows,
         totalColumns: parsedReplacement.totalColumns,
@@ -1483,10 +1513,13 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         updatedAt: updatedAtIso
       };
 
-      const nextCacheKey = `${updatedDoc.id}|${updatedDoc.updatedAt || ''}|${updatedDoc.sizeBytes || 0}`;
+      const nextCacheKey = `${updatedDoc.id}|${nextVersionKey}|${updatedDoc.sizeBytes || 0}`;
+      setReparsingCacheKey('');
       if (Array.isArray(updatedDoc.sheets) && updatedDoc.sheets.length > 0) {
         reparsedSheetsCacheRef.current.set(nextCacheKey, updatedDoc.sheets);
         setReparsedSheetsState({ key: nextCacheKey, sheets: updatedDoc.sheets });
+      } else {
+        setReparsedSheetsState(null);
       }
 
       if (latestDocRef.current?.id === targetDoc.id) {
@@ -1545,7 +1578,13 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         const loaded = await loadDocumentBinary(currentDoc);
         if (!loaded) return;
         pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
-        const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(loaded.buffer.slice(0)) });
+        const loadingTask = pdfjsLib.getDocument({
+          data: new Uint8Array(loaded.buffer.slice(0)),
+          cMapUrl: '/pdfjs/cmaps/',
+          cMapPacked: true,
+          standardFontDataUrl: '/pdfjs/standard_fonts/',
+          useSystemFonts: true
+        });
         const pdfDoc = await loadingTask.promise;
         const pages: string[] = [];
         for (let p = 1; p <= pdfDoc.numPages; p++) {
@@ -3377,8 +3416,9 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
             {/* Interactive Renderer by File Type (100% Inside the App, Zero Forced Downloads) */}
             {currentVisualType === 'spreadsheet' ? (
               <ReadOnlyExcelViewer
-                key={`${currentDoc.id}__${currentDoc.updatedAt || '0'}__${currentDoc.sizeBytes || 0}`}
+                key={`${currentDoc.id}__${currentDocVersionKey || '0'}__${currentDoc.sizeBytes || 0}`}
                 docId={currentDoc.id}
+                docVersionKey={currentDocVersionKey}
                 docName={currentDoc.name}
                 sheets={effectiveSpreadsheetSheets}
                 zoom={sheetZoom}
@@ -3386,14 +3426,18 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                 isLoading={
                   isHydratingDoc ||
                   Boolean(currentDoc.isDeferredPayload) ||
-                  Boolean(currentDoc.sheets?.some((s) => Boolean(s?.isDeferred)))
+                  Boolean(currentDoc.sheets?.some((s) => Boolean(s?.isDeferred))) ||
+                  (reparsingCacheKey !== '' && reparsingCacheKey === currentSpreadsheetCacheKey)
                 }
               />
             ) : currentVisualType === 'pdf' ? (
               <PdfCanvasViewer
+                key={`${currentDoc.id}__${currentDocVersionKey || '0'}__${currentDoc.sizeBytes || 0}`}
                 docId={currentDoc.id}
                 storedFileId={currentDoc.storedFileId}
                 updatedAt={currentDoc.updatedAt}
+                sha256={currentDoc.sha256}
+                version={currentDoc.version}
                 rawBase64={currentDoc.rawBase64}
                 viewUrl={inlineDocumentViewUrl || undefined}
                 fileName={currentDoc.name}

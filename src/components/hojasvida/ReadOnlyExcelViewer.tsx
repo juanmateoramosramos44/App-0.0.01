@@ -5,11 +5,13 @@ import {
   excelSerialToUtcDate,
   formatNumberWithExcelNumFmt,
   formatUtcDateWithNumFmt,
-  isExcelDateNumFmt
+  isExcelDateNumFmt,
+  isTimeOnlyNumFmt
 } from '../../utils/excelEngine';
 
 interface ReadOnlyExcelViewerProps {
   docId: string;
+  docVersionKey?: string;
   docName: string;
   sheets: UploadedDocumentSheet[];
   zoom: number;
@@ -42,6 +44,7 @@ const sumAxisPx = (coordFloat: number, sizes: number[], fallbackPx: number): num
 
 export const ReadOnlyExcelViewer: React.FC<ReadOnlyExcelViewerProps> = ({
   docId,
+  docVersionKey,
   docName,
   sheets,
   zoom,
@@ -60,7 +63,7 @@ export const ReadOnlyExcelViewer: React.FC<ReadOnlyExcelViewerProps> = ({
       scrollContainerRef.current.scrollTop = 0;
       scrollContainerRef.current.scrollLeft = 0;
     }
-  }, [docId]);
+  }, [docId, docVersionKey]);
 
   const safeSheetIdx = sheets.length > 0 ? Math.min(activeSheetIdx, sheets.length - 1) : 0;
   const activeSheet = sheets[safeSheetIdx] || null;
@@ -415,7 +418,7 @@ export const ReadOnlyExcelViewer: React.FC<ReadOnlyExcelViewerProps> = ({
                           const numFmtDisp =
                             typeof rawVal === 'number' && st?.numFmt
                               ? isExcelDateNumFmt(st.numFmt)
-                                ? rawVal >= 1 && rawVal < 2958466
+                                ? (rawVal > 0 || (rawVal === 0 && isTimeOnlyNumFmt(st.numFmt))) && rawVal < 2958466
                                   ? formatUtcDateWithNumFmt(excelSerialToUtcDate(rawVal), st.numFmt)
                                   : ''
                                 : formatNumberWithExcelNumFmt(rawVal, st.numFmt)

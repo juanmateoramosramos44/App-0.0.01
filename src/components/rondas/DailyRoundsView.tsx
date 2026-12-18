@@ -78,7 +78,7 @@ import {
   isCheckpointMissingPhoto
 } from '../../utils/roundButtonUtils';
 import {
-  compressImageFile,
+  compressImageToBlob,
   mergeUniquePhotos,
   mergePhotosWithClientIds,
   generateClientPhotoId,
@@ -86,6 +86,14 @@ import {
   DEFAULT_CAPTURE_QUALITY,
   DEFAULT_MAX_PHOTO_BYTES
 } from '../../utils/imageCompression';
+import {
+  savePendingRoundPhoto,
+  deletePendingRoundPhoto,
+  makeIdbPhotoRef,
+  extractIdbPhotoId,
+  isIdbPhotoRef
+} from '../../utils/roundsOfflineDb';
+import { useResolvedRoundPhotoUrl } from '../../utils/useResolvedRoundPhotoUrl';
 import { useDeviceDetection } from '../../hooks/useDeviceDetection';
 import { RoundShareModal } from './RoundShareModal';
 import { SmartMeterScannerModal, MeterScanResult } from './SmartMeterScannerModal';
@@ -123,16 +131,56 @@ const StableRoundPhotoImg = React.memo<{
   alt: string;
   className?: string;
   onClick?: () => void;
-}>(({ src, alt, className, onClick }) => (
-  <img
-    src={src}
-    alt={alt}
-    loading="eager"
-    decoding="async"
-    className={className}
-    onClick={onClick}
-  />
-));
+}>(({ src, alt, className, onClick }) => {
+  const resolvedSrc = useResolvedRoundPhotoUrl(src);
+  return (
+    <img
+      src={resolvedSrc}
+      alt={alt}
+      loading="eager"
+      decoding="async"
+      className={className}
+      onClick={onClick}
+    />
+  );
+});
+
+const ResolvedPhotoLightboxContent: React.FC<{
+  photoUrl: string;
+  title: string;
+  onClose: () => void;
+}> = ({ photoUrl, title, onClose }) => {
+  const resolvedSrc = useResolvedRoundPhotoUrl(photoUrl);
+  return (
+    <>
+      <div className="p-4 bg-slate-950 flex items-center justify-center flex-1 overflow-hidden min-h-[260px] sm:min-h-[360px]">
+        <img
+          src={resolvedSrc}
+          alt={title || 'Foto de evidencia'}
+          className="max-h-[68vh] w-auto max-w-full object-contain rounded-xl shadow-xl border border-slate-800"
+        />
+      </div>
+      <div className="px-5 py-3 bg-slate-100 border-t border-slate-200 flex items-center justify-between gap-2">
+        <a
+          href={resolvedSrc}
+          download="evidencia_fotografica_ronda.jpg"
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-slate-200 border border-slate-300 rounded-xl text-slate-800 text-xs font-bold transition-colors cursor-pointer shadow-2xs"
+          title="Descargar foto en tu dispositivo"
+        >
+          <FileDown className="w-4 h-4 text-blue-600" />
+          <span>Descargar Foto</span>
+        </a>
+        <button
+          type="button"
+          onClick={onClose}
+          className="px-5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer shadow-xs"
+        >
+          Cerrar Visor
+        </button>
+      </div>
+    </>
+  );
+};
 
 const STANDARD_MEASUREMENT_UNITS = [
   { value: '°C', label: '°C (Grados Celsius - Frío/Calor)', color: 'blue' },
@@ -193,7 +241,9 @@ export const DailyRoundsView: React.FC = () => {
     canEditSettings,
     canStartRounds,
     notify,
-    isInitialSyncDone
+    isInitialSyncDone,
+    pendingSyncCount,
+    syncPendingRoundPhotos
   } = useMaintenance();
 
   const strictIsAdmin = useMemo(
@@ -682,7 +732,7 @@ export const DailyRoundsView: React.FC = () => {
   const isValidPhoto = useCallback((url?: string | null): boolean => {
     if (!url || typeof url !== 'string') return false;
     if (url.includes('cached_in_db')) return false;
-    return url.startsWith('data:image/') || url.startsWith('/api/files/') || url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/assets/') || url.startsWith('blob:');
+    return url.startsWith('data:image/') || url.startsWith('idb-photo://') || url.startsWith('/api/files/') || url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/assets/') || url.startsWith('blob:');
   }, []);
 
   const openPhotoPreview = useCallback((url?: string | null, title?: string) => {
@@ -828,7 +878,7 @@ export const DailyRoundsView: React.FC = () => {
     const incomingClientIds: Record<string, string> = { ...(result.photoClientIds || {}) };
     rawCaptured.forEach((p) => {
       if (p && !incomingClientIds[p]) {
-        incomingClientIds[p] = generateClientPhotoId();
+        incomingClientIds[p] = extractIdbPhotoId(p) || generateClientPhotoId();
       }
     });
     const capturedMerged = mergePhotosWithClientIds([
@@ -837,6 +887,34 @@ export const DailyRoundsView: React.FC = () => {
     const capturedPhotos = capturedMerged.photos;
     const capturedIds = capturedMerged.photoClientIds;
     const latestPhoto = capturedPhotos[capturedPhotos.length - 1] || result.photoUrl;
+
+    if (activeRound?.id && result.photoBlobs) {
+      const pointId = scannerConfig.checkpointId || scannerConfig.customMeterId || scannerConfig.targetType;
+      const sourceType = scannerConfig.targetType;
+      const fieldIdx = scannerConfig.fieldIndex;
+      const entries = Object.entries(result.photoBlobs);
+      if (entries.length > 0) {
+        Promise.all(
+          entries.map(([refUrl, meta]) => {
+            const cid = capturedIds[refUrl] || extractIdbPhotoId(refUrl) || generateClientPhotoId();
+            return savePendingRoundPhoto({
+              client_photo_id: cid,
+              round_id: activeRound.id,
+              point_id: pointId,
+              ...(fieldIdx !== undefined ? { field_index: fieldIdx } : {}),
+              source_type: sourceType,
+              mime_type: meta.mimeType,
+              size_bytes: meta.sizeBytes,
+              created_at: new Date().toISOString(),
+              sync_status: 'pending',
+              blob: meta.blob
+            });
+          })
+        ).then(() => {
+          void syncPendingRoundPhotos(activeRound.id);
+        }).catch(() => {});
+      }
+    }
 
     if (scannerConfig.targetType === 'generalWater') {
       const mergedWater = mergePhotosWithClientIds([
@@ -1046,32 +1124,46 @@ export const DailyRoundsView: React.FC = () => {
     const files = e.target.files ? Array.from(e.target.files) : [];
     if (files.length === 0) return;
 
-    const compressedList: string[] = [];
+    const compressedRefs: string[] = [];
     const newClientIds: Record<string, string> = {};
+    const roundIdForPhoto = activeRound?.id || 'pending-round';
     for (const file of files) {
       try {
-        const compressed = await compressImageFile(file, {
+        const compressed = await compressImageToBlob(file, {
           maxDimension: DEFAULT_CAPTURE_MAX_DIM,
           quality: DEFAULT_CAPTURE_QUALITY,
           maxBytes: DEFAULT_MAX_PHOTO_BYTES
         });
         if (compressed) {
-          compressedList.push(compressed);
-          newClientIds[compressed] = generateClientPhotoId();
+          const cid = generateClientPhotoId();
+          const refUrl = makeIdbPhotoRef(cid);
+          await savePendingRoundPhoto({
+            client_photo_id: cid,
+            round_id: roundIdForPhoto,
+            point_id: 'anomaly',
+            source_type: 'anomaly',
+            mime_type: compressed.mimeType,
+            size_bytes: compressed.sizeBytes,
+            created_at: new Date().toISOString(),
+            sync_status: 'pending',
+            blob: compressed.blob
+          });
+          compressedRefs.push(refUrl);
+          newClientIds[refUrl] = cid;
         }
       } catch (err) {
         console.warn('Error comprimiendo foto de incidencia:', err);
       }
     }
 
-    if (compressedList.length > 0) {
+    if (compressedRefs.length > 0) {
       setAnomalyForm(prev => {
         const merged = mergePhotosWithClientIds([
           {
             photos: [...prev.photos, ...(prev.photoUrl ? [prev.photoUrl] : [])],
             photoClientIds: prev.photoClientIds
           },
-          { photos: compressedList, photoClientIds: newClientIds }
+          { photos: compressedRefs, photoClientIds: newClientIds }
         ]);
         return {
           ...prev,
@@ -1174,6 +1266,9 @@ export const DailyRoundsView: React.FC = () => {
       photos: mergedAnom.photos.length > 0 ? mergedAnom.photos : undefined,
       photoClientIds: Object.keys(mergedAnom.photoClientIds).length > 0 ? mergedAnom.photoClientIds : undefined,
     });
+    if (activeRound?.id) {
+      void syncPendingRoundPhotos(activeRound.id);
+    }
     setAnomalyForm({
       area: 'Sótano 2 - Cuarto de Bombas',
       title: '',
@@ -1459,6 +1554,16 @@ export const DailyRoundsView: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+              {pendingSyncCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void syncPendingRoundPhotos(activeRound.id)}
+                  className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold rounded-lg border border-slate-200 transition-colors cursor-pointer"
+                  title="Fotos almacenadas localmente pendientes de sincronizar cuando haya señal"
+                >
+                  {pendingSyncCount} por sincronizar
+                </button>
+              )}
               <div className="text-right">
                 <span className="text-xs font-semibold text-slate-600">Cumplimiento:</span>
                 <span className="text-sm font-extrabold text-blue-600 ml-1.5">{activeRound.compliancePercentage}%</span>
@@ -1981,7 +2086,15 @@ export const DailyRoundsView: React.FC = () => {
                       </span>
                       <button
                         type="button"
-                        onClick={() => setAnomalyForm(p => ({ ...p, photos: [], photoUrl: '', photoClientIds: {} }))}
+                        onClick={() => {
+                          anomalyForm.photos.forEach(pUrl => {
+                            if (isIdbPhotoRef(pUrl)) {
+                              const cid = extractIdbPhotoId(pUrl);
+                              if (cid) void deletePendingRoundPhoto(cid);
+                            }
+                          });
+                          setAnomalyForm(p => ({ ...p, photos: [], photoUrl: '', photoClientIds: {} }));
+                        }}
                         className="text-[11px] text-rose-600 hover:text-rose-800 font-bold cursor-pointer"
                       >
                         Limpiar todas
@@ -1998,12 +2111,18 @@ export const DailyRoundsView: React.FC = () => {
                           />
                           <button
                             type="button"
-                            onClick={() => setAnomalyForm(p => {
-                              const next = p.photos.filter((_, i) => i !== idx);
-                              const nextIds = { ...(p.photoClientIds || {}) };
-                              delete nextIds[pUrl];
-                              return { ...p, photos: next, photoUrl: next[next.length - 1] || '', photoClientIds: nextIds };
-                            })}
+                            onClick={() => {
+                              if (isIdbPhotoRef(pUrl)) {
+                                const cid = extractIdbPhotoId(pUrl);
+                                if (cid) void deletePendingRoundPhoto(cid);
+                              }
+                              setAnomalyForm(p => {
+                                const next = p.photos.filter((_, i) => i !== idx);
+                                const nextIds = { ...(p.photoClientIds || {}) };
+                                delete nextIds[pUrl];
+                                return { ...p, photos: next, photoUrl: next[next.length - 1] || '', photoClientIds: nextIds };
+                              });
+                            }}
                             className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-xs hover:bg-rose-700 cursor-pointer"
                             title="Quitar foto"
                           >
@@ -4480,6 +4599,7 @@ export const DailyRoundsView: React.FC = () => {
           initialPhotoMode={scannerConfig.initialPhotoMode}
           allowedPhotoMode={scannerConfig.allowedPhotoMode}
           allowMultiple={scannerConfig.allowMultiple ?? true}
+          useOfflineBinaryStorage={true}
           onApplyReading={handleApplyMeterReading}
         />
       )}
@@ -4511,31 +4631,11 @@ export const DailyRoundsView: React.FC = () => {
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="p-4 bg-slate-950 flex items-center justify-center flex-1 overflow-hidden min-h-[260px] sm:min-h-[360px]">
-              <img
-                src={previewPhotoUrl}
-                alt={previewPhotoTitle || 'Foto de evidencia'}
-                className="max-h-[68vh] w-auto max-w-full object-contain rounded-xl shadow-xl border border-slate-800"
-              />
-            </div>
-            <div className="px-5 py-3 bg-slate-100 border-t border-slate-200 flex items-center justify-between gap-2">
-              <a
-                href={previewPhotoUrl}
-                download="evidencia_fotografica_ronda.jpg"
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-slate-200 border border-slate-300 rounded-xl text-slate-800 text-xs font-bold transition-colors cursor-pointer shadow-2xs"
-                title="Descargar foto en tu dispositivo"
-              >
-                <FileDown className="w-4 h-4 text-blue-600" />
-                <span>Descargar Foto</span>
-              </a>
-              <button
-                type="button"
-                onClick={() => setPreviewPhotoUrl(null)}
-                className="px-5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer shadow-xs"
-              >
-                Cerrar Visor
-              </button>
-            </div>
+            <ResolvedPhotoLightboxContent
+              photoUrl={previewPhotoUrl}
+              title={previewPhotoTitle || 'Evidencia Fotográfica de la Ronda'}
+              onClose={() => setPreviewPhotoUrl(null)}
+            />
           </div>
         </div>
       )}

@@ -1,3 +1,8 @@
+import {
+  isIdbPhotoRef,
+  extractIdbPhotoId
+} from './roundsOfflineDb';
+
 export const DEFAULT_MAX_PHOTO_BYTES = 260 * 1024; // Compresión equilibrada (~1280px, 0.75 calidad, <=260 KB)
 export const DEFAULT_CAPTURE_MAX_DIM = 1280;
 export const DEFAULT_CAPTURE_QUALITY = 0.75;
@@ -31,6 +36,10 @@ export function generateClientPhotoId(): string {
 export function normalizeRoundPhotoIdentity(url?: string | null): string {
   if (!url || typeof url !== 'string') return '';
   const trimmed = url.trim();
+  if (isIdbPhotoRef(trimmed)) {
+    const cid = extractIdbPhotoId(trimmed);
+    return cid ? `idb:${cid}` : trimmed;
+  }
   const apiMatch = /^\/api\/files\/([^/?#]+)\/(?:view|content)(?:[?#].*)?$/.exec(trimmed);
   if (apiMatch && apiMatch[1]) {
     return `sf:${apiMatch[1]}`;
@@ -232,6 +241,186 @@ export function compressImageDataUrl(
   });
 }
 
+export interface CompressedImageBlobResult {
+  blob: Blob;
+  mimeType: string;
+  sizeBytes: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Comprime cualquier File o Blob directamente a Blob binario (1024-1280px, WebP/JPEG 0.68-0.75, ~80-200 KB)
+ * sin generar ni retener cadenas Base64 pesadas en RAM ni localStorage.
+ */
+export async function compressImageToBlob(
+  fileOrBlob: File | Blob,
+  options: ImageCompressionOptions = {}
+): Promise<CompressedImageBlobResult> {
+  const {
+    maxDimension = 1200,
+    quality = 0.72,
+    maxBytes = 200 * 1024
+  } = options;
+
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return {
+      blob: fileOrBlob,
+      mimeType: fileOrBlob.type || 'image/jpeg',
+      sizeBytes: fileOrBlob.size,
+      width: 0,
+      height: 0
+    };
+  }
+
+  // Si ya es compacto y ligero (<= 160 KB) en formato webp/jpeg, devolver directo sin pérdida extra
+  if (
+    (fileOrBlob.type === 'image/jpeg' || fileOrBlob.type === 'image/webp') &&
+    fileOrBlob.size > 0 &&
+    fileOrBlob.size <= 160 * 1024
+  ) {
+    return {
+      blob: fileOrBlob,
+      mimeType: fileOrBlob.type,
+      sizeBytes: fileOrBlob.size,
+      width: 0,
+      height: 0
+    };
+  }
+
+  const inputObjectUrl = URL.createObjectURL(fileOrBlob);
+  const img = new Image();
+  let canvas: HTMLCanvasElement | null = null;
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error('Image decode failed'));
+      img.src = inputObjectUrl;
+    });
+
+    const naturalWidth = img.naturalWidth || img.width;
+    const naturalHeight = img.naturalHeight || img.height;
+    if (!naturalWidth || !naturalHeight) {
+      return {
+        blob: fileOrBlob,
+        mimeType: fileOrBlob.type || 'image/jpeg',
+        sizeBytes: fileOrBlob.size,
+        width: 0,
+        height: 0
+      };
+    }
+
+    canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return {
+        blob: fileOrBlob,
+        mimeType: fileOrBlob.type || 'image/jpeg',
+        sizeBytes: fileOrBlob.size,
+        width: naturalWidth,
+        height: naturalHeight
+      };
+    }
+
+    const toBlobAsync = (c: HTMLCanvasElement, mime: string, q: number): Promise<Blob | null> =>
+      new Promise((res) => {
+        try {
+          c.toBlob((b) => res(b), mime, q);
+        } catch {
+          res(null);
+        }
+      });
+
+    const dimensionSteps = [maxDimension, 1024, 840].filter(
+      (d, idx, arr) => d <= maxDimension && arr.indexOf(d) === idx
+    );
+    if (dimensionSteps.length === 0) dimensionSteps.push(maxDimension);
+
+    const qualitySteps = [quality, 0.65, 0.55].filter(
+      (q, idx, arr) => q <= quality && arr.indexOf(q) === idx
+    );
+    if (qualitySteps.length === 0) qualitySteps.push(0.65);
+
+    let bestBlob: Blob = fileOrBlob;
+    let bestWidth = naturalWidth;
+    let bestHeight = naturalHeight;
+
+    for (const dim of dimensionSteps) {
+      let targetWidth = naturalWidth;
+      let targetHeight = naturalHeight;
+      if (naturalWidth > dim || naturalHeight > dim) {
+        const ratio = Math.min(dim / naturalWidth, dim / naturalHeight);
+        targetWidth = Math.max(1, Math.round(naturalWidth * ratio));
+        targetHeight = Math.max(1, Math.round(naturalHeight * ratio));
+      }
+
+      canvas.width = targetWidth;
+      canvas.height = targetHeight;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, targetWidth, targetHeight);
+      ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+
+      for (const q of qualitySteps) {
+        const webpBlob = await toBlobAsync(canvas, 'image/webp', q);
+        const candidate =
+          webpBlob && webpBlob.type === 'image/webp' && webpBlob.size > 0
+            ? webpBlob
+            : await toBlobAsync(canvas, 'image/jpeg', q);
+
+        if (candidate && candidate.size > 0) {
+          if (candidate.size < bestBlob.size || bestBlob === fileOrBlob) {
+            bestBlob = candidate;
+            bestWidth = targetWidth;
+            bestHeight = targetHeight;
+          }
+          if (candidate.size <= maxBytes) {
+            return {
+              blob: candidate,
+              mimeType: candidate.type || 'image/jpeg',
+              sizeBytes: candidate.size,
+              width: targetWidth,
+              height: targetHeight
+            };
+          }
+        }
+      }
+    }
+
+    return {
+      blob: bestBlob,
+      mimeType: bestBlob.type || fileOrBlob.type || 'image/jpeg',
+      sizeBytes: bestBlob.size,
+      width: bestWidth,
+      height: bestHeight
+    };
+  } catch {
+    return {
+      blob: fileOrBlob,
+      mimeType: fileOrBlob.type || 'image/jpeg',
+      sizeBytes: fileOrBlob.size,
+      width: 0,
+      height: 0
+    };
+  } finally {
+    img.onload = null;
+    img.onerror = null;
+    try {
+      img.src = '';
+    } catch {}
+    if (canvas) {
+      try {
+        canvas.width = 0;
+        canvas.height = 0;
+      } catch {}
+      canvas = null;
+    }
+    try {
+      URL.revokeObjectURL(inputObjectUrl);
+    } catch {}
+  }
+}
+
 /**
  * Lee un archivo File / Blob de imagen y lo comprime localmente al instante <= maxBytes.
  */
@@ -292,7 +481,7 @@ export function mergePhotosWithClientIds(
       if (!isValidRoundPhotoUrl(rawUrl)) continue;
       const trimmed = (rawUrl as string).trim();
       const norm = normalizeRoundPhotoIdentity(trimmed);
-      const cid = cids[trimmed] || cids[norm] || undefined;
+      const cid = cids[trimmed] || cids[norm] || extractIdbPhotoId(trimmed) || undefined;
       const sig = computePhotoSignature(trimmed);
 
       if (
@@ -560,6 +749,7 @@ export function isValidRoundPhotoUrl(u?: string | null): boolean {
     trimmed.length >= 12 &&
     !trimmed.includes('cached_in_db') &&
     (trimmed.startsWith('data:image/') ||
+      trimmed.startsWith('idb-photo://') ||
       trimmed.startsWith('/api/files/') ||
       trimmed.startsWith('http://') ||
       trimmed.startsWith('https://') ||
