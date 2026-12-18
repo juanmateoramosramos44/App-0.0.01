@@ -17,6 +17,7 @@ import {
   Droplets, 
   Flame, 
   ShieldAlert, 
+  ChevronLeft,
   ChevronRight, 
   X, 
   FileText, 
@@ -82,6 +83,7 @@ import {
   mergeUniquePhotos,
   mergePhotosWithClientIds,
   generateClientPhotoId,
+  collectRoundPhotoUrls,
   DEFAULT_CAPTURE_MAX_DIM,
   DEFAULT_CAPTURE_QUALITY,
   DEFAULT_MAX_PHOTO_BYTES
@@ -93,7 +95,7 @@ import {
   extractIdbPhotoId,
   isIdbPhotoRef
 } from '../../utils/roundsOfflineDb';
-import { useResolvedRoundPhotoUrl } from '../../utils/useResolvedRoundPhotoUrl';
+import { useResolvedRoundPhotoUrl, withImageSizeVariant } from '../../utils/useResolvedRoundPhotoUrl';
 import { useDeviceDetection } from '../../hooks/useDeviceDetection';
 import { RoundShareModal } from './RoundShareModal';
 import { SmartMeterScannerModal, MeterScanResult } from './SmartMeterScannerModal';
@@ -132,12 +134,12 @@ const StableRoundPhotoImg = React.memo<{
   className?: string;
   onClick?: () => void;
 }>(({ src, alt, className, onClick }) => {
-  const resolvedSrc = useResolvedRoundPhotoUrl(src);
+  const resolvedSrc = useResolvedRoundPhotoUrl(src, 'thumb');
   return (
     <img
       src={resolvedSrc}
       alt={alt}
-      loading="eager"
+      loading="lazy"
       decoding="async"
       className={className}
       onClick={onClick}
@@ -148,21 +150,103 @@ const StableRoundPhotoImg = React.memo<{
 const ResolvedPhotoLightboxContent: React.FC<{
   photoUrl: string;
   title: string;
+  galleryUrls?: string[];
+  onNavigate?: (nextUrl: string) => void;
   onClose: () => void;
-}> = ({ photoUrl, title, onClose }) => {
-  const resolvedSrc = useResolvedRoundPhotoUrl(photoUrl);
+}> = ({ photoUrl, title, galleryUrls = [], onNavigate, onClose }) => {
+  const resolvedThumbSrc = useResolvedRoundPhotoUrl(photoUrl, 'thumb');
+  const resolvedFullSrc = useResolvedRoundPhotoUrl(photoUrl, 'full');
+  const [fullLoaded, setFullLoaded] = useState(false);
+
+  const currentIdx = useMemo(() => {
+    if (!galleryUrls || galleryUrls.length <= 1) return -1;
+    return galleryUrls.indexOf(photoUrl);
+  }, [galleryUrls, photoUrl]);
+
+  const hasNav = Boolean(onNavigate && galleryUrls.length > 1 && currentIdx >= 0);
+
+  useEffect(() => {
+    setFullLoaded(false);
+  }, [photoUrl]);
+
+  // Precarga en segundo plano la foto anterior y siguiente en tamaño full para transición instantánea
+  useEffect(() => {
+    if (!hasNav) return;
+    const neighbors = [
+      galleryUrls[(currentIdx - 1 + galleryUrls.length) % galleryUrls.length],
+      galleryUrls[(currentIdx + 1) % galleryUrls.length]
+    ];
+    for (const u of neighbors) {
+      if (u && !u.startsWith('idb-photo://')) {
+        const preloader = new Image();
+        preloader.src = withImageSizeVariant(u, 'full');
+      }
+    }
+  }, [hasNav, galleryUrls, currentIdx]);
+
+  useEffect(() => {
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+      else if (e.key === 'ArrowLeft' && hasNav && onNavigate) {
+        onNavigate(galleryUrls[(currentIdx - 1 + galleryUrls.length) % galleryUrls.length]);
+      } else if (e.key === 'ArrowRight' && hasNav && onNavigate) {
+        onNavigate(galleryUrls[(currentIdx + 1) % galleryUrls.length]);
+      }
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [hasNav, galleryUrls, currentIdx, onNavigate, onClose]);
+
   return (
     <>
-      <div className="p-4 bg-slate-950 flex items-center justify-center flex-1 overflow-hidden min-h-[260px] sm:min-h-[360px]">
-        <img
-          src={resolvedSrc}
-          alt={title || 'Foto de evidencia'}
-          className="max-h-[68vh] w-auto max-w-full object-contain rounded-xl shadow-xl border border-slate-800"
-        />
+      <div className="relative p-4 bg-slate-950 flex items-center justify-center flex-1 overflow-hidden min-h-[260px] sm:min-h-[360px]">
+        {/* Capa instantánea desde caché (0 ms, sin pantalla negra) */}
+        {resolvedThumbSrc && !fullLoaded && (
+          <img
+            src={resolvedThumbSrc}
+            alt={title || 'Foto de evidencia'}
+            className="max-h-[68vh] w-auto max-w-full object-contain rounded-xl shadow-xl border border-slate-800 blur-[1px] opacity-95"
+          />
+        )}
+        {/* Imagen nítida de alta resolución */}
+        {resolvedFullSrc && (
+          <img
+            src={resolvedFullSrc}
+            alt={title || 'Foto de evidencia'}
+            onLoad={() => setFullLoaded(true)}
+            className={`max-h-[68vh] w-auto max-w-full object-contain rounded-xl shadow-xl border border-slate-800 transition-opacity duration-200 ${
+              fullLoaded ? 'opacity-100' : 'opacity-0 absolute inset-0 m-auto'
+            }`}
+          />
+        )}
+
+        {hasNav && onNavigate && (
+          <>
+            <button
+              type="button"
+              onClick={() => onNavigate(galleryUrls[(currentIdx - 1 + galleryUrls.length) % galleryUrls.length])}
+              className="absolute left-3 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-slate-900/80 hover:bg-slate-800 text-white border border-slate-700 shadow-lg cursor-pointer"
+              title="Foto anterior"
+            >
+              <ChevronLeft className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate(galleryUrls[(currentIdx + 1) % galleryUrls.length])}
+              className="absolute right-3 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-slate-900/80 hover:bg-slate-800 text-white border border-slate-700 shadow-lg cursor-pointer"
+              title="Foto siguiente"
+            >
+              <ChevronRight className="w-5 h-5" />
+            </button>
+            <span className="absolute bottom-3 left-1/2 -translate-x-1/2 px-2.5 py-1 rounded-full bg-slate-900/80 text-white text-[11px] font-bold tabular-nums border border-slate-700">
+              {currentIdx + 1} / {galleryUrls.length}
+            </span>
+          </>
+        )}
       </div>
       <div className="px-5 py-3 bg-slate-100 border-t border-slate-200 flex items-center justify-between gap-2">
         <a
-          href={resolvedSrc}
+          href={resolvedFullSrc}
           download="evidencia_fotografica_ronda.jpg"
           className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-slate-200 border border-slate-300 rounded-xl text-slate-800 text-xs font-bold transition-colors cursor-pointer shadow-2xs"
           title="Descargar foto en tu dispositivo"
@@ -732,7 +816,7 @@ export const DailyRoundsView: React.FC = () => {
   const isValidPhoto = useCallback((url?: string | null): boolean => {
     if (!url || typeof url !== 'string') return false;
     if (url.includes('cached_in_db')) return false;
-    return url.startsWith('data:image/') || url.startsWith('idb-photo://') || url.startsWith('/api/files/') || url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/assets/') || url.startsWith('blob:');
+    return url.startsWith('data:image/') || url.startsWith('idb-photo://') || url.startsWith('/api/files/') || url.startsWith('/api/archivos/') || url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/assets/') || url.startsWith('blob:');
   }, []);
 
   const openPhotoPreview = useCallback((url?: string | null, title?: string) => {
@@ -4634,6 +4718,8 @@ export const DailyRoundsView: React.FC = () => {
             <ResolvedPhotoLightboxContent
               photoUrl={previewPhotoUrl}
               title={previewPhotoTitle || 'Evidencia Fotográfica de la Ronda'}
+              galleryUrls={collectRoundPhotoUrls(liveSelectedRoundDetail || activeRound)}
+              onNavigate={(nextUrl) => setPreviewPhotoUrl(nextUrl)}
               onClose={() => setPreviewPhotoUrl(null)}
             />
           </div>

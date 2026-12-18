@@ -45,6 +45,7 @@ import {
 } from 'lucide-react';
 import { SmartMeterScannerModal, MeterScanResult } from '../rondas/SmartMeterScannerModal';
 import { compressImageFile, mergeUniquePhotos } from '../../utils/imageCompression';
+import { withImageSizeVariant } from '../../utils/useResolvedRoundPhotoUrl';
 import { isAdminUserRecord } from '../../utils/taskVisibility';
 import { DoubleConfirmDeleteModal } from '../common/DoubleConfirmDeleteModal';
 
@@ -1063,7 +1064,7 @@ export const BitacoraTecnicaView: React.FC = () => {
                           return (
                             <div
                               key={entry.id}
-                              className={`bg-white rounded-2xl p-4 sm:p-5 border transition-colors ${
+                              className={`cv-auto bg-white rounded-2xl p-4 sm:p-5 border transition-colors ${
                                 entry.category === 'emergencia'
                                   ? 'border-rose-300'
                                   : entry.handoverHighlighted || entry.status === 'pendiente'
@@ -1211,7 +1212,13 @@ export const BitacoraTecnicaView: React.FC = () => {
                                   }
                                   className="w-20 h-20 rounded-xl overflow-hidden border border-slate-300 hover:border-teal-500 bg-slate-900 cursor-pointer transition-all"
                                 >
-                                  <img src={pUrl} alt={`Evidencia ${pIdx + 1}`} className="w-full h-full object-cover" />
+                                  <img
+                                    src={withImageSizeVariant(pUrl, 'thumb')}
+                                    alt={`Evidencia ${pIdx + 1}`}
+                                    loading="lazy"
+                                    decoding="async"
+                                    className="w-full h-full object-cover"
+                                  />
                                 </button>
                               ))}
                             </div>
@@ -1303,12 +1310,14 @@ export const BitacoraTecnicaView: React.FC = () => {
                     subtitle: `${item.entry.date} ${item.entry.time} hs • ${item.entry.technicianName} (${item.entry.area})`
                   })
                 }
-                className="bg-white rounded-2xl border border-slate-200 overflow-hidden hover:border-teal-400 transition-all cursor-pointer group flex flex-col"
+                className="cv-auto bg-white rounded-2xl border border-slate-200 overflow-hidden hover:border-teal-400 transition-all cursor-pointer group flex flex-col"
               >
                 <div className="aspect-4/3 bg-slate-900 overflow-hidden relative">
                   <img
-                    src={item.url}
+                    src={withImageSizeVariant(item.url, 'thumb')}
                     alt={item.entry.title}
+                    loading="lazy"
+                    decoding="async"
                     className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                   />
                   <span className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-slate-950/80 text-white text-[10px] font-mono font-bold tabular-nums">
@@ -1828,8 +1837,9 @@ export const BitacoraTecnicaView: React.FC = () => {
             </div>
             <div className="relative p-4 bg-slate-950 flex items-center justify-center flex-1 overflow-hidden min-h-[280px]">
               <img
-                src={lightboxState.photos[lightboxState.index]}
+                src={withImageSizeVariant(lightboxState.photos[lightboxState.index], 'full')}
                 alt={lightboxState.title}
+                decoding="async"
                 className="max-h-[68vh] w-auto max-w-full object-contain rounded-xl border border-slate-800"
               />
               {lightboxState.photos.length > 1 && (

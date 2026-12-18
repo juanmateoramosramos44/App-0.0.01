@@ -298,3 +298,16 @@ body {
   display: none !important;
   pointer-events: none !important;
 }
+
+/* =========================================================================
+ * FLUIDEZ DE SCROLL EN LISTADOS LARGOS (RONDAS, TAREAS, PROVEEDORES, BITÁCORA)
+ * ========================================================================= */
+.cv-auto {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 220px;
+}
+
+.cv-auto-compact {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 110px;
+}

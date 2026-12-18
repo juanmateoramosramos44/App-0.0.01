@@ -40,7 +40,7 @@ export function normalizeRoundPhotoIdentity(url?: string | null): string {
     const cid = extractIdbPhotoId(trimmed);
     return cid ? `idb:${cid}` : trimmed;
   }
-  const apiMatch = /^\/api\/files\/([^/?#]+)\/(?:view|content)(?:[?#].*)?$/.exec(trimmed);
+  const apiMatch = /^\/api\/(?:files|archivos)\/([^/?#]+)\/(?:view|content|ver)(?:[?#].*)?$/.exec(trimmed);
   if (apiMatch && apiMatch[1]) {
     return `sf:${apiMatch[1]}`;
   }
@@ -54,7 +54,7 @@ export function computePhotoSignature(url?: string | null): string {
   if (!url || typeof url !== 'string') return '';
   const trimmed = url.trim();
   if (!trimmed) return '';
-  const apiMatch = /^\/api\/files\/([^/?#]+)\/(?:view|content)(?:[?#].*)?$/.exec(trimmed);
+  const apiMatch = /^\/api\/(?:files|archivos)\/([^/?#]+)\/(?:view|content|ver)(?:[?#].*)?$/.exec(trimmed);
   if (apiMatch && apiMatch[1]) {
     return `sf:${apiMatch[1]}`;
   }
@@ -751,11 +751,101 @@ export function isValidRoundPhotoUrl(u?: string | null): boolean {
     (trimmed.startsWith('data:image/') ||
       trimmed.startsWith('idb-photo://') ||
       trimmed.startsWith('/api/files/') ||
+      trimmed.startsWith('/api/archivos/') ||
       trimmed.startsWith('http://') ||
       trimmed.startsWith('https://') ||
       trimmed.startsWith('/assets/') ||
       trimmed.startsWith('blob:'))
   );
+}
+
+/**
+ * Comprime una imagen (File) en el cliente antes de subirla por multipart/form-data
+ * (máximo 1600px en su lado mayor, calidad 0.82 WebP/JPEG para carga veloz).
+ */
+export async function compressImageFileForUpload(
+  file: File,
+  options: { maxDimension?: number; quality?: number } = {}
+): Promise<File> {
+  if (!file || !file.type.startsWith('image/')) return file;
+  const lowerType = file.type.toLowerCase();
+  if (lowerType.includes('svg') || lowerType.includes('gif')) return file;
+  if (typeof window === 'undefined' || typeof document === 'undefined') return file;
+
+  const maxDimension = options.maxDimension ?? 1600;
+  const quality = options.quality ?? 0.82;
+
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h) {
+          URL.revokeObjectURL(objectUrl);
+          resolve(file);
+          return;
+        }
+        let targetW = w;
+        let targetH = h;
+        if (w > maxDimension || h > maxDimension) {
+          const ratio = Math.min(maxDimension / w, maxDimension / h);
+          targetW = Math.max(1, Math.round(w * ratio));
+          targetH = Math.max(1, Math.round(h * ratio));
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(objectUrl);
+          resolve(file);
+          return;
+        }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+
+        const tryFormat = (mime: string, ext: string) => {
+          canvas.toBlob(
+            (blob) => {
+              URL.revokeObjectURL(objectUrl);
+              try {
+                canvas.width = 0;
+                canvas.height = 0;
+              } catch {}
+              if (!blob || blob.size >= file.size) {
+                resolve(file);
+                return;
+              }
+              const baseName = file.name.replace(/\.[^.]+$/, '') || 'evidencia';
+              resolve(new File([blob], `${baseName}.${ext}`, { type: blob.type || mime, lastModified: Date.now() }));
+            },
+            mime,
+            quality
+          );
+        };
+
+        // Prefer WebP when supported, fallback cleanly if canvas returns PNG/empty
+        const supportsWebp = canvas.toDataURL('image/webp').startsWith('data:image/webp');
+        if (supportsWebp) {
+          tryFormat('image/webp', 'webp');
+        } else {
+          tryFormat('image/jpeg', 'jpg');
+        }
+      } catch {
+        URL.revokeObjectURL(objectUrl);
+        resolve(file);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(file);
+    };
+    img.src = objectUrl;
+  });
 }
 
 /**

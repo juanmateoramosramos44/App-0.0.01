@@ -8,6 +8,8 @@ import {
   TaskChecklistItem,
   TaskAuditLogEntry,
   TaskStatsResponse,
+  ExternalVendorOrder,
+  VendorOrderStatus,
   User as UserType 
 } from '../../types';
 import { 
@@ -56,7 +58,9 @@ import {
   Eye,
   ShieldCheck,
   ThumbsUp,
-  Undo2
+  Undo2,
+  Building2,
+  ArrowRightLeft
 } from 'lucide-react';
 import { 
   getLocalDateString, 
@@ -67,6 +71,11 @@ import {
 } from '../../utils/dateUtils';
 import { FuturisticDateTimePickerModal } from '../common/FuturisticDateTimePickerModal';
 import { DoubleConfirmDeleteModal } from '../common/DoubleConfirmDeleteModal';
+import { UniversalFileViewerModal } from '../common/UniversalFileViewerModal';
+import { ProveedoresPanel } from './ProveedoresPanel';
+import { PasarAProveedoresModal } from './PasarAProveedoresModal';
+import { compressImageFileForUpload } from '../../utils/imageCompression';
+import { withImageSizeVariant } from '../../utils/useResolvedRoundPhotoUrl';
 import { downloadTaskPdfReport } from '../../utils/taskPdfReport';
 import {
   normalizeExactFullName,
@@ -498,6 +507,50 @@ export const TasksView: React.FC = () => {
   const [priorityFilter, setPriorityFilter] = useState<string>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
 
+  // Workspace section switcher: Tareas (internal) vs Proveedores (external vendors)
+  const [workspaceSection, setWorkspaceSection] = useState<'tareas' | 'proveedores'>('tareas');
+  const [vendorOrders, setVendorOrders] = useState<ExternalVendorOrder[]>([]);
+  const [isLoadingVendors, setIsLoadingVendors] = useState(false);
+  const [migratingTask, setMigratingTask] = useState<MaintenanceTask | null>(null);
+
+  const [creationModalMode, setCreationModalMode] = useState<'tareas' | 'proveedores'>('tareas');
+  const [vendorEmpresa, setVendorEmpresa] = useState('');
+  const [vendorTecnico, setVendorTecnico] = useState('');
+  const [vendorTitulo, setVendorTitulo] = useState('');
+  const [vendorDescripcion, setVendorDescripcion] = useState('');
+  const [vendorAreaEquipo, setVendorAreaEquipo] = useState('');
+  const [vendorFechaInicio, setVendorFechaInicio] = useState(() => getLocalDateString());
+  const [vendorFechaFin, setVendorFechaFin] = useState('');
+  const [vendorEstado, setVendorEstado] = useState<VendorOrderStatus>('Programado');
+  const [vendorFiles, setVendorFiles] = useState<File[]>([]);
+  const [vendorError, setVendorError] = useState('');
+  const [isSavingVendor, setIsSavingVendor] = useState(false);
+  const vendorFilesInputRef = useRef<HTMLInputElement>(null);
+  const vendorPhotosInputRef = useRef<HTMLInputElement>(null);
+
+  const fetchVendorOrders = useCallback(async (silent = false) => {
+    if (!silent) setIsLoadingVendors(true);
+    try {
+      const res = await fetch(`/api/proveedores?_t=${Date.now()}`, { cache: 'no-store' });
+      if (res.ok) {
+        const list = (await res.json()) as ExternalVendorOrder[];
+        if (Array.isArray(list)) setVendorOrders(list);
+      }
+    } catch {
+    } finally {
+      if (!silent) setIsLoadingVendors(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchVendorOrders(false);
+    const onExternalUpdate = () => {
+      void fetchVendorOrders(true);
+    };
+    window.addEventListener('mantepro:proveedores_updated', onExternalUpdate);
+    return () => window.removeEventListener('mantepro:proveedores_updated', onExternalUpdate);
+  }, [fetchVendorOrders]);
+
   // View Mode: Lista (default) vs Cuadros vs Estadísticas, persisted in localStorage
   const [viewMode, setViewMode] = useState<'lista' | 'cuadros' | 'estadisticas'>(() => {
     try {
@@ -919,8 +972,11 @@ export const TasksView: React.FC = () => {
     }
   };
 
-  const openCreateModal = () => {
+  const openCreateModal = (defaultMode?: 'tareas' | 'proveedores') => {
     setEditingTask(null);
+    setCreationModalMode(
+      defaultMode || (workspaceSection === 'proveedores' ? 'proveedores' : 'tareas')
+    );
     setFormTitle('');
     setFormDescription('');
     setFormAssignedTechNames([]);
@@ -936,7 +992,75 @@ export const TasksView: React.FC = () => {
     setFormPhotos([]);
     setFormRequirePhoto(false);
     setFormError('');
+
+    setVendorEmpresa('');
+    setVendorTecnico('');
+    setVendorTitulo('');
+    setVendorDescripcion('');
+    setVendorAreaEquipo('');
+    setVendorFechaInicio(getLocalDateString());
+    setVendorFechaFin('');
+    setVendorEstado('Programado');
+    setVendorFiles([]);
+    setVendorError('');
     setIsModalOpen(true);
+  };
+
+  const handleSaveVendorOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!vendorEmpresa.trim()) {
+      setVendorError('Por favor ingresa el nombre de la empresa o proveedor externo.');
+      return;
+    }
+    if (!vendorTitulo.trim()) {
+      setVendorError('Por favor ingresa el trabajo a realizar o título.');
+      return;
+    }
+    setIsSavingVendor(true);
+    setVendorError('');
+    try {
+      const fd = new FormData();
+      fd.append('empresa', vendorEmpresa.trim());
+      fd.append('tecnicoContacto', vendorTecnico.trim());
+      fd.append('titulo', vendorTitulo.trim());
+      fd.append('descripcion', vendorDescripcion.trim());
+      fd.append('areaEquipo', vendorAreaEquipo.trim());
+      fd.append('fechaInicio', vendorFechaInicio.trim());
+      fd.append('fechaFin', vendorFechaFin.trim());
+      fd.append('estado', vendorEstado);
+      if (currentUser?.id) fd.append('creadoPorId', currentUser.id);
+      if (currentUser?.displayName) fd.append('creadoPor', currentUser.displayName);
+
+      for (const file of vendorFiles) {
+        const processed = file.type.startsWith('image/')
+          ? await compressImageFileForUpload(file, { maxDimension: 1600, quality: 0.82 })
+          : file;
+        fd.append('files', processed, processed.name || file.name);
+      }
+
+      const res = await fetch('/api/proveedores', {
+        method: 'POST',
+        headers: {
+          ...(currentUser?.id ? { 'X-User-Id': currentUser.id } : {})
+        },
+        body: fd
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.orden) {
+        throw new Error(data.error || 'Error guardando la orden de proveedor');
+      }
+      setVendorOrders((prev) => [
+        data.orden as ExternalVendorOrder,
+        ...prev.filter((o) => o.id !== data.orden.id)
+      ]);
+      setIsModalOpen(false);
+      setWorkspaceSection('proveedores');
+      notify(`Orden de proveedor registrada (${vendorEmpresa.trim()})`);
+    } catch (err: any) {
+      setVendorError(err?.message || 'Error al registrar proveedor externo');
+    } finally {
+      setIsSavingVendor(false);
+    }
   };
 
   const openEditModal = (task: MaintenanceTask) => {
@@ -1435,19 +1559,48 @@ export const TasksView: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            {/* Selector de nivel superior: Tareas vs Proveedores */}
+            <div className="inline-flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200">
+              <button
+                type="button"
+                onClick={() => setWorkspaceSection('tareas')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer tabular-nums ${
+                  workspaceSection === 'tareas'
+                    ? 'bg-slate-900 text-white shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <CheckSquare className="w-3.5 h-3.5" />
+                <span>Tareas ({stats.total})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setWorkspaceSection('proveedores')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer tabular-nums ${
+                  workspaceSection === 'proveedores'
+                    ? 'bg-slate-900 text-white shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Building2 className="w-3.5 h-3.5" />
+                <span>Proveedores ({vendorOrders.length})</span>
+              </button>
+            </div>
+
             <button
               id="btn-create-task"
               type="button"
-              onClick={openCreateModal}
+              onClick={() => openCreateModal()}
               className="inline-flex items-center space-x-2 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-xl shadow-md hover:shadow-lg transition-all active:scale-95 cursor-pointer"
             >
               <Plus className="w-4 h-4" />
-              <span>+ Nueva Tarea para Compañero</span>
+              <span>{workspaceSection === 'proveedores' ? '+ Nueva Orden / Proveedor' : '+ Nueva Tarea para Compañero'}</span>
             </button>
           </div>
         </div>
 
         {/* Quick Stat Badges */}
+        {workspaceSection === 'tareas' && (
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 mt-6 pt-5 border-t border-slate-100">
           <button
             type="button"
@@ -1536,8 +1689,26 @@ export const TasksView: React.FC = () => {
             </div>
           </button>
         </div>
+        )}
       </div>
 
+      {workspaceSection === 'proveedores' ? (
+        <ProveedoresPanel
+          orders={vendorOrders}
+          isLoading={isLoadingVendors}
+          onOrderUpdated={(updated) =>
+            setVendorOrders((prev) => [
+              updated,
+              ...prev.filter((o) => o.id !== updated.id)
+            ])
+          }
+          onOrderDeleted={(deletedId) =>
+            setVendorOrders((prev) => prev.filter((o) => o.id !== deletedId))
+          }
+          onCreateNewVendor={() => openCreateModal('proveedores')}
+        />
+      ) : (
+      <>
       {/* Filter and Search Bar */}
       <div className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 space-y-3">
         <div className="flex flex-col md:flex-row gap-3">
@@ -2183,7 +2354,7 @@ export const TasksView: React.FC = () => {
             )}
             <button
               type="button"
-              onClick={openCreateModal}
+              onClick={() => openCreateModal('tareas')}
               className="inline-flex items-center space-x-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-xl transition-all shadow-sm cursor-pointer"
             >
               <Plus className="w-4 h-4" />
@@ -2216,7 +2387,7 @@ export const TasksView: React.FC = () => {
                   key={task.id}
                   id={`task-row-${task.id}`}
                   onClick={() => setActiveTaskId(task.id)}
-                  className={`px-4 py-4 rounded-xl border transition-all cursor-pointer flex flex-col lg:flex-row lg:items-center justify-between gap-3 shadow-2xs hover:shadow-sm ${
+                  className={`cv-auto px-4 py-4 rounded-xl border transition-all cursor-pointer flex flex-col lg:flex-row lg:items-center justify-between gap-3 shadow-2xs hover:shadow-sm ${
                     normStatus === 'completed'
                       ? 'bg-emerald-50/25 border-emerald-200/90 hover:border-emerald-300 border-l-4 border-l-emerald-500'
                       : normPriority === 'urgent'
@@ -2461,6 +2632,19 @@ export const TasksView: React.FC = () => {
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
+                        setMigratingTask(task);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap"
+                      title="Pasar esta tarea al módulo de Proveedores externos"
+                    >
+                      <ArrowRightLeft className="w-3.5 h-3.5" />
+                      <span>Pasar a Proveedores</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
                         openEditModal(task);
                       }}
                       className="p-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg border border-slate-200 cursor-pointer"
@@ -2511,7 +2695,7 @@ export const TasksView: React.FC = () => {
               <div
                 key={task.id}
                 id={`task-card-${task.id}`}
-                className={`bg-white rounded-2xl border transition-all duration-200 flex flex-col justify-between hover:shadow-md overflow-hidden min-w-0 ${
+                className={`cv-auto bg-white rounded-2xl border transition-all duration-200 flex flex-col justify-between hover:shadow-md overflow-hidden min-w-0 ${
                   normStatus === 'completed'
                     ? 'border-emerald-200 bg-emerald-50/10'
                     : normPriority === 'urgent'
@@ -2746,8 +2930,10 @@ export const TasksView: React.FC = () => {
                           className="relative w-12 h-12 rounded-lg overflow-hidden border border-slate-200 shrink-0 group/img focus:outline-none focus:ring-2 focus:ring-emerald-500"
                         >
                           <img 
-                            src={photo} 
+                            src={withImageSizeVariant(photo, 'thumb')} 
                             alt="Foto adjunta" 
+                            loading="lazy"
+                            decoding="async"
                             className="w-full h-full object-cover group-hover/img:scale-105 transition-transform" 
                           />
                           <div className="absolute inset-0 bg-black/20 opacity-0 group-hover/img:opacity-100 transition-opacity flex items-center justify-center">
@@ -2763,8 +2949,10 @@ export const TasksView: React.FC = () => {
                           className="relative w-12 h-12 rounded-lg overflow-hidden border-2 border-emerald-400 shrink-0 group/img focus:outline-none focus:ring-2 focus:ring-emerald-500"
                         >
                           <img 
-                            src={photo} 
+                            src={withImageSizeVariant(photo, 'thumb')} 
                             alt="Foto solución" 
+                            loading="lazy"
+                            decoding="async"
                             className="w-full h-full object-cover group-hover/img:scale-105 transition-transform" 
                           />
                           <span className="absolute bottom-0 right-0 bg-emerald-600 text-white text-[9px] px-1 rounded-tl font-bold">
@@ -2854,6 +3042,19 @@ export const TasksView: React.FC = () => {
                           <span>PDF</span>
                         </>
                       )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setMigratingTask(task);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0"
+                      title="Pasar esta tarea al módulo de Proveedores externos"
+                    >
+                      <ArrowRightLeft className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                      <span>Pasar a Proveedores</span>
                     </button>
 
                     {/* Edit button */}
@@ -2987,6 +3188,8 @@ export const TasksView: React.FC = () => {
           })}
         </div>
       )}
+      </>
+      )}
 
       {/* ========================================================================= */}
       {/* MODAL: CREATE / EDIT TASK (Ultra Completo) */}
@@ -3002,10 +3205,16 @@ export const TasksView: React.FC = () => {
                 </div>
                 <div>
                   <h2 className="text-lg font-bold">
-                    {editingTask ? 'Editar Tarea de Compañero' : 'Nueva Tarea para Compañero'}
+                    {editingTask
+                      ? 'Editar Tarea de Compañero'
+                      : creationModalMode === 'proveedores'
+                      ? 'Nuevo Trabajo con Proveedor Externo'
+                      : 'Nueva Tarea para Compañero'}
                   </h2>
                   <p className="text-xs text-slate-400">
-                    Asigna instrucciones claras, pasos a seguir y fecha límite
+                    {creationModalMode === 'proveedores' && !editingTask
+                      ? 'Registra la empresa, fechas, alcance y adjuntos del proveedor externo'
+                      : 'Asigna instrucciones claras, pasos a seguir y fecha límite'}
                   </p>
                 </div>
               </div>
@@ -3018,7 +3227,241 @@ export const TasksView: React.FC = () => {
               </button>
             </div>
 
+            {/* Selector superior 50% / 50% en "Nueva tarea" */}
+            {!editingTask && (
+              <div className="grid grid-cols-2 border-b border-slate-200 bg-slate-100 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setCreationModalMode('tareas')}
+                  className={`py-3 px-4 text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer border-b-2 ${
+                    creationModalMode === 'tareas'
+                      ? 'bg-white text-slate-900 border-emerald-600'
+                      : 'text-slate-600 hover:text-slate-900 border-transparent'
+                  }`}
+                >
+                  <CheckSquare className="w-4 h-4 text-emerald-600" />
+                  <span>Tareas</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCreationModalMode('proveedores')}
+                  className={`py-3 px-4 text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer border-b-2 ${
+                    creationModalMode === 'proveedores'
+                      ? 'bg-white text-slate-900 border-emerald-600'
+                      : 'text-slate-600 hover:text-slate-900 border-transparent'
+                  }`}
+                >
+                  <Building2 className="w-4 h-4 text-emerald-600" />
+                  <span>Proveedores externos</span>
+                </button>
+              </div>
+            )}
+
             {/* Modal Form Body */}
+            {!editingTask && creationModalMode === 'proveedores' ? (
+              <form onSubmit={handleSaveVendorOrder} className="p-6 overflow-y-auto space-y-4 flex-1 text-slate-900">
+                {vendorError && (
+                  <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium rounded-xl flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{vendorError}</span>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                      Empresa / Proveedor <span className="text-rose-500">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={vendorEmpresa}
+                      onChange={(e) => { setVendorEmpresa(e.target.value); setVendorError(''); }}
+                      placeholder="Ej: Schindler, York, Climatización S.A."
+                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                      Técnico o Contacto
+                    </label>
+                    <input
+                      type="text"
+                      value={vendorTecnico}
+                      onChange={(e) => setVendorTecnico(e.target.value)}
+                      placeholder="Nombre y teléfono del técnico"
+                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                    Trabajo a Realizar / Título <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={vendorTitulo}
+                    onChange={(e) => { setVendorTitulo(e.target.value); setVendorError(''); }}
+                    placeholder="Ej: Mantenimiento preventivo anual de ascensor principal"
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white"
+                    required
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                      Área o Equipo
+                    </label>
+                    <input
+                      type="text"
+                      value={vendorAreaEquipo}
+                      onChange={(e) => setVendorAreaEquipo(e.target.value)}
+                      placeholder="Ej: Cuarto de Bombas, Torre Norte"
+                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                      Estado Inicial
+                    </label>
+                    <select
+                      value={vendorEstado}
+                      onChange={(e) => setVendorEstado(e.target.value as VendorOrderStatus)}
+                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white"
+                    >
+                      <option value="Programado">Programado</option>
+                      <option value="En proceso">En proceso</option>
+                      <option value="Finalizado">Finalizado</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                      Fecha de Inicio
+                    </label>
+                    <input
+                      type="date"
+                      value={vendorFechaInicio}
+                      onChange={(e) => setVendorFechaInicio(e.target.value)}
+                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm tabular-nums focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                      Fecha Fin / Entrega
+                    </label>
+                    <input
+                      type="date"
+                      value={vendorFechaFin}
+                      onChange={(e) => setVendorFechaFin(e.target.value)}
+                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm tabular-nums focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                    Descripción / Detalle del Servicio
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={vendorDescripcion}
+                    onChange={(e) => setVendorDescripcion(e.target.value)}
+                    placeholder="Alcance del trabajo, observaciones, repuestos o acuerdos..."
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white"
+                  />
+                </div>
+
+                <div className="space-y-2 pt-1">
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                    Fotos y Archivos Adjuntos (PDF, Word, Excel, Imágenes)
+                  </label>
+                  <input
+                    ref={vendorPhotosInputRef}
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      const picked = Array.from(e.target.files || []);
+                      e.target.value = '';
+                      if (picked.length > 0) setVendorFiles((prev) => [...prev, ...picked]);
+                    }}
+                  />
+                  <input
+                    ref={vendorFilesInputRef}
+                    type="file"
+                    accept="application/pdf,.pdf,.doc,.docx,.xls,.xlsx,.csv,.txt,image/*"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      const picked = Array.from(e.target.files || []);
+                      e.target.value = '';
+                      if (picked.length > 0) setVendorFiles((prev) => [...prev, ...picked]);
+                    }}
+                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => vendorPhotosInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-bold cursor-pointer"
+                    >
+                      <Camera className="w-3.5 h-3.5" />
+                      <span>+ Agregar Fotos</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => vendorFilesInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 text-xs font-bold cursor-pointer"
+                    >
+                      <Paperclip className="w-3.5 h-3.5" />
+                      <span>+ Adjuntar Documentos</span>
+                    </button>
+                  </div>
+                  {vendorFiles.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {vendorFiles.map((f, fIdx) => (
+                        <span
+                          key={`${f.name}-${fIdx}`}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-800"
+                        >
+                          <span className="truncate max-w-[180px]">{f.name}</span>
+                          <button
+                            type="button"
+                            onClick={() => setVendorFiles((prev) => prev.filter((_, idx) => idx !== fIdx))}
+                            className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="pt-4 border-t border-slate-100 flex items-center justify-end gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setIsModalOpen(false)}
+                    className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-semibold rounded-xl transition-colors cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingVendor}
+                    className="inline-flex items-center gap-2 px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-semibold rounded-xl shadow-md cursor-pointer"
+                  >
+                    {isSavingVendor && <Loader2 className="w-4 h-4 animate-spin" />}
+                    <span>{isSavingVendor ? 'Guardando...' : 'Guardar Proveedor Externo'}</span>
+                  </button>
+                </div>
+              </form>
+            ) : (
             <form onSubmit={handleSaveTask} className="p-6 overflow-y-auto space-y-5 flex-1 text-slate-900">
               {formError && (
                 <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium rounded-xl flex items-center gap-2">
@@ -3616,6 +4059,7 @@ export const TasksView: React.FC = () => {
                 </button>
               </div>
             </form>
+            )}
           </div>
         </div>
       )}
@@ -3960,6 +4404,16 @@ export const TasksView: React.FC = () => {
               <div className="flex items-center gap-2 shrink-0 flex-wrap">
                 <button
                   type="button"
+                  onClick={() => setMigratingTask(activeTask)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold shadow-md transition-all active:scale-95 cursor-pointer shrink-0"
+                  title="Trasladar esta tarea con sus fotos y fechas al módulo de Proveedores externos"
+                >
+                  <ArrowRightLeft className="w-3.5 h-3.5 text-white" />
+                  <span>Pasar a Proveedores</span>
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => handleDownloadTaskPdf(activeTask)}
                   disabled={downloadingTaskId === activeTask.id}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold shadow-md transition-all active:scale-95 cursor-pointer disabled:opacity-50 shrink-0"
@@ -4115,7 +4569,13 @@ export const TasksView: React.FC = () => {
                           onClick={() => setPreviewImage(photo)}
                           className="relative w-16 h-16 rounded-xl overflow-hidden border border-slate-200 shrink-0 group focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
                         >
-                          <img src={photo} alt={`Foto inicial ${pIdx + 1}`} className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
+                          <img
+                            src={withImageSizeVariant(photo, 'thumb')}
+                            alt={`Foto inicial ${pIdx + 1}`}
+                            loading="lazy"
+                            decoding="async"
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                          />
                           <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                             <Maximize2 className="w-3.5 h-3.5 text-white" />
                           </div>
@@ -4197,7 +4657,13 @@ export const TasksView: React.FC = () => {
                           onClick={() => setPreviewImage(photo)}
                           className="relative w-16 h-16 rounded-xl overflow-hidden border-2 border-emerald-400 shrink-0 group focus:outline-none cursor-pointer"
                         >
-                          <img src={photo} alt={`Resultado ${pIdx + 1}`} className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
+                          <img
+                            src={withImageSizeVariant(photo, 'thumb')}
+                            alt={`Resultado ${pIdx + 1}`}
+                            loading="lazy"
+                            decoding="async"
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                          />
                           <span className="absolute bottom-0 right-0 bg-emerald-600 text-white text-[9px] px-1 rounded-tl font-bold">
                             Fin
                           </span>
@@ -4298,7 +4764,13 @@ export const TasksView: React.FC = () => {
                                 onClick={() => setPreviewImage(photo)}
                                 className="relative w-16 h-16 rounded-xl overflow-hidden border border-slate-200 shrink-0 group focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
                               >
-                                <img src={photo} alt={`Foto avance ${pIdx + 1}`} className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
+                                <img
+                                  src={withImageSizeVariant(photo, 'thumb')}
+                                  alt={`Foto avance ${pIdx + 1}`}
+                                  loading="lazy"
+                                  decoding="async"
+                                  className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                                />
                                 <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                                   <Maximize2 className="w-3.5 h-3.5 text-white" />
                                 </div>
@@ -4493,29 +4965,39 @@ export const TasksView: React.FC = () => {
       />
 
       {/* ========================================================================= */}
-      {/* MODAL: IMAGE PREVIEW ZOOM */}
+      {/* MODAL: VISOR UNIVERSAL / FOTO AMPLIADA */}
       {/* ========================================================================= */}
-      {previewImage && (
-        <div 
-          onClick={() => setPreviewImage(null)}
-          className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-md flex items-center justify-center p-4 cursor-zoom-out animate-fade-in"
-        >
-          <div className="relative max-w-4xl max-h-[90vh]">
-            <img 
-              src={previewImage} 
-              alt="Foto ampliada" 
-              className="max-w-full max-h-[85vh] object-contain rounded-xl shadow-2xl" 
-            />
-            <button
-              type="button"
-              onClick={() => setPreviewImage(null)}
-              className="absolute top-3 right-3 p-2 bg-black/60 text-white rounded-full hover:bg-black/80 transition-colors"
-            >
-              <X className="w-5 h-5" />
-            </button>
-          </div>
-        </div>
-      )}
+      <UniversalFileViewerModal
+        isOpen={Boolean(previewImage)}
+        onClose={() => setPreviewImage(null)}
+        file={
+          previewImage
+            ? {
+                name: 'Evidencia de Tarea.jpg',
+                url: previewImage,
+                mimeType: 'image/jpeg'
+              }
+            : null
+        }
+      />
+
+      {/* ========================================================================= */}
+      {/* MODAL: PASAR TAREA INTERNA A PROVEEDORES EXTERNOS */}
+      {/* ========================================================================= */}
+      <PasarAProveedoresModal
+        key={migratingTask?.id || 'none'}
+        task={migratingTask}
+        onClose={() => setMigratingTask(null)}
+        onMigrated={(createdOrder) => {
+          setVendorOrders((prev) => [
+            createdOrder,
+            ...prev.filter((o) => o.id !== createdOrder.id)
+          ]);
+          if (activeTaskId && migratingTask && activeTaskId === migratingTask.id) {
+            setActiveTaskId(null);
+          }
+        }}
+      />
 
       {/* ========================================================================= */}
       {/* MODAL: SELECTOR FUTURISTA DE FECHA Y HORA */}

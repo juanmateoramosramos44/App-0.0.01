@@ -675,3 +675,37 @@ export interface BitacoraEntry {
   updatedAt?: string;
   updatedBy?: string;
 }
+
+export type VendorOrderStatus = 'Programado' | 'En proceso' | 'Finalizado';
+
+export interface ExternalVendorAttachment {
+  id: string;
+  ordenId: string;
+  nombreArchivo: string;
+  tipoMime: string;
+  tamano: number;
+  esFoto: boolean;
+  storedFileId?: string | null;
+  url: string;
+  thumbUrl?: string;
+  downloadUrl: string;
+  creadoEn: string;
+}
+
+export interface ExternalVendorOrder {
+  id: string;
+  empresa: string;
+  tecnicoContacto: string;
+  titulo: string;
+  descripcion: string;
+  areaEquipo: string;
+  fechaInicio: string;
+  fechaFin: string;
+  estado: VendorOrderStatus;
+  creadoPorId: string;
+  creadoPor: string;
+  tareaOrigenId?: string | null;
+  creadoEn: string;
+  actualizadoEn: string;
+  adjuntos: ExternalVendorAttachment[];
+}

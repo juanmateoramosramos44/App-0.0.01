@@ -37,7 +37,7 @@ const MemoRoundPhotoImg = React.memo<{
   alt: string;
   className?: string;
 }>(({ src, alt, className }) => {
-  const resolvedSrc = useResolvedRoundPhotoUrl(src);
+  const resolvedSrc = useResolvedRoundPhotoUrl(src, 'thumb');
   if (!resolvedSrc) {
     return <div className={className ? `${className} bg-slate-200` : 'w-full h-full bg-slate-200'} />;
   }
@@ -45,7 +45,7 @@ const MemoRoundPhotoImg = React.memo<{
     <img
       src={resolvedSrc}
       alt={alt}
-      loading="eager"
+      loading="lazy"
       decoding="async"
       className={className}
     />
@@ -241,7 +241,7 @@ export const RoundCheckpointCard: React.FC<RoundCheckpointCardProps> = React.mem
   return (
     <div
       id={`checkpoint-item-${chk.id}`}
-      className={`rounded-xl border-2 overflow-hidden transition-all duration-300 ${
+      className={`cv-auto rounded-xl border-2 overflow-hidden transition-all duration-300 ${
         isHighlighted
           ? 'border-amber-500 ring-4 ring-amber-400/80 ring-offset-2 bg-amber-50/40 shadow-xl'
           : isAlarm

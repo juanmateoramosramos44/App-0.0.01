@@ -121,7 +121,7 @@ export async function loadDocumentBinaryDetailed(
   }
 
   const fetchPromise = (async (): Promise<DocumentBinaryLoadResult> => {
-    let targetUrl = doc.viewUrl || `/api/files/${encodeURIComponent(targetId)}/view`;
+    let targetUrl = doc.viewUrl || `/api/archivos/${encodeURIComponent(targetId)}/ver`;
     const params: string[] = [];
     if (versionKey && !targetUrl.includes('v=')) {
       params.push(`v=${encodeURIComponent(versionKey)}`);
@@ -140,7 +140,7 @@ export async function loadDocumentBinaryDetailed(
 
     try {
       const res = await fetch(targetUrl, {
-        cache: forceRefresh ? 'reload' : 'no-store',
+        cache: forceRefresh ? 'reload' : 'default',
         signal: controller.signal
       });
       if (!res.ok) {

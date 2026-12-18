@@ -332,6 +332,7 @@ interface MaintenanceContextType {
   addTask: (task: Omit<MaintenanceTask, 'id' | 'createdAt'> & { createdAt?: string }) => Promise<void>;
   updateTask: (id: string, data: Partial<MaintenanceTask>) => Promise<void>;
   deleteTask: (id: string) => Promise<void>;
+  removeMigratedTaskLocally: (taskId: string) => void;
   toggleTaskChecklistItem: (taskId: string, itemId: string) => Promise<void>;
   addTaskComment: (taskId: string, text: string, photos?: string[]) => Promise<void>;
   startTask: (id: string) => Promise<MaintenanceTask | null>;
@@ -7109,6 +7110,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             setTasks(updated);
             localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(updated));
             idbSet(STORAGE_KEYS.TASKS, updated).catch(() => {});
+          } else if (payload && (payload.type === 'proveedor_updated' || payload.type === 'proveedor_deleted')) {
+            try {
+              window.dispatchEvent(new CustomEvent('mantepro:proveedores_updated', { detail: payload }));
+            } catch {}
           } else if (payload && payload.type === 'incident_updated' && payload.incident) {
             const incomingInc = payload.incident as Incident;
             if (getDeletedIncidentIds().has(incomingInc.id) || isRecentlyLocallyDeleted(incomingInc.id)) return;
@@ -9575,6 +9580,23 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       });
     } catch {}
   };
+
+  const removeMigratedTaskLocally = useCallback((taskId: string) => {
+    if (!taskId) return;
+    localActionIds.current.delete(taskId);
+    trackLocalDeletion(taskId);
+    markDeletedTaskId(taskId);
+    const updated = (tasksRef.current || []).filter(item => item.id !== taskId);
+    tasksRef.current = updated;
+    setTasks(updated);
+    try {
+      localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(updated));
+    } catch {}
+    idbSet(STORAGE_KEYS.TASKS, updated).catch(() => {});
+    try {
+      roundsChannel.current?.postMessage({ type: 'task_deleted', taskId });
+    } catch {}
+  }, []);
 
   const toggleTaskChecklistItem = async (taskId: string, itemId: string) => {
     const task = (tasksRef.current || []).find(t => t.id === taskId);
@@ -12820,6 +12842,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         addTask,
         updateTask,
         deleteTask,
+        removeMigratedTaskLocally,
         toggleTaskChecklistItem,
         addTaskComment,
         startTask,

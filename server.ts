@@ -5,6 +5,7 @@ import path from "path";
 import fs from "fs";
 import multer from "multer";
 import { Readable } from "stream";
+import sharp from "sharp";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import webpush from "web-push";
@@ -460,6 +461,37 @@ async function initPostgresSchema() {
           CREATE INDEX IF NOT EXISTS idx_notifications_user_read_created ON notifications(user_id, is_read, created_at DESC);
           CREATE INDEX IF NOT EXISTS idx_notifications_queue_created ON notifications_queue(created_at DESC);
           CREATE INDEX IF NOT EXISTS idx_bitacora_updated ON bitacora_tecnica(updated_at DESC);
+          CREATE TABLE IF NOT EXISTS ordenes_proveedores_externos (
+            id VARCHAR(255) PRIMARY KEY,
+            empresa TEXT NOT NULL,
+            tecnico_contacto TEXT,
+            titulo TEXT NOT NULL,
+            descripcion TEXT,
+            area_equipo TEXT,
+            fecha_inicio VARCHAR(64),
+            fecha_fin VARCHAR(64),
+            estado VARCHAR(40) NOT NULL DEFAULT 'Programado',
+            creado_por_id VARCHAR(255),
+            creado_por TEXT,
+            tarea_origen_id VARCHAR(255),
+            creado_en TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            actualizado_en TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+          );
+          CREATE TABLE IF NOT EXISTS ordenes_proveedores_adjuntos (
+            id VARCHAR(255) PRIMARY KEY,
+            orden_id VARCHAR(255) NOT NULL REFERENCES ordenes_proveedores_externos(id) ON DELETE CASCADE,
+            nombre_archivo TEXT NOT NULL,
+            tipo_mime TEXT NOT NULL DEFAULT 'application/octet-stream',
+            tamano BIGINT NOT NULL DEFAULT 0,
+            es_foto BOOLEAN NOT NULL DEFAULT FALSE,
+            datos_binarios BYTEA,
+            stored_file_id VARCHAR(255),
+            creado_en TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+          );
+          CREATE INDEX IF NOT EXISTS idx_ordenes_prov_estado_fecha ON ordenes_proveedores_externos(estado, actualizado_en DESC);
+          CREATE INDEX IF NOT EXISTS idx_ordenes_prov_origen_task ON ordenes_proveedores_externos(tarea_origen_id);
+          CREATE INDEX IF NOT EXISTS idx_ordenes_prov_adjuntos_orden ON ordenes_proveedores_adjuntos(orden_id, creado_en ASC);
+          CREATE INDEX IF NOT EXISTS idx_ordenes_prov_adjuntos_sf ON ordenes_proveedores_adjuntos(stored_file_id);
         `);
 
         // Non-destructive one-time backfill of original_xlsx_buffer from sf-master-<id> or stored_file_id
@@ -1299,10 +1331,18 @@ function stripHeavyTaskDataUrisServer(task: any): any {
     Array.isArray(arr)
       ? arr.filter((p: any) => typeof p === 'string' && !(p.startsWith('data:image/') && p.length > 1024))
       : arr;
+  const cleanComments = Array.isArray(task.comments)
+    ? task.comments.map((c: any) =>
+        c && Array.isArray(c.photos)
+          ? { ...c, photos: cleanPhotoArr(c.photos) }
+          : c
+      )
+    : task.comments;
   return {
     ...task,
     ...(Array.isArray(task.photos) ? { photos: cleanPhotoArr(task.photos) } : {}),
-    ...(Array.isArray(task.completionPhotos) ? { completionPhotos: cleanPhotoArr(task.completionPhotos) } : {})
+    ...(Array.isArray(task.completionPhotos) ? { completionPhotos: cleanPhotoArr(task.completionPhotos) } : {}),
+    ...(Array.isArray(cleanComments) ? { comments: cleanComments } : {})
   };
 }
 
@@ -4326,6 +4366,8 @@ app.post("/api/tasks", async (req, res) => {
         if (!forceRestore) {
           const delCheck = await client.query('SELECT 1 FROM deleted_ids WHERE id = $1 LIMIT 1', [rawTask.id]);
           if (delCheck.rows && delCheck.rows.length > 0) continue;
+          const migCheck = await client.query('SELECT 1 FROM ordenes_proveedores_externos WHERE tarea_origen_id = $1 LIMIT 1', [rawTask.id]).catch(() => null);
+          if (migCheck?.rows && migCheck.rows.length > 0) continue;
         } else {
           await client.query('DELETE FROM deleted_ids WHERE id = $1', [rawTask.id]);
           unregisterDeletion(rawTask.id);
@@ -6777,6 +6819,34 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
     } catch {}
   }
 
+  // 4. Check ordenes_proveedores_adjuntos (external vendor photos & universal attachments)
+  if (!doc && pgPool) {
+    try {
+      const paQ = await pgPool.query(
+        `SELECT pa.id, pa.nombre_archivo, pa.tipo_mime, pa.datos_binarios, pa.stored_file_id,
+                sf.file_data AS sf_file_data, sf.mime_type AS sf_mime_type, sf.original_name AS sf_original_name, sf.checksum AS sf_checksum
+         FROM ordenes_proveedores_adjuntos pa
+         LEFT JOIN stored_files sf ON sf.id = pa.stored_file_id
+         WHERE pa.id = $1 OR pa.stored_file_id = $1
+         LIMIT 1`,
+        [id]
+      );
+      if (paQ.rows && paQ.rows[0]) {
+        const r = paQ.rows[0];
+        const bin = r.datos_binarios || r.sf_file_data;
+        if (bin) {
+          const buffer = Buffer.isBuffer(bin) ? bin : Buffer.from(bin);
+          const { fileName, ext, rawMime } = resolveFileMetaServer(
+            r.nombre_archivo || r.sf_original_name || id,
+            r.tipo_mime || r.sf_mime_type
+          );
+          const checksum = r.sf_checksum || crypto.createHash('sha256').update(buffer).digest('hex');
+          return { ok: true, status: 200, buffer, fileName, rawMime, ext, checksum };
+        }
+      }
+    } catch {}
+  }
+
   if (!doc && Array.isArray(store.uploadedDocuments)) {
     doc = store.uploadedDocuments.find((d: any) => d && (d.id === id || d.storedFileId === id));
   }
@@ -6791,28 +6861,99 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
   return { ok: true, status: 200, doc, buffer, fileName, rawMime, ext, checksum };
 }
 
-function streamBinaryResponse(
+const IMAGE_VARIANT_CACHE_MAX = 160;
+const imageVariantCache = new Map<string, { buffer: Buffer; mimeType: string; checksum: string }>();
+
+async function getImageVariantServer(
+  buffer: Buffer,
+  rawMime: string,
+  ext: string,
+  checksum: string,
+  sizeParam: string
+): Promise<{ buffer: Buffer; mimeType: string; checksum: string }> {
+  const cleanSize = sizeParam === 'thumb' ? 'thumb' : sizeParam === 'full' ? 'full' : '';
+  const isResizableRaster =
+    Boolean(cleanSize) &&
+    rawMime.startsWith('image/') &&
+    ext !== 'svg' &&
+    ext !== 'gif' &&
+    !rawMime.includes('svg') &&
+    !rawMime.includes('gif');
+
+  if (!isResizableRaster) {
+    return { buffer, mimeType: rawMime, checksum };
+  }
+
+  const cacheKey = `${checksum}:${cleanSize}`;
+  const cached = imageVariantCache.get(cacheKey);
+  if (cached) {
+    imageVariantCache.delete(cacheKey);
+    imageVariantCache.set(cacheKey, cached);
+    return cached;
+  }
+
+  try {
+    const maxDim = cleanSize === 'thumb' ? 320 : 1600;
+    const quality = cleanSize === 'thumb' ? 78 : 84;
+    const outBuffer = await sharp(buffer)
+      .rotate()
+      .resize(maxDim, maxDim, { fit: 'inside', withoutEnlargement: true })
+      .webp({ quality })
+      .toBuffer();
+
+    const variantChecksum = `${checksum}-${cleanSize}`;
+    const entry = { buffer: outBuffer, mimeType: 'image/webp', checksum: variantChecksum };
+    if (imageVariantCache.size >= IMAGE_VARIANT_CACHE_MAX) {
+      const oldestKey = imageVariantCache.keys().next().value;
+      if (oldestKey) imageVariantCache.delete(oldestKey);
+    }
+    imageVariantCache.set(cacheKey, entry);
+    return entry;
+  } catch {
+    return { buffer, mimeType: rawMime, checksum };
+  }
+}
+
+async function streamBinaryResponse(
   req: express.Request,
   res: express.Response,
   resolved: { buffer?: Buffer; fileName?: string; rawMime?: string; ext?: string; checksum?: string },
   disposition: 'inline' | 'attachment'
 ) {
-  const buffer = resolved.buffer!;
+  let buffer = resolved.buffer!;
   const fileName = resolved.fileName || 'documento';
-  const rawMime = resolved.rawMime || 'application/octet-stream';
+  let rawMime = resolved.rawMime || 'application/octet-stream';
   const ext = resolved.ext || '';
-  const checksum = resolved.checksum || crypto.createHash('sha256').update(buffer).digest('hex');
-  const etag = `"${checksum}"`;
+  let checksum = resolved.checksum || crypto.createHash('sha256').update(buffer).digest('hex');
 
+  const sizeParam = typeof req.query.size === 'string' ? req.query.size.trim().toLowerCase() : '';
+  if (disposition === 'inline' && (sizeParam === 'thumb' || sizeParam === 'full')) {
+    const variant = await getImageVariantServer(buffer, rawMime, ext, checksum, sizeParam);
+    buffer = variant.buffer;
+    rawMime = variant.mimeType;
+    checksum = variant.checksum;
+  }
+
+  const etag = `"${checksum}"`;
   res.setTimeout(0);
-  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
-  res.setHeader("Pragma", "no-cache");
-  res.setHeader("Expires", "0");
+
+  const forceFresh = req.query.nocache !== undefined || req.query.force === '1';
+  if (forceFresh) {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+  } else if (disposition === 'inline' && (sizeParam === 'thumb' || sizeParam === 'full' || req.query.v !== undefined)) {
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+  } else if (disposition === 'inline') {
+    res.setHeader("Cache-Control", "private, max-age=86400, must-revalidate");
+  } else {
+    res.setHeader("Cache-Control", "no-store");
+  }
+
   res.setHeader("ETag", etag);
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Accept-Ranges", "bytes");
 
-  const forceFresh = req.query.nocache !== undefined || req.query.force === '1';
   if (!forceFresh && disposition === 'inline' && req.headers['if-none-match'] === etag && !req.headers.range) {
     return res.status(304).end();
   }
@@ -6866,6 +7007,15 @@ function streamBinaryResponse(
 }
 
 app.get("/api/files/:id/view", async (req, res) => {
+  const resolved = await resolveStoredDocumentBinary(req.params.id);
+  if (!resolved.ok || !resolved.buffer) {
+    return res.status(resolved.status).json({ error: resolved.error || "Archivo no encontrado en el servidor", code: "FILE_NOT_FOUND" });
+  }
+  const wantsDownload = req.query.download === '1' || req.query.download === 'true';
+  return streamBinaryResponse(req, res, resolved, wantsDownload ? 'attachment' : 'inline');
+});
+
+app.get("/api/archivos/:id/ver", async (req, res) => {
   const resolved = await resolveStoredDocumentBinary(req.params.id);
   if (!resolved.ok || !resolved.buffer) {
     return res.status(resolved.status).json({ error: resolved.error || "Archivo no encontrado en el servidor", code: "FILE_NOT_FOUND" });
@@ -8168,14 +8318,14 @@ app.get("/api/rounds", async (_req, res) => {
         .filter((r: any) => r && r.id && !deletedSet.has(r.id));
       sortRoundsDescendingInPlace(pgRounds);
       store.rounds = pgRounds;
-      return res.json(pgRounds);
+      return res.json(pgRounds.map((r: any) => buildLiteRoundServer(r, false)));
     } catch (e) {
       console.warn("[PostgreSQL] Notice loading rounds from DB:", (e as any)?.message || e);
     }
   }
   const fallbackRounds = (store.rounds || []).filter((r: any) => r && r.id && !deletedSet.has(r.id));
   sortRoundsDescendingInPlace(fallbackRounds);
-  res.json(fallbackRounds);
+  res.json(fallbackRounds.map((r: any) => buildLiteRoundServer(r, false)));
 });
 
 // 2. Incidents
@@ -8965,6 +9115,20 @@ async function executeTaskMutationServer(params: {
     if (Array.isArray(cleanUpdates.completionPhotos) && cleanUpdates.completionPhotos.some((p: any) => typeof p === 'string' && p.startsWith('data:image/'))) {
       cleanUpdates.completionPhotos = await persistInlinePhotoListToStoredFilesServer(`task-${id}-close`, cleanUpdates.completionPhotos, dbClient);
     }
+    if (Array.isArray(cleanUpdates.comments)) {
+      const persistedComments = [];
+      for (const c of cleanUpdates.comments) {
+        if (c && Array.isArray(c.photos) && c.photos.some((p: any) => typeof p === 'string' && p.startsWith('data:image/'))) {
+          persistedComments.push({
+            ...c,
+            photos: await persistInlinePhotoListToStoredFilesServer(`task-${id}-cmt`, c.photos, dbClient)
+          });
+        } else {
+          persistedComments.push(c);
+        }
+      }
+      cleanUpdates.comments = persistedComments;
+    }
 
     const mergedRaw: any = {
       ...(existing || {}),
@@ -9580,6 +9744,495 @@ app.post("/api/tasks/:id/review", async (req, res) => {
 
 app.put("/api/tasks/:id", handleUpdateTaskRoute);
 app.patch("/api/tasks/:id", handleUpdateTaskRoute);
+
+// =========================================================================
+// 4B. PROVEEDORES EXTERNOS (ÓRDENES SEPARADAS + MIGRACIÓN TRANSACCIONAL)
+// =========================================================================
+function mapProveedorAttachmentRowServer(row: any) {
+  const id = String(row.id);
+  const esFoto = Boolean(row.es_foto);
+  return {
+    id,
+    ordenId: String(row.orden_id),
+    nombreArchivo: String(row.nombre_archivo || 'archivo'),
+    tipoMime: String(row.tipo_mime || 'application/octet-stream'),
+    tamano: Number(row.tamano || 0),
+    esFoto,
+    storedFileId: row.stored_file_id || null,
+    url: `/api/archivos/${encodeURIComponent(id)}/ver`,
+    thumbUrl: esFoto ? `/api/archivos/${encodeURIComponent(id)}/ver?size=thumb` : undefined,
+    downloadUrl: `/api/archivos/${encodeURIComponent(id)}/ver?download=1`,
+    creadoEn: row.creado_en ? new Date(row.creado_en).toISOString() : new Date().toISOString()
+  };
+}
+
+function mapProveedorOrderRowServer(row: any, adjuntosRows: any[] = []) {
+  return {
+    id: String(row.id),
+    empresa: String(row.empresa || ''),
+    tecnicoContacto: row.tecnico_contacto ? String(row.tecnico_contacto) : '',
+    titulo: String(row.titulo || ''),
+    descripcion: row.descripcion ? String(row.descripcion) : '',
+    areaEquipo: row.area_equipo ? String(row.area_equipo) : '',
+    fechaInicio: row.fecha_inicio ? String(row.fecha_inicio) : '',
+    fechaFin: row.fecha_fin ? String(row.fecha_fin) : '',
+    estado: String(row.estado || 'Programado'),
+    creadoPorId: row.creado_por_id ? String(row.creado_por_id) : '',
+    creadoPor: row.creado_por ? String(row.creado_por) : '',
+    tareaOrigenId: row.tarea_origen_id ? String(row.tarea_origen_id) : null,
+    creadoEn: row.creado_en ? new Date(row.creado_en).toISOString() : new Date().toISOString(),
+    actualizadoEn: row.actualizado_en ? new Date(row.actualizado_en).toISOString() : new Date().toISOString(),
+    adjuntos: adjuntosRows.map(mapProveedorAttachmentRowServer)
+  };
+}
+
+async function fetchProveedorOrderWithAdjuntosServer(orderId: string, runner?: pg.PoolClient) {
+  const exec = runner || pgPool;
+  if (!exec) return null;
+  const oRes = await exec.query(`SELECT * FROM ordenes_proveedores_externos WHERE id = $1 LIMIT 1`, [orderId]);
+  if (!oRes.rows?.[0]) return null;
+  const aRes = await exec.query(
+    `SELECT id, orden_id, nombre_archivo, tipo_mime, tamano, es_foto, stored_file_id, creado_en
+     FROM ordenes_proveedores_adjuntos
+     WHERE orden_id = $1
+     ORDER BY creado_en ASC`,
+    [orderId]
+  );
+  return mapProveedorOrderRowServer(oRes.rows[0], aRes.rows || []);
+}
+
+function normalizeVendorEstadoServer(raw?: any): 'Programado' | 'En proceso' | 'Finalizado' {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'finalizado' || s === 'completada' || s === 'completado' || s === 'cerrada') return 'Finalizado';
+  if (s === 'en proceso' || s === 'en_proceso' || s === 'en_progreso' || s === 'in_progress') return 'En proceso';
+  return 'Programado';
+}
+
+function isPhotoMimeOrNameServer(mimeType?: string, fileName?: string): boolean {
+  const m = String(mimeType || '').toLowerCase();
+  if (m.startsWith('image/') && !m.includes('svg')) return true;
+  const ext = String(fileName || '').split('.').pop()?.toLowerCase() || '';
+  return ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'].includes(ext);
+}
+
+app.get("/api/proveedores", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!pgPool) return res.json([]);
+  try {
+    const qParam = String(req.query.q || '').trim();
+    const estadoParam = String(req.query.estado || '').trim();
+    const conditions: string[] = [];
+    const values: any[] = [];
+    if (qParam) {
+      values.push(`%${qParam}%`);
+      const p = `$${values.length}`;
+      conditions.push(`(empresa ILIKE ${p} OR titulo ILIKE ${p} OR COALESCE(descripcion,'') ILIKE ${p} OR COALESCE(area_equipo,'') ILIKE ${p} OR COALESCE(tecnico_contacto,'') ILIKE ${p})`);
+    }
+    if (estadoParam && estadoParam !== 'Todos') {
+      values.push(normalizeVendorEstadoServer(estadoParam));
+      conditions.push(`estado = $${values.length}`);
+    }
+    const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const oRes = await pgPool.query(
+      `SELECT * FROM ordenes_proveedores_externos ${whereSql} ORDER BY actualizado_en DESC, creado_en DESC`,
+      values
+    );
+    const orders = oRes.rows || [];
+    if (orders.length === 0) return res.json([]);
+    const ids = orders.map((o: any) => String(o.id));
+    const aRes = await pgPool.query(
+      `SELECT id, orden_id, nombre_archivo, tipo_mime, tamano, es_foto, stored_file_id, creado_en
+       FROM ordenes_proveedores_adjuntos
+       WHERE orden_id = ANY($1::text[])
+       ORDER BY creado_en ASC`,
+      [ids]
+    );
+    const byOrder = new Map<string, any[]>();
+    for (const row of (aRes.rows || [])) {
+      const k = String(row.orden_id);
+      if (!byOrder.has(k)) byOrder.set(k, []);
+      byOrder.get(k)!.push(row);
+    }
+    return res.json(orders.map((o: any) => mapProveedorOrderRowServer(o, byOrder.get(String(o.id)) || [])));
+  } catch (err: any) {
+    console.error("[GET /api/proveedores] Error:", err?.message || err);
+    return res.status(500).json({ error: "Error consultando órdenes de proveedores" });
+  }
+});
+
+app.get("/api/proveedores/:id", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!pgPool) return res.status(404).json({ error: "Orden no encontrada" });
+  try {
+    const orden = await fetchProveedorOrderWithAdjuntosServer(req.params.id);
+    if (!orden) return res.status(404).json({ error: "Orden de proveedor no encontrada" });
+    return res.json(orden);
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || "Error obteniendo orden de proveedor" });
+  }
+});
+
+app.post("/api/proveedores", uploadMemory.array('files', 30), async (req, res) => {
+  if (!pgPool) return res.status(503).json({ error: "PostgreSQL no disponible" });
+  const body = (req.body && typeof req.body === 'object') ? req.body : {};
+  const empresa = String(body.empresa || '').trim();
+  const titulo = String(body.titulo || '').trim();
+  if (!empresa) return res.status(400).json({ error: "La empresa o proveedor es obligatoria." });
+  if (!titulo) return res.status(400).json({ error: "El trabajo a realizar / título es obligatorio." });
+
+  const actor = await resolveRequestActorServer(req);
+  const ordenId = String(body.id || `prov-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`).trim();
+  const tecnicoContacto = String(body.tecnicoContacto || body.tecnico_contacto || '').trim();
+  const descripcion = String(body.descripcion || '').trim();
+  const areaEquipo = String(body.areaEquipo || body.area_equipo || '').trim();
+  const fechaInicio = String(body.fechaInicio || body.fecha_inicio || '').trim();
+  const fechaFin = String(body.fechaFin || body.fecha_fin || '').trim();
+  const estado = normalizeVendorEstadoServer(body.estado);
+  const creadoPorId = actor?.id || (body.creadoPorId ? String(body.creadoPorId) : '');
+  const creadoPor = actor?.displayName || actor?.name || (body.creadoPor ? String(body.creadoPor) : 'Equipo');
+  const uploadedFiles = Array.isArray((req as any).files) ? (req as any).files as Express.Multer.File[] : [];
+
+  const client = await pgPool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(
+      `INSERT INTO ordenes_proveedores_externos
+         (id, empresa, tecnico_contacto, titulo, descripcion, area_equipo, fecha_inicio, fecha_fin, estado, creado_por_id, creado_por, creado_en, actualizado_en)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+      [ordenId, empresa, tecnicoContacto, titulo, descripcion, areaEquipo, fechaInicio, fechaFin, estado, creadoPorId, creadoPor]
+    );
+
+    for (let i = 0; i < uploadedFiles.length; i++) {
+      const f = uploadedFiles[i];
+      if (!f || !f.buffer || f.buffer.length === 0) continue;
+      const meta = resolveFileMetaServer(f.originalname || `adjunto_${i + 1}`, f.mimetype);
+      const adjId = `pa-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 7)}`;
+      const esFoto = isPhotoMimeOrNameServer(meta.rawMime, meta.fileName);
+      await client.query(
+        `INSERT INTO ordenes_proveedores_adjuntos
+           (id, orden_id, nombre_archivo, tipo_mime, tamano, es_foto, datos_binarios, creado_en)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)`,
+        [adjId, ordenId, meta.fileName, meta.rawMime, f.buffer.length, esFoto, f.buffer]
+      );
+    }
+
+    const orden = await fetchProveedorOrderWithAdjuntosServer(ordenId, client);
+    await client.query('COMMIT');
+    const clientId = req.headers['x-client-id'] || null;
+    broadcastSse({ type: 'proveedor_updated', orden, clientId, time: Date.now() });
+    return res.json({ ok: true, orden });
+  } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error("[POST /api/proveedores] ROLLBACK:", err?.message || err);
+    return res.status(500).json({ error: err?.message || "No se pudo crear la orden de proveedor" });
+  } finally {
+    client.release();
+  }
+});
+
+const handleUpdateProveedorRoute = async (req: express.Request, res: express.Response) => {
+  if (!pgPool) return res.status(503).json({ error: "PostgreSQL no disponible" });
+  const { id } = req.params;
+  const body = (req.body && typeof req.body === 'object') ? req.body : {};
+  const client = await pgPool.connect();
+  try {
+    await client.query('BEGIN');
+    const existingRes = await client.query(`SELECT * FROM ordenes_proveedores_externos WHERE id = $1 FOR UPDATE`, [id]);
+    if (!existingRes.rows?.[0]) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: "Orden de proveedor no encontrada" });
+    }
+    const cur = existingRes.rows[0];
+    const nextEmpresa = body.empresa !== undefined ? String(body.empresa).trim() : cur.empresa;
+    const nextContacto = (body.tecnicoContacto ?? body.tecnico_contacto) !== undefined
+      ? String(body.tecnicoContacto ?? body.tecnico_contacto).trim()
+      : cur.tecnico_contacto;
+    const nextTitulo = body.titulo !== undefined ? String(body.titulo).trim() : cur.titulo;
+    const nextDesc = body.descripcion !== undefined ? String(body.descripcion).trim() : cur.descripcion;
+    const nextArea = (body.areaEquipo ?? body.area_equipo) !== undefined
+      ? String(body.areaEquipo ?? body.area_equipo).trim()
+      : cur.area_equipo;
+    const nextInicio = (body.fechaInicio ?? body.fecha_inicio) !== undefined
+      ? String(body.fechaInicio ?? body.fecha_inicio).trim()
+      : cur.fecha_inicio;
+    const nextFin = (body.fechaFin ?? body.fecha_fin) !== undefined
+      ? String(body.fechaFin ?? body.fecha_fin).trim()
+      : cur.fecha_fin;
+    const nextEstado = body.estado !== undefined ? normalizeVendorEstadoServer(body.estado) : cur.estado;
+
+    if (!nextEmpresa || !nextTitulo) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: "Empresa y título son obligatorios." });
+    }
+
+    await client.query(
+      `UPDATE ordenes_proveedores_externos
+       SET empresa = $2,
+           tecnico_contacto = $3,
+           titulo = $4,
+           descripcion = $5,
+           area_equipo = $6,
+           fecha_inicio = $7,
+           fecha_fin = $8,
+           estado = $9,
+           actualizado_en = CURRENT_TIMESTAMP
+       WHERE id = $1`,
+      [id, nextEmpresa, nextContacto, nextTitulo, nextDesc, nextArea, nextInicio, nextFin, nextEstado]
+    );
+    const orden = await fetchProveedorOrderWithAdjuntosServer(id, client);
+    await client.query('COMMIT');
+    const clientId = req.headers['x-client-id'] || null;
+    broadcastSse({ type: 'proveedor_updated', orden, clientId, time: Date.now() });
+    return res.json({ ok: true, orden });
+  } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {});
+    return res.status(500).json({ error: err?.message || "Error actualizando orden de proveedor" });
+  } finally {
+    client.release();
+  }
+};
+app.patch("/api/proveedores/:id", handleUpdateProveedorRoute);
+app.put("/api/proveedores/:id", handleUpdateProveedorRoute);
+
+app.post("/api/proveedores/:id/adjuntos", uploadMemory.array('files', 30), async (req, res) => {
+  if (!pgPool) return res.status(503).json({ error: "PostgreSQL no disponible" });
+  const { id } = req.params;
+  const uploadedFiles = Array.isArray((req as any).files) ? (req as any).files as Express.Multer.File[] : [];
+  if (uploadedFiles.length === 0) {
+    return res.status(400).json({ error: "No se recibieron archivos para adjuntar." });
+  }
+  const client = await pgPool.connect();
+  try {
+    await client.query('BEGIN');
+    const existsRes = await client.query(`SELECT id FROM ordenes_proveedores_externos WHERE id = $1 FOR UPDATE`, [id]);
+    if (!existsRes.rows?.[0]) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: "Orden de proveedor no encontrada" });
+    }
+    for (let i = 0; i < uploadedFiles.length; i++) {
+      const f = uploadedFiles[i];
+      if (!f || !f.buffer || f.buffer.length === 0) continue;
+      const meta = resolveFileMetaServer(f.originalname || `evidencia_${i + 1}`, f.mimetype);
+      const adjId = `pa-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 7)}`;
+      const esFoto = isPhotoMimeOrNameServer(meta.rawMime, meta.fileName);
+      await client.query(
+        `INSERT INTO ordenes_proveedores_adjuntos
+           (id, orden_id, nombre_archivo, tipo_mime, tamano, es_foto, datos_binarios, creado_en)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)`,
+        [adjId, id, meta.fileName, meta.rawMime, f.buffer.length, esFoto, f.buffer]
+      );
+    }
+    await client.query(`UPDATE ordenes_proveedores_externos SET actualizado_en = CURRENT_TIMESTAMP WHERE id = $1`, [id]);
+    const orden = await fetchProveedorOrderWithAdjuntosServer(id, client);
+    await client.query('COMMIT');
+    const clientId = req.headers['x-client-id'] || null;
+    broadcastSse({ type: 'proveedor_updated', orden, clientId, time: Date.now() });
+    return res.json({ ok: true, orden });
+  } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {});
+    return res.status(500).json({ error: err?.message || "Error subiendo adjuntos" });
+  } finally {
+    client.release();
+  }
+});
+
+app.delete("/api/proveedores/:id", async (req, res) => {
+  const actor = await requireStrictAdminActorServer(req, res);
+  if (!actor) return;
+  if (!pgPool) return res.status(503).json({ error: "PostgreSQL no disponible" });
+  try {
+    await pgPool.query(`DELETE FROM ordenes_proveedores_externos WHERE id = $1`, [req.params.id]);
+    const clientId = req.headers['x-client-id'] || null;
+    broadcastSse({ type: 'proveedor_deleted', id: req.params.id, clientId, time: Date.now() });
+    return res.json({ ok: true, id: req.params.id });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || "Error eliminando orden de proveedor" });
+  }
+});
+
+app.delete("/api/proveedores/:id/adjuntos/:adjuntoId", async (req, res) => {
+  const actor = await requireStrictAdminActorServer(req, res);
+  if (!actor) return;
+  if (!pgPool) return res.status(503).json({ error: "PostgreSQL no disponible" });
+  const client = await pgPool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(`DELETE FROM ordenes_proveedores_adjuntos WHERE id = $1 AND orden_id = $2`, [req.params.adjuntoId, req.params.id]);
+    await client.query(`UPDATE ordenes_proveedores_externos SET actualizado_en = CURRENT_TIMESTAMP WHERE id = $1`, [req.params.id]);
+    const orden = await fetchProveedorOrderWithAdjuntosServer(req.params.id, client);
+    await client.query('COMMIT');
+    const clientId = req.headers['x-client-id'] || null;
+    broadcastSse({ type: 'proveedor_updated', orden, clientId, time: Date.now() });
+    return res.json({ ok: true, orden });
+  } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {});
+    return res.status(500).json({ error: err?.message || "Error eliminando adjunto" });
+  } finally {
+    client.release();
+  }
+});
+
+app.post("/api/tareas/:id/pasar-a-proveedores", uploadMemory.array('files', 30), async (req, res) => {
+  if (!pgPool) return res.status(503).json({ error: "PostgreSQL no disponible" });
+  const taskId = String(req.params.id || '').trim();
+  const body = (req.body && typeof req.body === 'object') ? req.body : {};
+  const empresa = String(body.empresa || '').trim();
+  if (!empresa) {
+    return res.status(400).json({ error: "Debes indicar el nombre de la Empresa / Proveedor externo." });
+  }
+
+  const actor = await resolveRequestActorServer(req);
+  const client = await pgPool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const tRes = await client.query(`SELECT id, data FROM tasks WHERE id = $1 FOR UPDATE`, [taskId]);
+    if (!tRes.rows?.[0]?.data) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: "La tarea original no existe o ya fue migrada." });
+    }
+    const task = tRes.rows[0].data;
+
+    const toDatePart = (raw?: any): string => {
+      if (!raw) return '';
+      const s = String(raw).trim();
+      const m = /^(\d{4}-\d{2}-\d{2})/.exec(s);
+      if (m) return m[1];
+      const parsed = getBogotaDateTimeFromIsoServer(s);
+      return parsed ? parsed.dateStr : '';
+    };
+
+    const ordenId = `prov-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const titulo = String(body.titulo || task.title || 'Trabajo con proveedor externo').trim();
+    const descripcion = String(body.descripcion !== undefined ? body.descripcion : (task.description || '')).trim();
+    const tecnicoContacto = String(body.tecnicoContacto || body.tecnico_contacto || '').trim();
+    const areaEquipoFallback = [task.area, task.equipmentTag ? `[${task.equipmentTag}]` : '', task.equipmentName]
+      .filter(Boolean)
+      .join(' • ');
+    const areaEquipo = String(body.areaEquipo !== undefined ? body.areaEquipo : areaEquipoFallback).trim();
+    const fechaInicio = String(body.fechaInicio || body.fecha_inicio || toDatePart(task.startedAt || task.createdAt)).trim();
+    const fechaFin = String(body.fechaFin || body.fecha_fin || task.dueDate || toDatePart(task.completedAt)).trim();
+    const estado = body.estado
+      ? normalizeVendorEstadoServer(body.estado)
+      : normalizeVendorEstadoServer(task.status);
+    const creadoPorId = actor?.id || task.createdById || '';
+    const creadoPor = actor?.displayName || actor?.name || task.createdByName || 'Equipo';
+
+    await client.query(
+      `INSERT INTO ordenes_proveedores_externos
+         (id, empresa, tecnico_contacto, titulo, descripcion, area_equipo, fecha_inicio, fecha_fin, estado, creado_por_id, creado_por, tarea_origen_id, creado_en, actualizado_en)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+      [ordenId, empresa, tecnicoContacto, titulo, descripcion, areaEquipo, fechaInicio, fechaFin, estado, creadoPorId, creadoPor, taskId]
+    );
+
+    // Recopilar TODAS las fotos y archivos asociados a la tarea (iniciales, cierre, comentarios)
+    const rawRefs: string[] = [];
+    const pushRef = (u: any) => {
+      if (typeof u === 'string' && u.trim()) rawRefs.push(u.trim());
+    };
+    if (Array.isArray(task.photos)) task.photos.forEach(pushRef);
+    if (Array.isArray(task.completionPhotos)) task.completionPhotos.forEach(pushRef);
+    if (Array.isArray(task.comments)) {
+      for (const c of task.comments) {
+        if (c && Array.isArray(c.photos)) c.photos.forEach(pushRef);
+      }
+    }
+    const uniqueRefs = Array.from(new Set(rawRefs));
+
+    let adjIdx = 0;
+    for (const ref of uniqueRefs) {
+      let fileBuffer: Buffer | null = null;
+      let fileName = `evidencia_tarea_${adjIdx + 1}.jpg`;
+      let mimeType = 'image/jpeg';
+      let sfIdRef: string | null = null;
+
+      if (ref.startsWith('data:')) {
+        const parsed = dataUriToBufferServer(ref, 'image/jpeg');
+        if (parsed) {
+          fileBuffer = parsed.buffer;
+          mimeType = parsed.mimeType;
+          const ext = mimeType.includes('pdf') ? 'pdf' : mimeType.includes('png') ? 'png' : mimeType.includes('webp') ? 'webp' : 'jpg';
+          fileName = `evidencia_${adjIdx + 1}.${ext}`;
+        }
+      } else {
+        const m = /^\/api\/(?:files|archivos)\/([^/?#]+)\/(?:view|content|ver)/i.exec(ref);
+        if (m && m[1]) {
+          sfIdRef = decodeURIComponent(m[1]);
+          const sfRes = await client.query(
+            `SELECT id, original_name, mime_type, file_data FROM stored_files WHERE id = $1 LIMIT 1`,
+            [sfIdRef]
+          );
+          if (sfRes.rows?.[0]?.file_data) {
+            fileBuffer = Buffer.isBuffer(sfRes.rows[0].file_data) ? sfRes.rows[0].file_data : Buffer.from(sfRes.rows[0].file_data);
+            mimeType = sfRes.rows[0].mime_type || mimeType;
+            fileName = sfRes.rows[0].original_name || fileName;
+          } else {
+            const resolved = await resolveStoredDocumentBinary(sfIdRef);
+            if (resolved.ok && resolved.buffer) {
+              fileBuffer = resolved.buffer;
+              mimeType = resolved.rawMime || mimeType;
+              fileName = resolved.fileName || fileName;
+            }
+          }
+        }
+      }
+
+      if (fileBuffer && fileBuffer.length > 0) {
+        const meta = resolveFileMetaServer(fileName, mimeType);
+        const adjId = `pa-${Date.now()}-${adjIdx}-${Math.random().toString(36).slice(2, 7)}`;
+        const esFoto = isPhotoMimeOrNameServer(meta.rawMime, meta.fileName);
+        await client.query(
+          `INSERT INTO ordenes_proveedores_adjuntos
+             (id, orden_id, nombre_archivo, tipo_mime, tamano, es_foto, datos_binarios, stored_file_id, creado_en)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_TIMESTAMP)`,
+          [adjId, ordenId, meta.fileName, meta.rawMime, fileBuffer.length, esFoto, fileBuffer, sfIdRef]
+        );
+        adjIdx++;
+      }
+    }
+
+    // Archivos nuevos añadidos opcionalmente durante el traslado
+    const extraFiles = Array.isArray((req as any).files) ? (req as any).files as Express.Multer.File[] : [];
+    for (let i = 0; i < extraFiles.length; i++) {
+      const f = extraFiles[i];
+      if (!f || !f.buffer || f.buffer.length === 0) continue;
+      const meta = resolveFileMetaServer(f.originalname || `adjunto_${i + 1}`, f.mimetype);
+      const adjId = `pa-${Date.now()}-x${i}-${Math.random().toString(36).slice(2, 7)}`;
+      const esFoto = isPhotoMimeOrNameServer(meta.rawMime, meta.fileName);
+      await client.query(
+        `INSERT INTO ordenes_proveedores_adjuntos
+           (id, orden_id, nombre_archivo, tipo_mime, tamano, es_foto, datos_binarios, creado_en)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)`,
+        [adjId, ordenId, meta.fileName, meta.rawMime, f.buffer.length, esFoto, f.buffer]
+      );
+    }
+
+    // Solo después de insertar la orden y copiar los adjuntos con éxito, eliminar la tarea de tasks
+    await client.query(`DELETE FROM tasks WHERE id = $1`, [taskId]);
+
+    const orden = await fetchProveedorOrderWithAdjuntosServer(ordenId, client);
+    await client.query('COMMIT');
+
+    const store = getCachedData();
+    if (Array.isArray(store.tasks)) {
+      store.tasks = store.tasks.filter((t: any) => t && t.id !== taskId);
+    }
+    scheduleSaveToDisk();
+
+    const clientId = req.headers['x-client-id'] || null;
+    broadcastSse({ type: 'task_deleted', taskId, clientId, time: Date.now() });
+    broadcastSse({ type: 'proveedor_updated', orden, clientId, time: Date.now() });
+    broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
+
+    return res.json({ ok: true, migratedTaskId: taskId, orden });
+  } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error(`[POST /api/tareas/${taskId}/pasar-a-proveedores] ROLLBACK:`, err?.message || err);
+    return res.status(500).json({ error: err?.message || "No se pudo migrar la tarea a Proveedores. La tarea original permanece intacta." });
+  } finally {
+    client.release();
+  }
+});
 
 // 5. Schedules
 app.get("/api/schedules", async (_req, res) => {
