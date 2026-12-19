@@ -75,7 +75,6 @@ import {
   invalidateCachedDocumentBinary
 } from '../../utils/documentBinaryCache';
 import { PdfCanvasViewer } from './PdfCanvasViewer';
-import { ReadOnlyExcelViewer } from './ReadOnlyExcelViewer';
 import {
   WindowsViewMode,
   ExplorerSortField,
@@ -989,7 +988,10 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
 
     void (async () => {
       try {
-        const res = await fetch(probeUrl, { credentials: 'same-origin' });
+        const res = await fetch(probeUrl, {
+          credentials: 'same-origin',
+          cache: 'no-store'
+        });
         if (cancelled) return;
         if (!res.ok) {
           setOfficePreviewMeta({ key: currentOfficePreviewProbeKey, status: 'fallback', sheetNames: [] });
@@ -1032,76 +1034,11 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     (!officePreviewMeta || officePreviewMeta.key !== currentOfficePreviewProbeKey || officePreviewMeta.status === 'probing')
   );
 
-  // Re-parsear silenciosamente en memoria el binario original de PostgreSQL al abrir un Excel para aplicar mejoras de fechas y cero logos fantasma sin mutar la BD
+  // Vista previa 1:1 delegada exclusivamente a LibreOffice + pdfjs-dist canvas en el backend (sin reconstrucción HTML/ExcelJS).
   useEffect(() => {
-    if (
-      !isViewerModalOpen ||
-      !currentDoc?.id ||
-      currentVisualType !== 'spreadsheet' ||
-      currentDoc.isDeferredPayload ||
-      isExcelLibreOfficePreview ||
-      isOfficeProbing
-    ) {
-      setReparsedSheetsState(null);
-      setReparsingCacheKey('');
-      return;
-    }
-    const cacheKey = currentSpreadsheetCacheKey;
-    if (!cacheKey) {
-      setReparsedSheetsState(null);
-      setReparsingCacheKey('');
-      return;
-    }
-
-    const cachedReparse = reparsedSheetsCacheRef.current.get(cacheKey);
-    if (cachedReparse) {
-      setReparsedSheetsState((prev) => (prev?.key === cacheKey ? prev : { key: cacheKey, sheets: cachedReparse }));
-      setReparsingCacheKey('');
-      return;
-    }
-
-    setReparsedSheetsState((prev) => (prev && prev.key !== cacheKey ? null : prev));
-    setReparsingCacheKey(cacheKey);
-
-    let cancelled = false;
-    void (async () => {
-      try {
-        const versionSuffix = currentDocVersionKey ? `?v=${encodeURIComponent(currentDocVersionKey)}` : '';
-        const loadRes = await loadDocumentBinaryDetailed({
-          ...currentDoc,
-          viewUrl: `/api/uploaded-documents/${encodeURIComponent(currentDoc.id)}/download${versionSuffix}`
-        });
-        if (cancelled || loadRes.status !== 'ok' || loadRes.data.buffer.byteLength <= 0) return;
-
-        const freshSheets = await reparseExcelBufferToSheets(loadRes.data.buffer.slice(0), {
-          originalExtension: currentDoc.originalExtension,
-          isCsv: currentDoc.type === 'csv'
-        });
-        if (cancelled || !Array.isArray(freshSheets) || freshSheets.length === 0) return;
-
-        reparsedSheetsCacheRef.current.set(cacheKey, freshSheets);
-        setReparsedSheetsState({ key: cacheKey, sheets: freshSheets });
-      } catch (err) {
-        console.warn('[Visor Excel] No se pudo re-parsear binario en memoria (usando snapshot guardado):', err);
-      } finally {
-        if (!cancelled) {
-          setReparsingCacheKey((prev) => (prev === cacheKey ? '' : prev));
-        }
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    isViewerModalOpen,
-    currentDoc,
-    currentVisualType,
-    currentDocVersionKey,
-    currentSpreadsheetCacheKey,
-    isExcelLibreOfficePreview,
-    isOfficeProbing
-  ]);
+    setReparsedSheetsState(null);
+    setReparsingCacheKey('');
+  }, [currentDoc?.id, currentDocVersionKey]);
 
   const effectiveSpreadsheetSheets = useMemo(() => {
     if (!currentDoc) return [];
@@ -1457,6 +1394,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
 
       const res = await fetch(`/api/files/${encodeURIComponent(targetEndpointId)}/replace`, {
         method: 'PUT',
+        cache: 'no-store',
         body: formData
       });
       const payload = await res.json().catch(() => null);
@@ -1521,12 +1459,16 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       notify('Selecciona un archivo Excel válido (.xlsx o .xls).');
       return;
     }
+    const MAX_EXCEL_BYTES = 25 * 1024 * 1024;
+    if (file.size > MAX_EXCEL_BYTES) {
+      notify('El archivo supera el límite máximo permitido de 25 MB.');
+      return;
+    }
 
     setIsUpdatingExcelId(targetDoc.id);
     try {
       const uploader = currentUser?.displayName || (isAdmin ? 'Administrador' : targetDoc.uploadedBy || 'Equipo Mantenimiento');
-      const parsedReplacement = await parseExcelFileToUploadedDocument(file, uploader, targetDoc.folderId);
-      const fileMime = file.type || inferMimeFromFile(file.name) || parsedReplacement.mimeType;
+      const fileMime = file.type || inferMimeFromFile(file.name) || targetDoc.mimeType || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
       const formData = new FormData();
       formData.append('file', file, file.name);
@@ -1536,6 +1478,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
 
       const res = await fetch(`/api/uploaded-documents/${encodeURIComponent(targetDoc.id)}/replace-binary`, {
         method: 'PUT',
+        cache: 'no-store',
         body: formData
       });
       const payload = await res.json().catch(() => null);
@@ -1547,11 +1490,9 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       if (targetDoc.storedFileId) {
         invalidateCachedDocumentBinary(targetDoc.storedFileId);
       }
-      for (const key of Array.from(reparsedSheetsCacheRef.current.keys())) {
-        if (key.startsWith(`${targetDoc.id}|`)) {
-          reparsedSheetsCacheRef.current.delete(key);
-        }
-      }
+      reparsedSheetsCacheRef.current.clear();
+      setReparsedSheetsState(null);
+      setReparsingCacheKey('');
 
       const updatedAtIso = payload.updated_at || payload.document?.updatedAt || new Date().toISOString();
       const nextSha256 = payload.sha256 || payload.document?.sha256;
@@ -1575,33 +1516,21 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       const updatedDoc: UploadedDocument = {
         ...targetDoc,
         name: file.name,
-        type: parsedReplacement.type,
+        type: ext === 'csv' ? 'csv' : 'excel',
         mimeType: fileMime,
         originalExtension: ext,
-        sizeBytes: Number(payload.byte_size) || file.size || parsedReplacement.sizeBytes,
+        sizeBytes: Number(payload.byte_size) || file.size,
         storedFileId: payload.storedFileId || payload.document?.storedFileId || targetDoc.storedFileId,
         hasRawBinary: true,
         isDeferredPayload: false,
         sheetsModifiedAfterRaw: false,
         ...(nextSha256 ? { sha256: nextSha256 } : {}),
         ...(nextVersion !== undefined ? { version: Number(nextVersion) } : {}),
-        sheets: parsedReplacement.sheets,
-        totalRows: parsedReplacement.totalRows,
-        totalColumns: parsedReplacement.totalColumns,
-        rawBase64: parsedReplacement.rawBase64,
-        masterRawBase64: parsedReplacement.masterRawBase64,
+        rawBase64: undefined,
+        masterRawBase64: undefined,
         uploadedBy: uploader,
         updatedAt: updatedAtIso
       };
-
-      const nextCacheKey = `${updatedDoc.id}|${nextVersionKey}|${updatedDoc.sizeBytes || 0}`;
-      setReparsingCacheKey('');
-      if (Array.isArray(updatedDoc.sheets) && updatedDoc.sheets.length > 0) {
-        reparsedSheetsCacheRef.current.set(nextCacheKey, updatedDoc.sheets);
-        setReparsedSheetsState({ key: nextCacheKey, sheets: updatedDoc.sheets });
-      } else {
-        setReparsedSheetsState(null);
-      }
 
       if (latestDocRef.current?.id === targetDoc.id) {
         latestDocRef.current = updatedDoc;
@@ -1618,7 +1547,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         });
       }
 
-      notify(`✅ "${file.name}" actualizado correctamente.`);
+      notify(`✅ "${file.name}" actualizado en PostgreSQL.`);
     } catch (err: any) {
       console.error('Error actualizando archivo Excel:', err);
       notify(`❌ ${err?.message || 'Error al actualizar el archivo Excel.'}`);
@@ -3284,82 +3213,15 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
               <div className="flex items-center lg:justify-end gap-1.5 sm:gap-2 flex-wrap no-print">
                 {currentVisualType === 'spreadsheet' ? (
                   <>
-                    {/* 1 & 2. Imprimir y Zoom (solo para visor tabular fallback; en PDF LibreOffice ya están integrados) */}
-                    {!isExcelLibreOfficePreview && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={handlePrintDocument}
-                          title="Imprimir documento Excel"
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          <Printer className="w-3.5 h-3.5 text-slate-600" />
-                          <span>Imprimir</span>
-                        </button>
-
-                        <div
-                          className="inline-flex items-center rounded-lg border border-slate-200 bg-white overflow-hidden shrink-0"
-                          title="Zoom y ampliar vista del documento"
-                        >
-                          <button
-                            type="button"
-                            onClick={() => applySheetZoom(sheetZoom - 0.1)}
-                            disabled={sheetZoom <= 0.5}
-                            className="px-2 py-1.5 hover:bg-slate-100 disabled:opacity-40 text-slate-700 cursor-pointer disabled:cursor-not-allowed"
-                            title="Alejar zoom"
-                          >
-                            <ZoomOut className="w-3.5 h-3.5" />
-                          </button>
-                          <select
-                            value={Math.round(sheetZoom * 100)}
-                            onChange={(e) => applySheetZoom((parseInt(e.target.value, 10) || 100) / 100)}
-                            aria-label="Porcentaje de zoom"
-                            className="px-1.5 py-1.5 text-[11px] font-bold text-slate-800 bg-white hover:bg-slate-50 border-x border-slate-200 tabular-nums cursor-pointer focus:outline-none"
-                          >
-                            {[50, 75, 90, 100, 125, 150, 175, 200].map((pct) => (
-                              <option key={pct} value={pct}>
-                                {pct}%
-                              </option>
-                            ))}
-                            {![50, 75, 90, 100, 125, 150, 175, 200].includes(Math.round(sheetZoom * 100)) && (
-                              <option value={Math.round(sheetZoom * 100)}>
-                                {Math.round(sheetZoom * 100)}%
-                              </option>
-                            )}
-                          </select>
-                          <button
-                            type="button"
-                            onClick={() => applySheetZoom(sheetZoom + 0.1)}
-                            disabled={sheetZoom >= 2}
-                            className="px-2 py-1.5 hover:bg-slate-100 disabled:opacity-40 text-slate-700 cursor-pointer disabled:cursor-not-allowed"
-                            title="Acercar zoom"
-                          >
-                            <ZoomIn className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setIsFullscreen(!isFullscreen)}
-                            title={isFullscreen ? 'Salir de pantalla completa' : 'Ampliar a pantalla completa'}
-                            className="px-2.5 py-1.5 hover:bg-slate-100 text-slate-700 border-l border-slate-200 inline-flex items-center gap-1 text-xs font-bold cursor-pointer"
-                          >
-                            {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-                            <span className="hidden sm:inline">{isFullscreen ? 'Reducir' : 'Ampliar'}</span>
-                          </button>
-                        </div>
-                      </>
-                    )}
-
-                    {isExcelLibreOfficePreview && (
-                      <button
-                        type="button"
-                        onClick={() => setIsFullscreen(!isFullscreen)}
-                        title={isFullscreen ? 'Salir de pantalla completa' : 'Ampliar a pantalla completa'}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
-                      >
-                        {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-                        <span className="hidden sm:inline">{isFullscreen ? 'Reducir' : 'Ampliar'}</span>
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => setIsFullscreen(!isFullscreen)}
+                      title={isFullscreen ? 'Salir de pantalla completa' : 'Ampliar a pantalla completa'}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                      <span className="hidden sm:inline">{isFullscreen ? 'Reducir' : 'Ampliar'}</span>
+                    </button>
 
                     {/* 3. Descargar */}
                     <button
@@ -3549,21 +3411,40 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                   }}
                 />
               ) : (
-                <ReadOnlyExcelViewer
-                  key={`${currentDoc.id}__${currentDocVersionKey || '0'}__${currentDoc.sizeBytes || 0}`}
-                  docId={currentDoc.id}
-                  docVersionKey={currentDocVersionKey}
-                  docName={currentDoc.name}
-                  sheets={effectiveSpreadsheetSheets}
-                  zoom={sheetZoom}
-                  isFullscreen={isFullscreen}
-                  isLoading={
-                    isHydratingDoc ||
-                    Boolean(currentDoc.isDeferredPayload) ||
-                    Boolean(currentDoc.sheets?.some((s) => Boolean(s?.isDeferred))) ||
-                    (reparsingCacheKey !== '' && reparsingCacheKey === currentSpreadsheetCacheKey)
-                  }
-                />
+                <div
+                  className={`w-full bg-slate-50 flex flex-col items-center justify-center p-8 text-center gap-3 ${
+                    isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[74vh] min-h-[460px]'
+                  }`}
+                >
+                  <div className="w-14 h-14 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-center">
+                    <FileSpreadsheet className="w-7 h-7 text-emerald-600" />
+                  </div>
+                  <div className="space-y-1 max-w-md">
+                    <h4 className="text-sm font-bold text-slate-900 break-words">{currentDoc.name}</h4>
+                    <p className="text-xs text-slate-600">
+                      La vista previa 1:1 en PDF requiere LibreOffice en el servidor de producción (Coolify/Docker). Puedes descargar el archivo exacto o actualizarlo desde tu computador.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => handleOpenInComputerExcel(currentDoc)}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold shadow-sm cursor-pointer"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>Descargar Excel</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isUpdatingExcelId === currentDoc.id}
+                      onClick={() => triggerReplaceExcelPicker(currentDoc)}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold shadow-sm cursor-pointer"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                      <span>Actualizar</span>
+                    </button>
+                  </div>
+                </div>
               )
             ) : currentVisualType === 'pdf' ? (
               <PdfCanvasViewer

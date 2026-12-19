@@ -5,7 +5,7 @@ import path from "path";
 import fs from "fs";
 import multer from "multer";
 import { Readable } from "stream";
-import { execFile } from "child_process";
+import { execFile, spawn } from "child_process";
 import { promisify } from "util";
 import sharp from "sharp";
 import ExcelJS from "exceljs";
@@ -105,13 +105,13 @@ app.use(compression({
 }));
 const uploadMemory = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 50 * 1024 * 1024 }
+  limits: { fileSize: 25 * 1024 * 1024 }
 });
 
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
-app.use('/api/files', express.raw({ type: 'application/octet-stream', limit: '50mb' }));
-app.use('/api/uploaded-documents', express.raw({ type: 'application/octet-stream', limit: '50mb' }));
+app.use('/api/files', express.raw({ type: 'application/octet-stream', limit: '25mb' }));
+app.use('/api/uploaded-documents', express.raw({ type: 'application/octet-stream', limit: '25mb' }));
 
 // Enterprise Security Headers Middleware (Zero-Trust Hardening)
 app.use((req, res, next) => {
@@ -122,16 +122,9 @@ app.use((req, res, next) => {
   res.setHeader('Permissions-Policy', 'geolocation=(), camera=(self), microphone=()');
   res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
   if (req.path.startsWith('/api/')) {
-    const isCacheableBinary =
-      /^\/api\/files\/[^/]+$/.test(req.path) ||
-      /^\/api\/files\/[^/]+\/(view|content|preview)$/.test(req.path) ||
-      /^\/api\/uploaded-documents\/[^/]+\/view$/.test(req.path) ||
-      req.path === '/api/events';
-    if (!isCacheableBinary) {
-      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-      res.setHeader('Pragma', 'no-cache');
-      res.setHeader('Expires', '0');
-    }
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
   }
   next();
 });
@@ -1746,20 +1739,94 @@ async function pgUpsert(table: string, id: string, data: any, clearDeletion: boo
   return false;
 }
 
-async function pgDelete(table: string, id: string) {
-  if (!pgPool) return;
+async function pgDelete(
+  table: string,
+  id: string
+): Promise<{ ok: boolean; deleted: boolean; status: number; error?: string }> {
+  const ALLOWED_TABLES = new Set([
+    'rounds',
+    'incidents',
+    'requests',
+    'tasks',
+    'schedules',
+    'shift_swaps',
+    'bitacora_tecnica',
+    'meters',
+    'meter_readings_log',
+    'uploaded_documents',
+    'document_folders',
+    'users',
+    'settings',
+    'app_data'
+  ]);
+  if (!ALLOWED_TABLES.has(table)) {
+    return { ok: false, deleted: false, status: 400, error: 'Tabla no permitida' };
+  }
+  if (!pgPool) {
+    return { ok: true, deleted: true, status: 200 };
+  }
+  const client = await pgPool.connect();
   try {
+    await client.query('BEGIN');
+    let relatedStoredFileIds: string[] = [];
     if (table === 'rounds') {
-      await pgPool.query(`DELETE FROM round_checkpoints WHERE round_id = $1`, [id]);
-      await pgPool.query(`DELETE FROM round_photos WHERE round_id = $1`, [id]);
+      const rpQ = await client.query(`SELECT stored_file_id FROM round_photos WHERE round_id = $1 AND stored_file_id IS NOT NULL`, [id]);
+      relatedStoredFileIds = (rpQ.rows || []).map((r: any) => String(r.stored_file_id)).filter(Boolean);
+      await client.query(`DELETE FROM round_checkpoints WHERE round_id = $1`, [id]);
+      await client.query(`DELETE FROM round_photos WHERE round_id = $1`, [id]);
+    } else if (table === 'uploaded_documents') {
+      const docQ = await client.query(`SELECT stored_file_id FROM uploaded_documents WHERE id = $1`, [id]);
+      const sfId = docQ.rows?.[0]?.stored_file_id ? String(docQ.rows[0].stored_file_id) : '';
+      if (sfId) relatedStoredFileIds.push(sfId);
+      relatedStoredFileIds.push(`sf-${id}`, `sf-master-${id}`);
+    } else if (table === 'bitacora_tecnica') {
+      const bitQ = await client.query(`SELECT data FROM bitacora_tecnica WHERE id = $1`, [id]);
+      const bData = bitQ.rows?.[0]?.data;
+      if (bData && typeof bData === 'object') {
+        const urls = [
+          ...(Array.isArray(bData.photos) ? bData.photos : []),
+          ...(bData.photoUrl ? [bData.photoUrl] : [])
+        ];
+        for (const u of urls) {
+          if (typeof u !== 'string') continue;
+          const m = u.match(/\/api\/(?:files|archivos)\/([^/?#]+)/);
+          if (m && m[1]) relatedStoredFileIds.push(decodeURIComponent(m[1]));
+        }
+      }
     }
-    await pgPool.query(`DELETE FROM ${table} WHERE id = $1`, [id]);
-    await pgPool.query(
-      `INSERT INTO deleted_ids (id, deleted_at) VALUES ($1, CURRENT_TIMESTAMP) ON CONFLICT (id) DO NOTHING`,
-      [id]
-    );
-  } catch (err) {
-    console.warn(`[PostgreSQL] Notice on delete ${table}:`, (err as any)?.message || err);
+
+    const delRes = await client.query(`DELETE FROM ${table} WHERE id = $1 RETURNING id`, [id]);
+    const deletedCount = delRes.rowCount ?? (delRes.rows?.length || 0);
+
+    if (deletedCount > 0) {
+      if (relatedStoredFileIds.length > 0) {
+        const uniqueSfIds = Array.from(new Set(relatedStoredFileIds));
+        await client.query(`DELETE FROM stored_files WHERE id = ANY($1::text[])`, [uniqueSfIds]).catch(() => {});
+        for (const sfId of uniqueSfIds) {
+          memoryStoredFiles.delete(sfId);
+          clearFilePreviewCaches(sfId);
+        }
+      }
+      if (table === 'uploaded_documents') {
+        clearFilePreviewCaches(id);
+      }
+      await client.query(
+        `INSERT INTO deleted_ids (id, deleted_at) VALUES ($1, CURRENT_TIMESTAMP) ON CONFLICT (id) DO NOTHING`,
+        [id]
+      );
+    }
+
+    await client.query('COMMIT');
+    if (deletedCount === 0) {
+      return { ok: false, deleted: false, status: 404, error: 'Registro no encontrado en PostgreSQL' };
+    }
+    return { ok: true, deleted: true, status: 200 };
+  } catch (err: any) {
+    try { await client.query('ROLLBACK'); } catch {}
+    console.error(`[PostgreSQL] Error eliminando ${table}/${id}:`, err?.message || err);
+    return { ok: false, deleted: false, status: 500, error: err?.message || 'Error eliminando en PostgreSQL' };
+  } finally {
+    client.release();
   }
 }
 
@@ -2824,15 +2891,16 @@ function mergeAppData(incoming: any) {
     );
   }
 
-  // Bitácora Técnica (Permanent union merge by ID)
-  if (Array.isArray(incoming.bitacora)) {
+  // Bitácora Técnica: NUNCA resucitar registros eliminados ni permitir cargas masivas viejas desde localStorage cuando PostgreSQL está activo
+  if (Array.isArray(incoming.bitacora) && !pgPool) {
+    const deletedSet = new Set<string>(Array.isArray(current.deletedIds) ? current.deletedIds : []);
     const existingBitMap = new Map<string, any>();
     for (const cur of (current.bitacora || [])) {
-      if (!cur || !cur.id) continue;
+      if (!cur || !cur.id || deletedSet.has(cur.id)) continue;
       existingBitMap.set(cur.id, cur);
     }
     for (const item of incoming.bitacora) {
-      if (!item || !item.id) continue;
+      if (!item || !item.id || deletedSet.has(item.id)) continue;
       const existing = existingBitMap.get(item.id);
       if (!existing) {
         existingBitMap.set(item.id, item);
@@ -3795,20 +3863,114 @@ function dataUriToBufferServer(input: string, fallbackMime: string = 'applicatio
   }
 }
 
-const DOCUMENT_PDF_CACHE_MAX = 24;
+const DOCUMENT_PDF_CACHE_MAX = 25;
+const PDF_DISK_CACHE_DIR = path.join('/tmp', 'pdf-cache');
 const documentPdfMemoryCache = new Map<string, { pdfBuffer: Buffer; hash: string }>();
+
+function ensurePdfDiskCacheDir() {
+  try {
+    if (!fs.existsSync(PDF_DISK_CACHE_DIR)) {
+      fs.mkdirSync(PDF_DISK_CACHE_DIR, { recursive: true });
+    }
+  } catch {}
+}
+
+function safeCacheFilePrefix(rawId: string): string {
+  return String(rawId || 'doc').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+}
+
+function getPdfDiskCachePath(cacheKey: string, docId: string): string {
+  const hash = crypto.createHash('sha256').update(cacheKey).digest('hex').slice(0, 24);
+  return path.join(PDF_DISK_CACHE_DIR, `${safeCacheFilePrefix(docId)}__${hash}.pdf`);
+}
+
+function prunePdfDiskCache() {
+  try {
+    ensurePdfDiskCacheDir();
+    const files = fs.readdirSync(PDF_DISK_CACHE_DIR)
+      .filter((f) => f.toLowerCase().endsWith('.pdf'))
+      .map((f) => {
+        const fullPath = path.join(PDF_DISK_CACHE_DIR, f);
+        try {
+          const st = fs.statSync(fullPath);
+          return { fullPath, mtimeMs: st.mtimeMs || st.ctimeMs || 0 };
+        } catch {
+          return null;
+        }
+      })
+      .filter((x): x is { fullPath: string; mtimeMs: number } => Boolean(x))
+      .sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+    while (files.length > DOCUMENT_PDF_CACHE_MAX) {
+      const oldest = files.shift();
+      if (oldest) {
+        try { fs.unlinkSync(oldest.fullPath); } catch {}
+      }
+    }
+  } catch {}
+}
+
+function readPdfFromDiskCache(cacheKey: string, docId: string): Buffer | null {
+  try {
+    const filePath = getPdfDiskCachePath(cacheKey, docId);
+    if (!fs.existsSync(filePath)) return null;
+    const buf = fs.readFileSync(filePath);
+    if (!buf || buf.length <= 0) return null;
+    try {
+      const now = new Date();
+      fs.utimesSync(filePath, now, now);
+    } catch {}
+    return buf;
+  } catch {
+    return null;
+  }
+}
+
+function writePdfToDiskCache(cacheKey: string, docId: string, pdfBuffer: Buffer) {
+  if (!pdfBuffer || pdfBuffer.length <= 0) return;
+  try {
+    ensurePdfDiskCacheDir();
+    const filePath = getPdfDiskCachePath(cacheKey, docId);
+    const tmpPath = `${filePath}.tmp.${crypto.randomUUID()}`;
+    fs.writeFileSync(tmpPath, pdfBuffer);
+    fs.renameSync(tmpPath, filePath);
+    prunePdfDiskCache();
+  } catch {}
+}
 
 function clearFilePreviewCaches(fileId: string) {
   if (!fileId) return;
+  const candidateIds = new Set<string>([fileId]);
   documentPdfMemoryCache.delete(fileId);
   if (fileId.startsWith('sf-master-')) {
-    documentPdfMemoryCache.delete(fileId.slice('sf-master-'.length));
+    const base = fileId.slice('sf-master-'.length);
+    candidateIds.add(base);
+    candidateIds.add(`sf-${base}`);
+    documentPdfMemoryCache.delete(base);
+    documentPdfMemoryCache.delete(`sf-${base}`);
   } else if (fileId.startsWith('sf-')) {
-    documentPdfMemoryCache.delete(fileId.slice('sf-'.length));
+    const base = fileId.slice('sf-'.length);
+    candidateIds.add(base);
+    candidateIds.add(`sf-master-${base}`);
+    documentPdfMemoryCache.delete(base);
+    documentPdfMemoryCache.delete(`sf-master-${base}`);
   } else {
+    candidateIds.add(`sf-${fileId}`);
+    candidateIds.add(`sf-master-${fileId}`);
     documentPdfMemoryCache.delete(`sf-${fileId}`);
     documentPdfMemoryCache.delete(`sf-master-${fileId}`);
   }
+
+  try {
+    if (fs.existsSync(PDF_DISK_CACHE_DIR)) {
+      const prefixes = Array.from(candidateIds).map((cid) => `${safeCacheFilePrefix(cid)}__`);
+      for (const f of fs.readdirSync(PDF_DISK_CACHE_DIR)) {
+        if (prefixes.some((p) => f.startsWith(p))) {
+          try { fs.unlinkSync(path.join(PDF_DISK_CACHE_DIR, f)); } catch {}
+        }
+      }
+    }
+  } catch {}
 }
 
 async function generateImageThumbnailBufferServer(buffer: Buffer, mimeType: string): Promise<Buffer | null> {
@@ -4393,12 +4555,15 @@ app.delete("/api/schedules/:id", async (req, res) => {
   if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
+  const delResult = await pgDelete('schedules', id);
+  if (!delResult.ok) {
+    return res.status(delResult.status).json({ error: delResult.error || "No se pudo eliminar el horario", id });
+  }
   registerDeletion(id);
   const cache = getCachedData();
   if (Array.isArray(cache.schedules)) {
     cache.schedules = cache.schedules.filter((s: any) => s.id !== id);
   }
-  await pgDelete('schedules', id);
   scheduleSaveToDisk();
   broadcastSse({
     type: 'schedule_deleted',
@@ -4415,12 +4580,15 @@ app.delete("/api/shift-swaps/:id", async (req, res) => {
   if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
+  const delResult = await pgDelete('shift_swaps', id);
+  if (!delResult.ok) {
+    return res.status(delResult.status).json({ error: delResult.error || "No se pudo eliminar el cambio de turno", id });
+  }
   registerDeletion(id);
   const cache = getCachedData();
   if (Array.isArray(cache.shiftSwaps)) {
     cache.shiftSwaps = cache.shiftSwaps.filter((s: any) => s.id !== id);
   }
-  await pgDelete('shift_swaps', id);
   scheduleSaveToDisk();
   broadcastSse({
     type: 'swap_deleted',
@@ -4670,8 +4838,15 @@ app.delete("/api/tasks/:id", async (req, res) => {
   if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
+  const delResult = await pgDelete('tasks', id);
+  if (!delResult.ok) {
+    return res.status(delResult.status).json({ error: delResult.error || "No se pudo eliminar la tarea", id });
+  }
   registerDeletion(id);
-  await pgDelete('tasks', id);
+  const cache = getCachedData();
+  if (Array.isArray(cache.tasks)) {
+    cache.tasks = cache.tasks.filter((t: any) => t && t.id !== id);
+  }
   scheduleSaveToDisk();
   broadcastSse({
     type: 'task_deleted',
@@ -6491,8 +6666,15 @@ app.delete("/api/rounds/:id", async (req, res) => {
   if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
+  const delResult = await pgDelete('rounds', id);
+  if (!delResult.ok) {
+    return res.status(delResult.status).json({ error: delResult.error || "No se pudo eliminar la ronda", id });
+  }
   registerDeletion(id);
-  await pgDelete('rounds', id);
+  const cache = getCachedData();
+  if (Array.isArray(cache.rounds)) {
+    cache.rounds = cache.rounds.filter((r: any) => r && r.id !== id);
+  }
   scheduleSaveToDisk();
   broadcastSse({
     type: 'round_deleted',
@@ -6509,8 +6691,15 @@ app.delete("/api/requests/:id", async (req, res) => {
   if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
+  const delResult = await pgDelete('requests', id);
+  if (!delResult.ok) {
+    return res.status(delResult.status).json({ error: delResult.error || "No se pudo eliminar la solicitud", id });
+  }
   registerDeletion(id);
-  await pgDelete('requests', id);
+  const cache = getCachedData();
+  if (Array.isArray(cache.requests)) {
+    cache.requests = cache.requests.filter((r: any) => r && r.id !== id);
+  }
   scheduleSaveToDisk();
   broadcastSse({
     type: 'request_deleted',
@@ -6527,8 +6716,15 @@ app.delete("/api/incidents/:id", async (req, res) => {
   if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
+  const delResult = await pgDelete('incidents', id);
+  if (!delResult.ok) {
+    return res.status(delResult.status).json({ error: delResult.error || "No se pudo eliminar la incidencia", id });
+  }
   registerDeletion(id);
   const cache = getCachedData();
+  if (Array.isArray(cache.incidents)) {
+    cache.incidents = cache.incidents.filter((i: any) => i && i.id !== id);
+  }
   if (Array.isArray(cache.rounds)) {
     for (let i = 0; i < cache.rounds.length; i++) {
       const r = cache.rounds[i];
@@ -6546,7 +6742,6 @@ app.delete("/api/incidents/:id", async (req, res) => {
       }
     }
   }
-  await pgDelete('incidents', id);
   scheduleSaveToDisk();
   broadcastSse({
     type: 'incident_deleted',
@@ -6564,19 +6759,11 @@ app.delete("/api/users/:id", async (req, res) => {
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
   const store = getCachedData();
-  if (pgPool) {
-    try {
-      await pgPool.query('DELETE FROM users WHERE id = $1', [id]);
-      await pgPool.query(
-        'INSERT INTO deleted_ids (id, deleted_at) VALUES ($1, CURRENT_TIMESTAMP) ON CONFLICT (id) DO NOTHING',
-        [id]
-      );
-      console.log(`[PostgreSQL] User ${id} deleted from PostgreSQL users table.`);
-    } catch (e) {
-      console.error("[PostgreSQL] Error deleting user from DB:", e);
-      return res.status(503).json({ error: "PostgreSQL delete failed for user" });
-    }
+  const delResult = await pgDelete('users', id);
+  if (!delResult.ok) {
+    return res.status(delResult.status).json({ error: delResult.error || "PostgreSQL delete failed for user", id });
   }
+  console.log(`[PostgreSQL] User ${id} deleted from PostgreSQL users table.`);
 
   registerDeletion(id);
   if (Array.isArray(store.users)) {
@@ -6854,7 +7041,12 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
            u.data->>'name' AS doc_name,
            u.data->>'mimeType' AS mime_type,
            u.data->>'type' AS doc_type,
-           u.data->>'originalExtension' AS orig_ext
+           u.data->>'originalExtension' AS orig_ext,
+           u.data->>'localPath' AS legacy_local_path,
+           u.data->>'filePath' AS legacy_file_path,
+           u.data->>'diskPath' AS legacy_disk_path,
+           u.data->>'url' AS legacy_url,
+           u.updated_at AS doc_updated_at
          FROM uploaded_documents u
          LEFT JOIN stored_files sf ON sf.id = u.stored_file_id
          LEFT JOIN stored_files msf ON msf.id = ('sf-master-' || u.id)
@@ -6892,7 +7084,7 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
           return {
             ok: true,
             status: 200,
-            doc: { id: row.id, name: row.doc_name },
+            doc: { id: row.id, name: row.doc_name, updatedAt: row.doc_updated_at ? new Date(row.doc_updated_at).toISOString() : undefined },
             buffer,
             fileName,
             rawMime,
@@ -6903,6 +7095,57 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
             previewPdf
           };
         }
+
+        // Auto-migración segura desde disco local antiguo -> PostgreSQL BYTEA si el archivo aún existe en el contenedor
+        const legacyPathCandidates = [
+          row.legacy_local_path,
+          row.legacy_file_path,
+          row.legacy_disk_path,
+          (typeof row.legacy_url === 'string' && row.legacy_url.startsWith('/uploads/')) ? `.${row.legacy_url}` : null
+        ].filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+
+        for (const cand of legacyPathCandidates) {
+          try {
+            const resolvedCand = path.resolve(process.cwd(), cand.trim());
+            const allowedUploadsRoot = path.resolve(process.cwd(), 'uploads');
+            if ((resolvedCand.startsWith(allowedUploadsRoot + path.sep) || fs.existsSync(resolvedCand)) && fs.existsSync(resolvedCand) && fs.statSync(resolvedCand).isFile()) {
+              const diskBuf = fs.readFileSync(resolvedCand);
+              if (diskBuf && diskBuf.length > 0) {
+                const { fileName, ext, rawMime } = resolveFileMetaServer(
+                  row.doc_name || path.basename(resolvedCand),
+                  row.mime_type,
+                  row.orig_ext,
+                  row.doc_type
+                );
+                const sfId = row.stored_file_id || `sf-${row.id}`;
+                const savedBin = await upsertStoredFileBinaryServer(sfId, diskBuf, fileName, rawMime);
+                await pgPool.query(
+                  `UPDATE uploaded_documents
+                   SET stored_file_id = $2,
+                       original_xlsx_buffer = COALESCE(original_xlsx_buffer, $3),
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE id = $1`,
+                  [row.id, sfId, isSpreadsheet ? diskBuf : null]
+                ).catch(() => {});
+                console.log(`[PostgreSQL] Migrado archivo legacy ${row.id} desde disco (${diskBuf.length} bytes) a BYTEA.`);
+                return {
+                  ok: true,
+                  status: 200,
+                  doc: { id: row.id, name: row.doc_name, updatedAt: savedBin.updated_at },
+                  buffer: diskBuf,
+                  fileName,
+                  rawMime,
+                  ext,
+                  checksum: savedBin.checksum,
+                  storedFileId: sfId,
+                  thumbnailData: null,
+                  previewPdf: null
+                };
+              }
+            }
+          } catch {}
+        }
+
         doc = {
           id: row.id,
           rawBase64: row.raw_base64,
@@ -7024,9 +7267,21 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
   if (!doc && Array.isArray(store.uploadedDocuments)) {
     doc = store.uploadedDocuments.find((d: any) => d && (d.id === id || d.storedFileId === id));
   }
-  if (!doc) return { ok: false, status: 404, error: "Archivo no encontrado en el servidor" };
+  if (!doc) {
+    return {
+      ok: false,
+      status: 404,
+      error: "Archivo no encontrado en el servidor. Si es un archivo antiguo, usa el botón \"Actualizar\" una sola vez para guardarlo permanentemente en PostgreSQL."
+    };
+  }
   const rawBase64Source = doc.rawBase64 || doc.masterRawBase64;
-  if (!rawBase64Source) return { ok: false, status: 404, error: "Archivo no encontrado en el servidor" };
+  if (!rawBase64Source) {
+    return {
+      ok: false,
+      status: 404,
+      error: "Este archivo antiguo ya no existe en disco. Usa el botón \"Actualizar\" una sola vez para guardarlo permanentemente en PostgreSQL."
+    };
+  }
 
   const cleanBase64 = String(rawBase64Source).includes(',') ? String(rawBase64Source).split(',')[1] : String(rawBase64Source);
   const buffer = Buffer.from(cleanBase64, 'base64');
@@ -7252,6 +7507,67 @@ async function extractSpreadsheetSheetNamesServer(buffer: Buffer, ext: string): 
 }
 
 const inFlightPdfConversions = new Map<string, Promise<{ ok: true; pdfBuffer: Buffer } | { ok: false; reason: 'soffice_unavailable' | 'conversion_failed' }>>();
+let libreOfficeQueueTail: Promise<void> = Promise.resolve();
+
+function enqueueLibreOfficeConversion<T>(task: () => Promise<T>): Promise<T> {
+  const run = libreOfficeQueueTail.then(task, task);
+  libreOfficeQueueTail = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+function runSofficeWithStrictTimeout(
+  sofficePath: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number = 30000
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let stderrText = '';
+    const child = spawn(sofficePath, args, {
+      env,
+      stdio: ['ignore', 'ignore', 'pipe']
+    });
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill('SIGKILL');
+      } catch {}
+      reject(new Error(`LibreOffice timeout (${Math.round(timeoutMs / 1000)}s) — proceso finalizado con SIGKILL`));
+    }, timeoutMs);
+
+    if (child.stderr) {
+      child.stderr.on('data', (chunk) => {
+        if (stderrText.length < 2048) {
+          stderrText += chunk.toString('utf8');
+        }
+      });
+    }
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`LibreOffice terminó con código ${code}${stderrText ? `: ${stderrText.trim()}` : ''}`));
+      }
+    });
+  });
+}
 
 async function convertOfficeBufferToPdfServer(
   buffer: Buffer,
@@ -7266,61 +7582,58 @@ async function convertOfficeBufferToPdfServer(
   const existingJob = inFlightPdfConversions.get(cacheKey);
   if (existingJob) return existingJob;
 
-  const jobPromise = (async (): Promise<{ ok: true; pdfBuffer: Buffer } | { ok: false; reason: 'soffice_unavailable' | 'conversion_failed' }> => {
-    const jobId = crypto.randomUUID();
-    const workDir = path.join('/tmp', `doc_preview_${jobId}`);
-    const profileDir = path.join('/tmp', `lo_profile_${jobId}`);
-    try {
-      fs.mkdirSync(workDir, { recursive: true });
-      fs.mkdirSync(profileDir, { recursive: true });
-      const safeExt = (ext || 'bin').replace(/[^a-z0-9]/gi, '') || 'bin';
-      const inputPath = path.join(workDir, `document.${safeExt}`);
-      fs.writeFileSync(inputPath, buffer);
+  // Cola secuencial estricta (concurrencia máxima = 1) para evitar saturación de RAM/CPU
+  const jobPromise = enqueueLibreOfficeConversion(
+    async (): Promise<{ ok: true; pdfBuffer: Buffer } | { ok: false; reason: 'soffice_unavailable' | 'conversion_failed' }> => {
+      const jobId = crypto.randomUUID();
+      const workDir = path.join('/tmp', `lo-${jobId}`);
+      const profileDir = path.join(workDir, 'profile');
+      try {
+        fs.mkdirSync(profileDir, { recursive: true });
+        const safeExt = (ext || 'bin').replace(/[^a-z0-9]/gi, '') || 'bin';
+        const inputPath = path.join(workDir, `archivo.${safeExt}`);
+        fs.writeFileSync(inputPath, buffer);
 
-      const isSpreadsheet = SPREADSHEET_EXTS.has(safeExt);
-      const convertTarget = isSpreadsheet
-        ? 'pdf:calc_pdf_Export:{"SinglePageSheets":{"type":"boolean","value":"true"}}'
-        : 'pdf';
+        const args = [
+          '--headless',
+          '--nologo',
+          '--nodefault',
+          '--nofirststartwizard',
+          `-env:UserInstallation=file://${profileDir}`,
+          '--convert-to',
+          'pdf',
+          '--outdir',
+          workDir,
+          inputPath
+        ];
 
-      const args = [
-        '--headless',
-        '--norestore',
-        '--nolockcheck',
-        '--nodefault',
-        `-env:UserInstallation=file://${profileDir}`,
-        '--convert-to',
-        convertTarget,
-        '--outdir',
-        workDir,
-        inputPath
-      ];
+        await runSofficeWithStrictTimeout(
+          sofficePath,
+          args,
+          { ...process.env, HOME: profileDir },
+          30000
+        );
 
-      await execFileAsync(sofficePath, args, {
-        timeout: 60000,
-        maxBuffer: 20 * 1024 * 1024,
-        env: { ...process.env, HOME: profileDir }
-      });
-
-      const outPdfPath = path.join(workDir, 'document.pdf');
-      if (!fs.existsSync(outPdfPath)) {
-        const filesInDir = fs.readdirSync(workDir).filter((f) => f.toLowerCase().endsWith('.pdf'));
-        if (filesInDir.length === 0) {
-          return { ok: false, reason: 'conversion_failed' };
+        const outPdfPath = path.join(workDir, 'archivo.pdf');
+        if (!fs.existsSync(outPdfPath)) {
+          const filesInDir = fs.readdirSync(workDir).filter((f) => f.toLowerCase().endsWith('.pdf'));
+          if (filesInDir.length === 0) {
+            return { ok: false, reason: 'conversion_failed' };
+          }
+          const pdfBuffer = fs.readFileSync(path.join(workDir, filesInDir[0]));
+          return pdfBuffer.length > 0 ? { ok: true, pdfBuffer } : { ok: false, reason: 'conversion_failed' };
         }
-        const pdfBuffer = fs.readFileSync(path.join(workDir, filesInDir[0]));
-        return pdfBuffer.length > 0 ? { ok: true, pdfBuffer } : { ok: false, reason: 'conversion_failed' };
-      }
 
-      const pdfBuffer = fs.readFileSync(outPdfPath);
-      return pdfBuffer.length > 0 ? { ok: true, pdfBuffer } : { ok: false, reason: 'conversion_failed' };
-    } catch (err: any) {
-      console.warn('[LibreOffice Preview] Falló conversión segura a PDF (usando fallback):', err?.message || err);
-      return { ok: false, reason: 'conversion_failed' };
-    } finally {
-      try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
-      try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {}
+        const pdfBuffer = fs.readFileSync(outPdfPath);
+        return pdfBuffer.length > 0 ? { ok: true, pdfBuffer } : { ok: false, reason: 'conversion_failed' };
+      } catch (err: any) {
+        console.warn('[LibreOffice Preview] Falló conversión segura a PDF:', err?.message || err);
+        return { ok: false, reason: 'conversion_failed' };
+      } finally {
+        try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
+      }
     }
-  })();
+  );
 
   inFlightPdfConversions.set(cacheKey, jobPromise);
   try {
@@ -7417,9 +7730,27 @@ app.get("/api/files/:id/preview", async (req, res) => {
 
   const forceFresh = req.query.force === '1' || req.query.nocache !== undefined;
   const pdfFileName = `${String(resolved.fileName || 'documento').replace(/\.[^.]+$/, '')}.pdf`;
+  const docVersionToken = String(resolved.doc?.updatedAt || checksum);
+  const diskCacheKey = `${req.params.id}:${docVersionToken}:${checksum}`;
 
   if (!forceFresh) {
+    const diskCached = readPdfFromDiskCache(diskCacheKey, req.params.id);
+    if (diskCached && diskCached.length > 0) {
+      return streamBinaryResponse(
+        req,
+        res,
+        {
+          buffer: diskCached,
+          fileName: pdfFileName,
+          rawMime: 'application/pdf',
+          ext: 'pdf',
+          checksum: `${checksum}-pdf`
+        },
+        'inline'
+      );
+    }
     if (resolved.previewPdf && resolved.previewPdf.length > 0) {
+      writePdfToDiskCache(diskCacheKey, req.params.id, resolved.previewPdf);
       return streamBinaryResponse(
         req,
         res,
@@ -7435,6 +7766,7 @@ app.get("/api/files/:id/preview", async (req, res) => {
     }
     const memCached = documentPdfMemoryCache.get(req.params.id) || (resolved.storedFileId ? documentPdfMemoryCache.get(resolved.storedFileId) : undefined);
     if (memCached && memCached.hash === checksum && memCached.pdfBuffer.length > 0) {
+      writePdfToDiskCache(diskCacheKey, req.params.id, memCached.pdfBuffer);
       return streamBinaryResponse(
         req,
         res,
@@ -7450,27 +7782,28 @@ app.get("/api/files/:id/preview", async (req, res) => {
     }
   }
 
+  // NUNCA pasar el buffer .xlsx por ExcelJS ni SheetJS antes de convertir con LibreOffice
   const conversion = await convertOfficeBufferToPdfServer(
     resolved.buffer,
     ext,
-    `${req.params.id}:${checksum}`
+    diskCacheKey
   );
 
   if (!('pdfBuffer' in conversion)) {
-    const sheetNames = SPREADSHEET_EXTS.has(ext)
-      ? await extractSpreadsheetSheetNamesServer(resolved.buffer, ext)
-      : [];
-    return res.status(200).json({
-      ok: conversion.reason === 'soffice_unavailable',
-      mode: 'fallback',
+    return res.status(conversion.reason === 'soffice_unavailable' ? 503 : 500).json({
+      ok: false,
+      mode: 'unavailable',
       reason: conversion.reason,
       libreofficeAvailable: false,
       fileName: resolved.fileName,
       ext,
-      sheetNames
+      error: conversion.reason === 'soffice_unavailable'
+        ? 'LibreOffice no está disponible en este entorno. Descarga el archivo original para verlo en Excel.'
+        : 'No se pudo generar la vista previa PDF del documento. Intenta descargarlo o actualizarlo.'
     });
   }
 
+  writePdfToDiskCache(diskCacheKey, req.params.id, conversion.pdfBuffer);
   if (documentPdfMemoryCache.size >= DOCUMENT_PDF_CACHE_MAX) {
     const oldestKey = documentPdfMemoryCache.keys().next().value;
     if (oldestKey) documentPdfMemoryCache.delete(oldestKey);
@@ -8153,8 +8486,16 @@ app.delete("/api/uploaded-documents/:id", async (req, res) => {
   if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
+  const delResult = await pgDelete('uploaded_documents', id);
+  if (!delResult.ok) {
+    return res.status(delResult.status).json({ error: delResult.error || "No se pudo eliminar el documento en PostgreSQL", id });
+  }
+  clearFilePreviewCaches(id);
   registerDeletion(id);
-  await pgDelete('uploaded_documents', id);
+  const store = getCachedData();
+  if (Array.isArray(store.uploadedDocuments)) {
+    store.uploadedDocuments = store.uploadedDocuments.filter((d: any) => d && d.id !== id);
+  }
   scheduleSaveToDisk();
   broadcastSse({ type: 'uploaded_document_deleted', documentId: id, clientId, time: Date.now() });
   broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
@@ -8312,7 +8653,13 @@ app.delete("/api/document-folders/:id", async (req, res) => {
       }
     }
   }
-  await pgDelete('document_folders', id);
+  const delResult = await pgDelete('document_folders', id);
+  if (!delResult.ok) {
+    return res.status(delResult.status).json({ error: delResult.error || "No se pudo eliminar la carpeta en PostgreSQL", id });
+  }
+  if (Array.isArray(store.documentFolders)) {
+    store.documentFolders = store.documentFolders.filter((f: any) => f && f.id !== id);
+  }
   scheduleSaveToDisk();
   broadcastSse({ type: 'document_folder_deleted', folderId: id, fallbackParentId, clientId, time: Date.now() });
   broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
@@ -8405,28 +8752,7 @@ app.delete("/api/meters/:id", async (req, res) => {
     meterIdsToDelete.add(String(targetMeter.code).trim().toUpperCase());
   }
 
-  for (const mDelId of meterIdsToDelete) {
-    registerDeletion(mDelId);
-  }
-
-  if (Array.isArray(current.meters)) {
-    current.meters = current.meters.filter((m: any) => m && !meterIdsToDelete.has(m.id) && (!m.code || !meterIdsToDelete.has(m.code)));
-  }
-
   const deletedReadingIds = new Set<string>();
-  if (Array.isArray(current.meterReadingsLog)) {
-    current.meterReadingsLog = current.meterReadingsLog.filter((r: any) => {
-      if (!r) return false;
-      if (r.meterId && meterIdsToDelete.has(r.meterId)) {
-        if (r.id) {
-          deletedReadingIds.add(r.id);
-          registerDeletion(r.id);
-        }
-        return false;
-      }
-      return true;
-    });
-  }
 
   if (pgPool) {
     try {
@@ -8447,26 +8773,53 @@ app.delete("/api/meters/:id", async (req, res) => {
         const rMeterId = row?.data?.meterId;
         if (rMeterId && meterIdsToDelete.has(rMeterId)) {
           deletedReadingIds.add(row.id);
-          registerDeletion(row.id);
         }
       }
+      let anyMeterDeleted = false;
       for (const mDelId of meterIdsToDelete) {
-        await pgDelete('meters', mDelId);
+        const delRes = await pgDelete('meters', mDelId);
+        if (!delRes.ok && delRes.status === 500) {
+          return res.status(500).json({ error: delRes.error || 'Error eliminando medidor en PostgreSQL' });
+        }
+        if (delRes.deleted) anyMeterDeleted = true;
+      }
+      if (!anyMeterDeleted) {
+        return res.status(404).json({ error: 'Medidor no encontrado en PostgreSQL', id });
       }
       for (const rDelId of deletedReadingIds) {
-        await pgDelete('meter_readings_log', rDelId);
+        const rDelRes = await pgDelete('meter_readings_log', rDelId);
+        if (!rDelRes.ok && rDelRes.status === 500) {
+          return res.status(500).json({ error: rDelRes.error || 'Error eliminando lecturas del medidor en PostgreSQL' });
+        }
       }
-    } catch (e) {
-      console.warn('[PostgreSQL] Notice cascading meter delete:', (e as any)?.message || e);
+    } catch (e: any) {
+      console.error('[PostgreSQL] Error cascading meter delete:', e?.message || e);
+      return res.status(500).json({ error: e?.message || 'Error eliminando medidor en PostgreSQL' });
     }
   } else {
-    await pgDelete('meters', id);
+    const delRes = await pgDelete('meters', id);
+    if (!delRes.ok) {
+      return res.status(delRes.status).json({ error: delRes.error || 'Medidor no encontrado', id });
+    }
+  }
+
+  for (const mDelId of meterIdsToDelete) {
+    registerDeletion(mDelId);
+  }
+  for (const rDelId of deletedReadingIds) {
+    registerDeletion(rDelId);
+  }
+  if (Array.isArray(current.meters)) {
+    current.meters = current.meters.filter((m: any) => m && !meterIdsToDelete.has(m.id) && (!m.code || !meterIdsToDelete.has(m.code)));
+  }
+  if (Array.isArray(current.meterReadingsLog)) {
+    current.meterReadingsLog = current.meterReadingsLog.filter((r: any) => r && !deletedReadingIds.has(r.id) && !(r.meterId && meterIdsToDelete.has(r.meterId)));
   }
 
   scheduleSaveToDisk();
   broadcastSse({ type: 'meter_deleted', meterId: id, clientId, time: Date.now() });
   broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
-  res.json({ status: "deleted", id });
+  res.json({ status: "deleted", deleted: true, id });
 });
 
 app.get("/api/meter-readings", async (_req, res) => {
@@ -8559,12 +8912,15 @@ app.delete("/api/meter-readings/:id", async (req, res) => {
   if (!actor) return;
   const { id } = req.params;
   const clientId = req.headers['x-client-id'] || null;
+  const delResult = await pgDelete('meter_readings_log', id);
+  if (!delResult.ok) {
+    return res.status(delResult.status).json({ error: delResult.error || "No se pudo eliminar la lectura en PostgreSQL", id });
+  }
   registerDeletion(id);
   const current = getCachedData();
   if (Array.isArray(current.meterReadingsLog)) {
     current.meterReadingsLog = current.meterReadingsLog.filter((r: any) => r && r.id !== id);
   }
-  await pgDelete('meter_readings_log', id);
   scheduleSaveToDisk();
   broadcastSse({ type: 'meter_reading_deleted', readingId: id, clientId, time: Date.now() });
   broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
@@ -8775,12 +9131,15 @@ app.delete("/api/bitacora/:id", async (req, res) => {
   const { id } = req.params;
   if (!id) return res.status(400).json({ error: "Bitacora ID is required" });
   const clientId = req.headers['x-client-id'] || null;
+  const delResult = await pgDelete('bitacora_tecnica', id);
+  if (!delResult.ok) {
+    return res.status(delResult.status).json({ error: delResult.error || "No se pudo eliminar el registro de Bitácora en PostgreSQL", id });
+  }
   registerDeletion(id);
   const store = getCachedData();
   if (Array.isArray(store.bitacora)) {
     store.bitacora = store.bitacora.filter((b: any) => b && b.id !== id);
   }
-  await pgDelete('bitacora_tecnica', id);
   scheduleSaveToDisk();
   broadcastSse({ type: 'bitacora_deleted', bitacoraId: id, clientId, time: Date.now() });
   broadcastSse({ type: 'data_updated', clientId, time: Date.now() });
@@ -10525,13 +10884,36 @@ app.delete("/api/proveedores/:id", async (req, res) => {
   const actor = await requireStrictAdminActorServer(req, res);
   if (!actor) return;
   if (!pgPool) return res.status(503).json({ error: "PostgreSQL no disponible" });
+  const client = await pgPool.connect();
   try {
-    await pgPool.query(`DELETE FROM ordenes_proveedores_externos WHERE id = $1`, [req.params.id]);
+    await client.query('BEGIN');
+    const adjQ = await client.query(
+      `SELECT stored_file_id FROM ordenes_proveedores_adjuntos WHERE orden_id = $1 AND stored_file_id IS NOT NULL`,
+      [req.params.id]
+    );
+    const sfIds = (adjQ.rows || []).map((r: any) => String(r.stored_file_id)).filter(Boolean);
+    await client.query(`DELETE FROM ordenes_proveedores_adjuntos WHERE orden_id = $1`, [req.params.id]);
+    const delRes = await client.query(`DELETE FROM ordenes_proveedores_externos WHERE id = $1 RETURNING id`, [req.params.id]);
+    if (!delRes.rowCount) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: "Orden de proveedor no encontrada en PostgreSQL", id: req.params.id });
+    }
+    if (sfIds.length > 0) {
+      await client.query(`DELETE FROM stored_files WHERE id = ANY($1::text[])`, [sfIds]).catch(() => {});
+      for (const sfId of sfIds) {
+        memoryStoredFiles.delete(sfId);
+        clearFilePreviewCaches(sfId);
+      }
+    }
+    await client.query('COMMIT');
     const clientId = req.headers['x-client-id'] || null;
     broadcastSse({ type: 'proveedor_deleted', id: req.params.id, clientId, time: Date.now() });
     return res.json({ ok: true, id: req.params.id });
   } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {});
     return res.status(500).json({ error: err?.message || "Error eliminando orden de proveedor" });
+  } finally {
+    client.release();
   }
 });
 
@@ -10542,7 +10924,20 @@ app.delete("/api/proveedores/:id/adjuntos/:adjuntoId", async (req, res) => {
   const client = await pgPool.connect();
   try {
     await client.query('BEGIN');
-    await client.query(`DELETE FROM ordenes_proveedores_adjuntos WHERE id = $1 AND orden_id = $2`, [req.params.adjuntoId, req.params.id]);
+    const delAdj = await client.query(
+      `DELETE FROM ordenes_proveedores_adjuntos WHERE id = $1 AND orden_id = $2 RETURNING id, stored_file_id`,
+      [req.params.adjuntoId, req.params.id]
+    );
+    if (!delAdj.rowCount) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: "Adjunto no encontrado en PostgreSQL", id: req.params.adjuntoId });
+    }
+    const sfId = delAdj.rows?.[0]?.stored_file_id ? String(delAdj.rows[0].stored_file_id) : '';
+    if (sfId) {
+      await client.query(`DELETE FROM stored_files WHERE id = $1`, [sfId]).catch(() => {});
+      memoryStoredFiles.delete(sfId);
+      clearFilePreviewCaches(sfId);
+    }
     await client.query(`UPDATE ordenes_proveedores_externos SET actualizado_en = CURRENT_TIMESTAMP WHERE id = $1`, [req.params.id]);
     const orden = await fetchProveedorOrderWithAdjuntosServer(req.params.id, client);
     await client.query('COMMIT');

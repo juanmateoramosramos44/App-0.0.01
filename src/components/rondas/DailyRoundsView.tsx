@@ -1523,6 +1523,11 @@ export const DailyRoundsView: React.FC = () => {
       try {
         window.scrollTo({ top: 0, behavior: 'smooth' });
       } catch {}
+    } catch (err: any) {
+      setSubmitErrorMessage(
+        err?.message ||
+          'No se pudo confirmar el guardado en PostgreSQL. Tu ronda permanece abierta y segura; vuelve a intentar cuando mejore la señal.'
+      );
     } finally {
       isSubmittingRoundRef.current = false;
       setIsSubmittingRound(false);

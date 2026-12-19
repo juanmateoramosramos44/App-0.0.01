@@ -1,7 +1,7 @@
 // public/sw.js
 // Service Worker para instalación PWA en Teléfono y Computador, soporte Offline y Notificaciones Push
 
-const CACHE_NAME = 'wake-maintenance-pwa-v11';
+const CACHE_NAME = 'wake-maintenance-pwa-v12';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -49,12 +49,14 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = event.request.url;
 
-  // NetworkOnly estricto para /api/, SSE, Vite HMR y endpoints dinámicos (nunca usar caché)
+  // NetworkOnly estricto para /api/, SSE, Vite HMR y endpoints dinámicos (jamás cachear API)
   if (url.includes('/api/')) {
     if (event.request.headers.get('accept')?.includes('text/event-stream')) {
       return;
     }
-    event.respondWith(fetch(event.request));
+    event.respondWith(
+      fetch(event.request, { cache: 'no-store' })
+    );
     return;
   }
 

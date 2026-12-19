@@ -11,9 +11,7 @@ import {
   AlertCircle,
   FileText,
   Upload,
-  Download,
-  Monitor,
-  Layers
+  Download
 } from 'lucide-react';
 import { computeDocVersionKey, getCachedDocumentBinary, loadDocumentBinaryDetailed } from '../../utils/documentBinaryCache';
 
@@ -259,8 +257,6 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isMissingInServer, setIsMissingInServer] = useState<boolean>(false);
   const [isReplacing, setIsReplacing] = useState<boolean>(false);
-  const [useNativeFallback, setUseNativeFallback] = useState<boolean>(false);
-  const [renderFallbackNotice, setRenderFallbackNotice] = useState<string | null>(null);
 
   const directHttpViewUrl = useMemo(() => {
     if (viewUrl) return viewUrl;
@@ -312,8 +308,6 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     setIsLoading(!cachedImmediate && (isConvertedPreview || !rawBase64));
     setLoadError(null);
     setIsMissingInServer(false);
-    setUseNativeFallback(false);
-    setRenderFallbackNotice(null);
     setPdfDoc(null);
     setPdfBlobUrl(null);
     setNumPages(0);
@@ -323,30 +317,34 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       try {
         let bufferToRender: ArrayBuffer | null = cachedImmediate ? cachedImmediate.buffer : null;
         if (isConvertedPreview && directHttpViewUrl) {
-          const previewRes = await fetch(directHttpViewUrl, { credentials: 'same-origin' });
+          const previewRes = await fetch(directHttpViewUrl, {
+            credentials: 'same-origin',
+            cache: 'no-store'
+          });
           if (cancelled) return;
           if (previewRes.status === 404 || previewRes.status === 410) {
+            const errJson = await previewRes.json().catch(() => null);
             setIsMissingInServer(true);
-            setLoadError('Archivo no encontrado en el servidor');
+            setLoadError(
+              errJson?.error ||
+                'Archivo no encontrado en el servidor. Usa el botón "Actualizar" una sola vez para subirlo permanentemente a PostgreSQL.'
+            );
             setIsLoading(false);
             return;
           }
           const cType = (previewRes.headers.get('content-type') || '').toLowerCase();
-          if (cType.includes('application/json')) {
+          if (cType.includes('application/json') || !previewRes.ok) {
+            const errJson = cType.includes('application/json')
+              ? await previewRes.json().catch(() => null)
+              : null;
             if (onConversionUnavailable) {
               onConversionUnavailable();
               return;
             }
-            setLoadError('Vista previa PDF no disponible; usando visor alternativo.');
-            setIsLoading(false);
-            return;
-          }
-          if (!previewRes.ok) {
-            if (onConversionUnavailable) {
-              onConversionUnavailable();
-              return;
-            }
-            setLoadError('No se pudo cargar la vista previa PDF.');
+            setLoadError(
+              errJson?.error ||
+                'No se pudo generar la vista previa PDF en el servidor. Puedes descargar el archivo original.'
+            );
             setIsLoading(false);
             return;
           }
@@ -371,13 +369,11 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             return;
           }
           if (loadResult.status === 'error' || loadResult.data.buffer.byteLength === 0) {
-            if (directHttpViewUrl && loadResult.status === 'error') {
-              setUseNativeFallback(true);
-              setRenderFallbackNotice('Mostrando PDF mediante visor nativo del navegador.');
-              setIsLoading(false);
-              return;
-            }
-            setLoadError(loadResult.status === 'error' ? loadResult.message : 'Documento PDF vacío o dañado.');
+            setLoadError(
+              loadResult.status === 'error'
+                ? loadResult.message
+                : 'Documento PDF vacío o dañado.'
+            );
             setIsLoading(false);
             return;
           }
@@ -424,14 +420,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       } catch (err: any) {
         if (!cancelled) {
           console.error(`[Visor PDF] Error procesando "${fileName}":`, err?.message || err);
-          // Fallback automático al visor nativo (<object data={blobUrl || directHttpViewUrl}>) para PDFs escaneados complejos
-          if (createdBlobUrl || directHttpViewUrl) {
-            setUseNativeFallback(true);
-            setRenderFallbackNotice('PDF escaneado o complejo: activado visor nativo de respaldo.');
-            setLoadError(null);
-          } else {
-            setLoadError(err?.message || 'Error al procesar el documento PDF.');
-          }
+          setLoadError(err?.message || 'Error al procesar el documento PDF.');
           setIsLoading(false);
         }
       }
@@ -460,9 +449,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   }, [docId, storedFileId, docVersionKey, updatedAt, sha256, version, rawBase64, viewUrl, directHttpViewUrl, fileName, isConvertedPreview]);
 
   const handlePageRenderFailed = useCallback((pageNum: number, reason: string) => {
-    console.warn(`[Visor PDF] Fallback nativo activado por fallo en pág. ${pageNum}: ${reason}`);
-    setRenderFallbackNotice(`Visor nativo activado (pág. ${pageNum}).`);
-    setUseNativeFallback(true);
+    console.warn(`[Visor PDF] Fallo renderizando pág. ${pageNum}: ${reason}`);
+    setLoadError(`No se pudo renderizar la página ${pageNum}. Puedes descargar el archivo original.`);
   }, []);
 
   const scrollToPage = useCallback((targetPage: number) => {
@@ -491,8 +479,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     document.body.removeChild(a);
   }, [resolvedDownloadHref, fileName]);
 
-  const nativeObjectUrl = pdfBlobUrl || directHttpViewUrl;
-  const canToggleNative = Boolean(nativeObjectUrl && !isMissingInServer && !isLoading);
+
 
   const handleZoomOut = () => setZoomScale((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))));
   const handleZoomIn = () => setZoomScale((z) => Math.min(2.8, Number((z + 0.15).toFixed(2))));
@@ -506,89 +493,62 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     >
       <div className="px-3 py-2 bg-slate-800 text-white flex flex-wrap items-center justify-between gap-2 border-b border-slate-700 shrink-0">
         <div className="flex items-center gap-1.5">
-          {!useNativeFallback && (
-            <>
-              <button
-                type="button"
-                disabled={currentPage <= 1 || !pdfDoc}
-                onClick={() => scrollToPage(currentPage - 1)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-xs font-semibold cursor-pointer"
-                title="Página anterior"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Anterior</span>
-              </button>
+          <button
+            type="button"
+            disabled={currentPage <= 1 || !pdfDoc}
+            onClick={() => scrollToPage(currentPage - 1)}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-xs font-semibold cursor-pointer"
+            title="Página anterior"
+          >
+            <ChevronLeft className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Anterior</span>
+          </button>
 
-              <span className="px-2.5 py-1 rounded-lg bg-slate-900 text-xs font-bold tabular-nums border border-slate-700">
-                Página {currentPage} / {numPages || '—'}
-              </span>
+          <span className="px-2.5 py-1 rounded-lg bg-slate-900 text-xs font-bold tabular-nums border border-slate-700">
+            Página {currentPage} / {numPages || '—'}
+          </span>
 
-              <button
-                type="button"
-                disabled={currentPage >= numPages || !pdfDoc}
-                onClick={() => scrollToPage(currentPage + 1)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-xs font-semibold cursor-pointer"
-                title="Página siguiente"
-              >
-                <span className="hidden sm:inline">Siguiente</span>
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-            </>
-          )}
-          {useNativeFallback && (
-            <span className="px-2.5 py-1 rounded-lg bg-slate-900 text-xs font-semibold text-emerald-300 border border-slate-700">
-              {renderFallbackNotice || 'Visor PDF nativo'}
-            </span>
-          )}
+          <button
+            type="button"
+            disabled={currentPage >= numPages || !pdfDoc}
+            onClick={() => scrollToPage(currentPage + 1)}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-xs font-semibold cursor-pointer"
+            title="Página siguiente"
+          >
+            <span className="hidden sm:inline">Siguiente</span>
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
         </div>
 
         <div className="flex items-center gap-1.5 flex-wrap">
-          {!useNativeFallback && (
-            <>
-              <button
-                type="button"
-                onClick={handleZoomOut}
-                className="p-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white cursor-pointer"
-                title="Alejar zoom"
-              >
-                <ZoomOut className="w-4 h-4" />
-              </button>
-              <span className="px-2 py-1 rounded-lg bg-slate-900 text-xs font-bold tabular-nums min-w-[52px] text-center border border-slate-700">
-                {Math.round(zoomScale * 100)}%
-              </span>
-              <button
-                type="button"
-                onClick={handleZoomIn}
-                className="p-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white cursor-pointer"
-                title="Acercar zoom"
-              >
-                <ZoomIn className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={handleFitWidth}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-xs font-semibold cursor-pointer"
-                title="Ajustar al ancho de pantalla"
-              >
-                <Maximize className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Ajustar</span>
-              </button>
-            </>
-          )}
-          {canToggleNative && (pdfDoc || useNativeFallback) && (
-            <button
-              type="button"
-              onClick={() => {
-                setUseNativeFallback((prev) => !prev);
-                setRenderFallbackNotice(null);
-              }}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-xs font-semibold text-slate-100 cursor-pointer"
-              title={useNativeFallback ? 'Cambiar a visor por páginas' : 'Abrir en visor nativo del navegador'}
-            >
-              {useNativeFallback ? <Layers className="w-3.5 h-3.5" /> : <Monitor className="w-3.5 h-3.5" />}
-              <span className="hidden sm:inline">{useNativeFallback ? 'Modo páginas' : 'Visor nativo'}</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={handleZoomOut}
+            className="p-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white cursor-pointer"
+            title="Alejar zoom"
+          >
+            <ZoomOut className="w-4 h-4" />
+          </button>
+          <span className="px-2 py-1 rounded-lg bg-slate-900 text-xs font-bold tabular-nums min-w-[52px] text-center border border-slate-700">
+            {Math.round(zoomScale * 100)}%
+          </span>
+          <button
+            type="button"
+            onClick={handleZoomIn}
+            className="p-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white cursor-pointer"
+            title="Acercar zoom"
+          >
+            <ZoomIn className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={handleFitWidth}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-xs font-semibold cursor-pointer"
+            title="Ajustar al ancho de pantalla"
+          >
+            <Maximize className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Ajustar al ancho</span>
+          </button>
           {onDownloadOriginal ? (
             <button
               type="button"
@@ -613,7 +573,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         </div>
       </div>
 
-      {Array.isArray(sheetNames) && sheetNames.length > 0 && !useNativeFallback && (
+      {Array.isArray(sheetNames) && sheetNames.length > 0 && (
         <div className="px-3 py-1.5 bg-slate-100 border-b border-slate-300 flex items-center gap-1.5 overflow-x-auto shrink-0">
           {sheetNames.map((sheetName, idx) => {
             const targetPage = Math.min(Math.max(1, numPages || sheetNames.length), idx + 1);
@@ -640,35 +600,10 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         ref={scrollContainerRef}
         className="flex-1 overflow-auto overscroll-contain p-3 sm:p-5 space-y-4 excel-precision-scroll"
       >
-        {isLoading && !pdfDoc && !useNativeFallback ? (
+        {isLoading && !pdfDoc ? (
           <div className="h-full min-h-[300px] flex flex-col items-center justify-center gap-2.5 text-slate-700 text-xs font-semibold">
             <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
             <span>Abriendo "{fileName}"...</span>
-          </div>
-        ) : useNativeFallback && nativeObjectUrl ? (
-          <div className="w-full h-full min-h-[520px] flex flex-col gap-2">
-            <object
-              data={nativeObjectUrl}
-              type="application/pdf"
-              aria-label={fileName}
-              className="w-full flex-1 min-h-[520px] rounded-lg bg-white border border-slate-300 shadow-inner"
-            >
-              <div className="p-8 bg-white rounded-lg border border-slate-300 text-center space-y-3">
-                <p className="text-xs font-semibold text-slate-700">
-                  Tu navegador no pudo incrustar el PDF directamente en pantalla.
-                </p>
-                {resolvedDownloadHref && (
-                  <button
-                    type="button"
-                    onClick={handleDownloadPdf}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Descargar PDF original</span>
-                  </button>
-                )}
-              </div>
-            </object>
           </div>
         ) : loadError && !pdfDoc ? (
           <div className="h-full min-h-[260px] flex flex-col items-center justify-center gap-3 text-center p-6">

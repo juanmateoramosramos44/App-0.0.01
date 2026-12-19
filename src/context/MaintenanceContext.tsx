@@ -3011,8 +3011,13 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const fetchWithTimeout = useCallback(async (url: string, init: RequestInit = {}, timeoutMs: number = 10000) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const isApiCall = typeof url === 'string' && url.startsWith('/api/');
     try {
-      return await fetch(url, { ...init, signal: controller.signal });
+      return await fetch(url, {
+        ...(isApiCall ? { cache: 'no-store' as RequestCache } : {}),
+        ...init,
+        signal: controller.signal
+      });
     } finally {
       clearTimeout(timer);
     }
@@ -3120,48 +3125,13 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const meterReadingsLogRef = useRef<MeterReadingRecord[]>(meterReadingsLog);
   useEffect(() => { meterReadingsLogRef.current = meterReadingsLog; }, [meterReadingsLog]);
 
-  // Rondas del sistema (100% autoritarias desde el servidor 24/7, cero rondas fantasma en progreso desde caché antigua)
+  // Rondas activas: borrador persistido exclusivamente en IndexedDB (nunca en localStorage)
   const getValidLocalActiveRound = (): DailyRound | null => {
     try {
-      let saved = localStorage.getItem(STORAGE_KEYS.ACTIVE_ROUND);
-      if (!saved) {
-        saved = localStorage.getItem('active_round_draft_backup');
-      }
-      if (!saved) return null;
-      const parsed = JSON.parse(saved);
-      if (
-        !parsed ||
-        !parsed.id ||
-        parsed.status === 'completada' ||
-        Boolean(parsed.completedAt && parsed.technicianSignature) ||
-        getDeletedRoundIds().has(parsed.id)
-      ) {
-        localStorage.removeItem(STORAGE_KEYS.ACTIVE_ROUND);
-        localStorage.removeItem('active_round_draft_backup');
-        localStorage.removeItem('active_round_resume_lock');
-        return null;
-      }
-      if (parsed.status === 'en_progreso') {
-        try {
-          const userStr = localStorage.getItem('hotel_maint_current_user') || sessionStorage.getItem('hotel_maint_current_user');
-          if (userStr) {
-            const u = JSON.parse(userStr);
-            const belongsToOtherUser = Boolean(
-              u?.id &&
-              parsed.userId &&
-              parsed.userId !== u.id &&
-              normalizeStr(parsed.technicianName) !== normalizeStr(u.displayName || u.name)
-            );
-            if (belongsToOtherUser) {
-              localStorage.removeItem(STORAGE_KEYS.ACTIVE_ROUND);
-              localStorage.removeItem('active_round_draft_backup');
-              localStorage.removeItem('active_round_resume_lock');
-              return null;
-            }
-          }
-        } catch {}
-        return parsed;
-      }
+      localStorage.removeItem(STORAGE_KEYS.BITACORA);
+      localStorage.removeItem(STORAGE_KEYS.ACTIVE_ROUND);
+      localStorage.removeItem('active_round_draft_backup');
+      localStorage.removeItem('active_round_resume_lock');
     } catch {}
     return null;
   };
@@ -4786,7 +4756,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         const reconciled = reconcileActiveRoundWithTemplate(targetRound, roundTemplateRef.current || roundTemplate);
         activeRoundRef.current = reconciled;
         setActiveRound(reconciled);
-        safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(reconciled));
+        idbSet(STORAGE_KEYS.ACTIVE_ROUND, reconciled).catch(() => {});
       } else {
         // Si no hay ronda en curso, asegurarse de no tener rondas ajenas completadas
         if (activeRoundRef.current && activeRoundRef.current.status !== 'en_progreso' && !isUserOwnRound(activeRoundRef.current, currentUser)) {
@@ -4824,7 +4794,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       if (isCountDiff || isOrderDiff) {
         activeRoundRef.current = reconciled;
         setActiveRound(reconciled);
-        safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(reconciled));
+        idbSet(STORAGE_KEYS.ACTIVE_ROUND, reconciled).catch(() => {});
       }
     }
   }, [roundTemplate, reconcileActiveRoundWithTemplate, activeRound]);
@@ -6068,7 +6038,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
               const reconciled = reconcileActiveRoundWithTemplate(idbActive, roundTemplateRef.current || roundTemplate);
               activeRoundRef.current = reconciled;
               setActiveRound(reconciled);
-              safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(reconciled));
+              idbSet(STORAGE_KEYS.ACTIVE_ROUND, reconciled).catch(() => {});
             }
             return;
           }
@@ -6102,7 +6072,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           const reconciled = reconcileActiveRoundWithTemplate(chosen, roundTemplateRef.current || roundTemplate);
           activeRoundRef.current = reconciled;
           setActiveRound(reconciled);
-          safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(reconciled));
+          idbSet(STORAGE_KEYS.ACTIVE_ROUND, reconciled).catch(() => {});
           return;
         }
 
@@ -6133,7 +6103,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             const reconciled = reconcileActiveRoundWithTemplate(latestDraft.round, roundTemplateRef.current || roundTemplate);
             activeRoundRef.current = reconciled;
             setActiveRound(reconciled);
-            safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(stripIdbPhotoRefsForJsonPayload(reconciled)));
+            idbSet(STORAGE_KEYS.ACTIVE_ROUND, reconciled).catch(() => {});
           }
         }).catch(() => {});
       }
@@ -6201,20 +6171,9 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }
     }).catch(() => {});
 
-    idbGet<BitacoraEntry[]>(STORAGE_KEYS.BITACORA).then(idbBit => {
-      if (isInitialFetchDone.current) return;
-      if (idbBit && Array.isArray(idbBit) && idbBit.length > 0) {
-        const map = new Map<string, BitacoraEntry>();
-        idbBit.forEach(e => { if (e && e.id) map.set(e.id, e); });
-        (bitacoraRef.current || []).forEach(e => { if (e && e.id) map.set(e.id, e); });
-        const merged = Array.from(map.values()).sort((a, b) =>
-          new Date(b.createdAt || b.date || 0).getTime() - new Date(a.createdAt || a.date || 0).getTime()
-        );
-        bitacoraRef.current = merged;
-        setBitacora(merged);
-        safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(merged));
-      }
-    }).catch(() => {});
+    // Bitácora: PostgreSQL es la única fuente de verdad (purgar cualquier copia obsoleta local)
+    try { localStorage.removeItem(STORAGE_KEYS.BITACORA); } catch {}
+    idbRemove(STORAGE_KEYS.BITACORA).catch(() => {});
   }, []);
 
   // Track actions originating from this local session to prevent duplicate/conflicting notifications
@@ -6454,7 +6413,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             (serverMatch.status === 'completada' || (serverMatch.completedAt && serverMatch.technicianSignature))
           );
 
-          if (isDeletedOnServer || isCompletedOnServer) {
+          if (isDeletedOnServer || (isCompletedOnServer && !isActiveInProgress)) {
             activeRoundRef.current = null;
             setActiveRound(null);
             localStorage.removeItem(STORAGE_KEYS.ACTIVE_ROUND);
@@ -6796,8 +6755,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         if (JSON.stringify(mergedBitacora) !== JSON.stringify(bitacoraRef.current)) {
           bitacoraRef.current = mergedBitacora;
           setBitacora(mergedBitacora);
-          safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(mergedBitacora));
-          idbSet(STORAGE_KEYS.BITACORA, mergedBitacora).catch(() => {});
         }
       }
 
@@ -7054,7 +7011,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
               (reopenInFlightRoundIdsRef.current.has(incomingRound.id) || localActiveReopenTs >= incomingClosedTs)
             );
 
-            if (isIncomingCompleted && isMatchingActive && !skipClearActiveBecauseReopened) {
+            if (isIncomingCompleted && isMatchingActive && !skipClearActiveBecauseReopened && activeRoundRef.current?.status !== 'en_progreso') {
               activeRoundRef.current = null;
               setActiveRound(null);
               localStorage.removeItem(STORAGE_KEYS.ACTIVE_ROUND);
@@ -7453,8 +7410,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             });
             bitacoraRef.current = nextList;
             setBitacora(nextList);
-            safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(nextList));
-            idbSet(STORAGE_KEYS.BITACORA, nextList).catch(() => {});
           } else if (payload && payload.type === 'bitacora_deleted' && payload.bitacoraId) {
             const delId = payload.bitacoraId;
             trackLocalDeletion(delId);
@@ -7462,8 +7417,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             const nextList = (bitacoraRef.current || []).filter(b => b && b.id !== delId);
             bitacoraRef.current = nextList;
             setBitacora(nextList);
-            safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(nextList));
-            idbSet(STORAGE_KEYS.BITACORA, nextList).catch(() => {});
           } else if (payload && payload.type === 'settings_updated' && payload.settings) {
             if (payload.clientId && payload.clientId === clientSessionId.current) return;
             const sanitized = sanitizeSystemSettings(payload.settings, INITIAL_SETTINGS);
@@ -7777,7 +7730,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         });
         bitacoraRef.current = updated;
         setBitacora(updated);
-        safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(updated));
       } else if (e.data && e.data.type === 'bitacora_deleted' && e.data.bitacoraId) {
         const delId = e.data.bitacoraId;
         trackLocalDeletion(delId);
@@ -7785,8 +7737,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         const updated = (bitacoraRef.current || []).filter(b => b && b.id !== delId);
         bitacoraRef.current = updated;
         setBitacora(updated);
-        safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(updated));
-        idbSet(STORAGE_KEYS.BITACORA, updated).catch(() => {});
       } else if (e.data && e.data.type === 'uploaded_document_updated' && e.data.document) {
         const docItem = e.data.document as UploadedDocument;
         if (!docItem?.id || getDeletedUploadedDocumentIds().has(docItem.id) || isRecentlyLocallyDeleted(docItem.id)) return;
@@ -8042,10 +7992,17 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       };
       // Actualizar ref y almacenamiento local silenciosamente SIN llamar setActiveRound en cada heartbeat para cero parpadeos de fotos
       activeRoundRef.current = updatedRound;
-      safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(updatedRound));
-      safeSetItem('active_round_draft_backup', JSON.stringify(updatedRound));
+      idbSet(STORAGE_KEYS.ACTIVE_ROUND, updatedRound).catch(() => {});
+      void saveRoundDraftRecord({
+        id: updatedRound.id,
+        updated_at: nowIso,
+        client_mutation_id: (updatedRound as any).clientMutationId || generateClientPhotoId(),
+        sync_status: 'draft',
+        round: updatedRound
+      });
       fetch('/api/rounds', {
         method: 'POST',
+        cache: 'no-store',
         headers: {
           'Content-Type': 'application/json',
           'X-Client-Id': clientSessionId.current
@@ -8247,6 +8204,28 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       notify('Acceso restringido: Solo un Administrador puede eliminar inconvenientes.');
       return;
     }
+    beginDbSave();
+    try {
+      const res = await fetchWithTimeout(`/api/incidents/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
+      }, 10000);
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => null);
+        endDbSave(false);
+        notify(`❌ ${errPayload?.error || 'No se pudo eliminar el inconveniente en PostgreSQL.'}`);
+        return;
+      }
+      endDbSave(true);
+    } catch {
+      endDbSave(false);
+      notify('❌ Sin conexión con PostgreSQL: el inconveniente no fue eliminado.');
+      return;
+    }
+
     localActionIds.current.delete(id);
     trackLocalDeletion(id);
     markDeletedIncidentId(id);
@@ -8254,7 +8233,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     incidentsRef.current = updated;
     setIncidents(updated);
     localStorage.setItem(STORAGE_KEYS.INCIDENTS, JSON.stringify(updated));
-    notify('Inconveniente eliminado con éxito');
+    notify('Inconveniente eliminado permanentemente');
 
     setRounds(prevRounds => {
       let modified = false;
@@ -8279,16 +8258,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
     try {
       roundsChannel.current?.postMessage({ type: 'incident_deleted', incidentId: id });
-    } catch (e) {}
-
-    try {
-      await fetch(`/api/incidents/${id}`, {
-        method: 'DELETE',
-        headers: {
-          'X-Client-Id': clientSessionId.current,
-          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
-        }
-      });
     } catch {}
   };
 
@@ -8597,6 +8566,28 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       notify('Acceso restringido: Solo un Administrador puede eliminar horarios.');
       return;
     }
+    beginDbSave();
+    try {
+      const res = await fetchWithTimeout(`/api/schedules/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
+      }, 10000);
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => null);
+        endDbSave(false);
+        notify(`❌ ${errPayload?.error || 'No se pudo eliminar el horario en PostgreSQL.'}`);
+        return;
+      }
+      endDbSave(true);
+    } catch {
+      endDbSave(false);
+      notify('❌ Sin conexión con PostgreSQL: el horario no fue eliminado.');
+      return;
+    }
+
     markCollectionMutation('schedules');
     localActionIds.current.delete(id);
     trackLocalDeletion(id);
@@ -8610,23 +8601,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     try {
       roundsChannel.current?.postMessage({ type: 'schedule_deleted', scheduleId: id });
     } catch {}
-
-    beginDbSave();
-    let ok = false;
-    try {
-      const res = await fetchWithTimeout(`/api/schedules/${encodeURIComponent(id)}`, {
-        method: 'DELETE',
-        headers: {
-          'X-Client-Id': clientSessionId.current,
-          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
-        }
-      }, 8000);
-      ok = res.ok;
-    } catch {
-      ok = false;
-    } finally {
-      endDbSave(ok);
-    }
   };
 
   const bulkGenerateSchedules = async (params: BulkScheduleParams) => {
@@ -8962,6 +8936,28 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     const meterId = targetMeter ? targetMeter.id : id;
     const meterCode = targetMeter?.code;
 
+    beginDbSave();
+    try {
+      const res = await fetchWithTimeout(`/api/meters/${encodeURIComponent(meterId)}`, {
+        method: 'DELETE',
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
+      }, 10000);
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => null);
+        endDbSave(false);
+        notify(`❌ ${errPayload?.error || 'No se pudo eliminar el contador en PostgreSQL.'}`);
+        return;
+      }
+      endDbSave(true);
+    } catch {
+      endDbSave(false);
+      notify('❌ Sin conexión con PostgreSQL: el contador no fue eliminado.');
+      return;
+    }
+
     localActionIds.current.delete(meterId);
     trackLocalDeletion(meterId);
     markDeletedMeterId(meterId);
@@ -8990,16 +8986,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
     try {
       roundsChannel.current?.postMessage({ type: 'meter_deleted', meterId });
-    } catch (e) {}
-
-    try {
-      await fetch(`/api/meters/${meterId}`, {
-        method: 'DELETE',
-        headers: {
-          'X-Client-Id': clientSessionId.current,
-          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
-        }
-      });
     } catch {}
     notify('Contador y lecturas eliminados permanentemente');
   };
@@ -9102,6 +9088,28 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       notify('Acceso restringido: Solo un Administrador puede eliminar lecturas.');
       return;
     }
+    beginDbSave();
+    try {
+      const res = await fetchWithTimeout(`/api/meter-readings/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
+      }, 10000);
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => null);
+        endDbSave(false);
+        notify(`❌ ${errPayload?.error || 'No se pudo eliminar la lectura en PostgreSQL.'}`);
+        return;
+      }
+      endDbSave(true);
+    } catch {
+      endDbSave(false);
+      notify('❌ Sin conexión con PostgreSQL: la lectura no fue eliminada.');
+      return;
+    }
+
     localActionIds.current.delete(id);
     trackLocalDeletion(id);
     markDeletedMeterReadingId(id);
@@ -9112,18 +9120,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
     try {
       roundsChannel.current?.postMessage({ type: 'meter_reading_deleted', readingId: id });
-    } catch (e) {}
-
-    try {
-      await fetch(`/api/meter-readings/${id}`, {
-        method: 'DELETE',
-        headers: {
-          'X-Client-Id': clientSessionId.current,
-          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
-        }
-      });
     } catch {}
-    notify('Lectura eliminada');
+    notify('Lectura eliminada permanentemente');
   };
 
   // -------------------------------------------------------------
@@ -9154,8 +9152,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     );
     bitacoraRef.current = updated;
     setBitacora(updated);
-    safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(updated));
-    idbSet(STORAGE_KEYS.BITACORA, updated).catch(() => {});
 
     try {
       roundsChannel.current?.postMessage({ type: 'bitacora_updated', entry: newEntry });
@@ -9181,8 +9177,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           );
           bitacoraRef.current = synced;
           setBitacora(synced);
-          safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(synced));
-          idbSet(STORAGE_KEYS.BITACORA, synced).catch(() => {});
         }
         setIsCloudSynced(true);
       } else {
@@ -9226,8 +9220,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     const updated = previousSnapshot.map(b => b && b.id === id ? updatedEntry : b);
     bitacoraRef.current = updated;
     setBitacora(updated);
-    safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(updated));
-    idbSet(STORAGE_KEYS.BITACORA, updated).catch(() => {});
 
     try {
       roundsChannel.current?.postMessage({ type: 'bitacora_updated', entry: updatedEntry });
@@ -9251,8 +9243,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           const synced = (bitacoraRef.current || []).map(b => b && b.id === id ? resData.entry : b);
           bitacoraRef.current = synced;
           setBitacora(synced);
-          safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(synced));
-          idbSet(STORAGE_KEYS.BITACORA, synced).catch(() => {});
         }
         endDbSave(true);
       } else {
@@ -9269,8 +9259,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     if (rejectedByServer) {
       bitacoraRef.current = previousSnapshot;
       setBitacora(previousSnapshot);
-      safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(previousSnapshot));
-      idbSet(STORAGE_KEYS.BITACORA, previousSnapshot).catch(() => {});
       notify('Acceso restringido: Solo un Administrador puede modificar la Bitácora.');
       return;
     }
@@ -9299,15 +9287,13 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     const updated = (bitacoraRef.current || []).map(b => b && b.id === id ? updatedEntry : b);
     bitacoraRef.current = updated;
     setBitacora(updated);
-    safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(updated));
-    idbSet(STORAGE_KEYS.BITACORA, updated).catch(() => {});
 
     try {
       roundsChannel.current?.postMessage({ type: 'bitacora_updated', entry: updatedEntry });
     } catch {}
 
     try {
-      const res = await fetch(`/api/bitacora/${encodeURIComponent(id)}/comments`, {
+      const res = await fetchWithTimeout(`/api/bitacora/${encodeURIComponent(id)}/comments`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -9315,15 +9301,13 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           ...(actor?.id ? { 'X-User-Id': actor.id } : {})
         },
         body: JSON.stringify(newComment)
-      });
+      }, 10000);
       if (res.ok) {
         const resData = await res.json().catch(() => null);
         if (resData?.entry) {
           const synced = (bitacoraRef.current || []).map(b => b && b.id === id ? resData.entry : b);
           bitacoraRef.current = synced;
           setBitacora(synced);
-          safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(synced));
-          idbSet(STORAGE_KEYS.BITACORA, synced).catch(() => {});
         }
       }
     } catch {}
@@ -9336,35 +9320,43 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       notify('Acceso restringido: Solo un Administrador puede eliminar registros de la Bitácora.');
       return;
     }
-    const previousSnapshot = bitacoraRef.current || [];
-    localActionIds.current.delete(id);
-    trackLocalDeletion(id);
-    markDeletedBitacoraId(id);
-
-    const updated = previousSnapshot.filter(b => b && b.id !== id);
-    bitacoraRef.current = updated;
-    setBitacora(updated);
-    safeSetItem(STORAGE_KEYS.BITACORA, JSON.stringify(updated));
-    idbSet(STORAGE_KEYS.BITACORA, updated).catch(() => {});
-
-    try {
-      roundsChannel.current?.postMessage({ type: 'bitacora_deleted', bitacoraId: id });
-    } catch {}
 
     beginDbSave();
     try {
-      const res = await fetch(`/api/bitacora/${encodeURIComponent(id)}`, {
+      const res = await fetchWithTimeout(`/api/bitacora/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: {
           'X-Client-Id': clientSessionId.current,
           ...(actor?.id ? { 'X-User-Id': actor.id } : {})
         }
-      });
-      endDbSave(res.ok);
+      }, 12000);
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => null);
+        endDbSave(false);
+        notify(`❌ ${errPayload?.error || 'No se pudo eliminar el registro de Bitácora en PostgreSQL.'}`);
+        return;
+      }
+      endDbSave(true);
     } catch {
       endDbSave(false);
+      notify('❌ Sin conexión con PostgreSQL: el registro no fue eliminado.');
+      return;
     }
-    notify('Registro de Bitácora eliminado');
+
+    localActionIds.current.delete(id);
+    trackLocalDeletion(id);
+    markDeletedBitacoraId(id);
+
+    const updated = (bitacoraRef.current || []).filter(b => b && b.id !== id);
+    bitacoraRef.current = updated;
+    setBitacora(updated);
+    try { localStorage.removeItem(STORAGE_KEYS.BITACORA); } catch {}
+    idbRemove(STORAGE_KEYS.BITACORA).catch(() => {});
+
+    try {
+      roundsChannel.current?.postMessage({ type: 'bitacora_deleted', bitacoraId: id });
+    } catch {}
+    notify('Registro de Bitácora eliminado permanentemente');
   };
 
   const updateRequest = async (id: string, data: Partial<HotelRequest>) => {
@@ -9458,6 +9450,28 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       notify('Acceso restringido: Solo un Administrador puede eliminar solicitudes.');
       return;
     }
+    beginDbSave();
+    try {
+      const res = await fetchWithTimeout(`/api/requests/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
+      }, 10000);
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => null);
+        endDbSave(false);
+        notify(`❌ ${errPayload?.error || 'No se pudo eliminar la solicitud en PostgreSQL.'}`);
+        return;
+      }
+      endDbSave(true);
+    } catch {
+      endDbSave(false);
+      notify('❌ Sin conexión con PostgreSQL: la solicitud no fue eliminada.');
+      return;
+    }
+
     localActionIds.current.delete(id);
     trackLocalDeletion(id);
     markDeletedRequestId(id);
@@ -9466,20 +9480,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setRequests(updated);
     localStorage.setItem(STORAGE_KEYS.REQUESTS, JSON.stringify(updated));
     idbSet(STORAGE_KEYS.REQUESTS, updated).catch(() => {});
-    notify('Solicitud eliminada');
+    notify('Solicitud eliminada permanentemente');
 
     try {
       roundsChannel.current?.postMessage({ type: 'request_deleted', requestId: id });
-    } catch (e) {}
-
-    try {
-      await fetch(`/api/requests/${id}`, {
-        method: 'DELETE',
-        headers: {
-          'X-Client-Id': clientSessionId.current,
-          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
-        }
-      });
     } catch {}
   };
 
@@ -9672,6 +9676,28 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       notify('Acceso restringido: Solo un Administrador puede eliminar tareas.');
       return;
     }
+    beginDbSave();
+    try {
+      const res = await fetchWithTimeout(`/api/tasks/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
+      }, 10000);
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => null);
+        endDbSave(false);
+        notify(`❌ ${errPayload?.error || 'No se pudo eliminar la tarea en PostgreSQL.'}`);
+        return;
+      }
+      endDbSave(true);
+    } catch {
+      endDbSave(false);
+      notify('❌ Sin conexión con PostgreSQL: la tarea no fue eliminada.');
+      return;
+    }
+
     localActionIds.current.delete(id);
     trackLocalDeletion(id);
     markDeletedTaskId(id);
@@ -9680,20 +9706,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setTasks(updated);
     localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(updated));
     idbSet(STORAGE_KEYS.TASKS, updated).catch(() => {});
-    notify('Tarea eliminada');
+    notify('Tarea eliminada permanentemente');
 
     try {
       roundsChannel.current?.postMessage({ type: 'task_deleted', taskId: id });
-    } catch (e) {}
-
-    try {
-      await fetch(`/api/tasks/${id}`, {
-        method: 'DELETE',
-        headers: {
-          'X-Client-Id': clientSessionId.current,
-          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
-        }
-      });
     } catch {}
   };
 
@@ -10419,6 +10435,28 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       notify('Acceso restringido: Solo un Administrador puede eliminar documentos.');
       return;
     }
+    beginDbSave();
+    try {
+      const res = await fetchWithTimeout(`/api/uploaded-documents/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
+      }, 12000);
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => null);
+        endDbSave(false);
+        notify(`❌ ${errPayload?.error || 'No se pudo eliminar el documento en PostgreSQL.'}`);
+        return;
+      }
+      endDbSave(true);
+    } catch {
+      endDbSave(false);
+      notify('❌ Sin conexión con PostgreSQL: el documento no fue eliminado.');
+      return;
+    }
+
     markCollectionMutation('uploadedDocuments');
     trackLocalDeletion(id);
     markDeletedUploadedDocumentId(id);
@@ -10430,20 +10468,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     try {
       roundsChannel.current?.postMessage({ type: 'uploaded_document_deleted', documentId: id });
     } catch {}
-    notify('Documento eliminado correctamente');
-    beginDbSave();
-    try {
-      const res = await fetchWithTimeout(`/api/uploaded-documents/${id}`, {
-        method: 'DELETE',
-        headers: {
-          'X-Client-Id': clientSessionId.current,
-          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
-        }
-      }, 10000);
-      endDbSave(res.ok);
-    } catch {
-      endDbSave(false);
-    }
+    notify('Documento eliminado permanentemente');
   };
 
   const createDocumentFolder = async (
@@ -10548,6 +10573,28 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       notify('Acceso restringido: Solo un Administrador puede eliminar carpetas.');
       return;
     }
+    beginDbSave();
+    try {
+      const res = await fetchWithTimeout(`/api/document-folders/${encodeURIComponent(folderId)}`, {
+        method: 'DELETE',
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
+      }, 10000);
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => null);
+        endDbSave(false);
+        notify(`❌ ${errPayload?.error || 'No se pudo eliminar la carpeta en PostgreSQL.'}`);
+        return;
+      }
+      endDbSave(true);
+    } catch {
+      endDbSave(false);
+      notify('❌ Sin conexión con PostgreSQL: la carpeta no fue eliminada.');
+      return;
+    }
+
     markCollectionMutation('documentFolders');
     markCollectionMutation('uploadedDocuments');
     const deletedFolder = (documentFoldersRef.current || []).find(f => f.id === folderId);
@@ -10572,16 +10619,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     try {
       roundsChannel.current?.postMessage({ type: 'document_folder_deleted', folderId, fallbackParentId });
     } catch {}
-    notify('Carpeta eliminada correctamente');
-    try {
-      await fetchWithTimeout(`/api/document-folders/${folderId}`, {
-        method: 'DELETE',
-        headers: {
-          'X-Client-Id': clientSessionId.current,
-          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
-        }
-      }, 10000);
-    } catch {}
+    notify('Carpeta eliminada permanentemente');
   };
 
   const clearAllUploadedDocuments = async () => {
@@ -10794,8 +10832,9 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     }
 
     try {
-      const response = await fetch(`/api/users/${id}`, {
+      const response = await fetch(`/api/users/${encodeURIComponent(id)}`, {
         method: 'DELETE',
+        cache: 'no-store',
         headers: {
           'X-Client-Id': clientSessionId.current,
           ...(actor?.id ? { 'X-User-Id': actor.id } : {})
@@ -11073,10 +11112,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     activeRoundPendingFlushRef.current = null;
     if (!target) return;
     try {
-      const liteDraft = stripIdbPhotoRefsForJsonPayload(target);
-      const serialized = JSON.stringify(liteDraft);
-      safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, serialized);
-      safeSetItem('active_round_draft_backup', serialized);
+      // Borrador de ronda persistido exclusivamente en IndexedDB (cero localStorage para evitar límites de cuota y cierres)
       idbSet(STORAGE_KEYS.ACTIVE_ROUND, target).catch(() => {});
       void saveRoundDraftRecord({
         id: target.id,
@@ -11086,7 +11122,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         round: target
       });
     } catch {}
-  }, [stripIdbPhotoRefsForJsonPayload]);
+  }, []);
 
   const queueSaveActiveRoundStorage = (round: DailyRound, immediate: boolean) => {
     activeRoundPendingFlushRef.current = round;
@@ -11789,7 +11825,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           ...prev,
           checkpoints: updatedCheckpoints
         };
-        safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(updated));
+        idbSet(STORAGE_KEYS.ACTIVE_ROUND, updated).catch(() => {});
         return updated;
       });
     }
@@ -12068,205 +12104,180 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       lastUpdated: closeIso
     } as DailyRound;
 
-    // 2. OPTIMISTIC UI (0ms): Cerrar la ronda al instante en UI, respaldar en IndexedDB + Cola Offline y sincronizar en segundo plano
+    // 2. PERSISTENCIA SEGURA: NO cerrar la ronda ni borrar el borrador de IndexedDB hasta confirmar HTTP 200 OK de PostgreSQL
     markCollectionMutation('rounds');
-    completedRoundIdsRef.current.add(optimisticCompleted.id);
     unmarkDeletedRoundId(optimisticCompleted.id);
     trackLocalCreation(optimisticCompleted.id);
     localActionIds.current.add(optimisticCompleted.id);
     syncedRoundChunksRef.current.delete(optimisticCompleted.id);
     markRoundUnsynced(optimisticCompleted.id);
-    queuePendingOfflineRound(optimisticCompleted);
     completingAtomicRoundIdsRef.current.add(optimisticCompleted.id);
-    void saveRoundDraftRecord({
+
+    await saveRoundDraftRecord({
       id: optimisticCompleted.id,
       updated_at: closeIso,
       client_mutation_id: mutationId,
       sync_status: 'pending_completion',
       round: optimisticCompleted
-    }).then(() => refreshPendingSyncCount());
+    }).then(() => refreshPendingSyncCount()).catch(() => {});
 
-    const updatedLocalList = mergeRoundLists([optimisticCompleted], roundsRef.current || [], getDeletedRoundIds());
-    roundsRef.current = updatedLocalList;
-    setRounds(updatedLocalList);
-    safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(updatedLocalList));
-    idbSet(STORAGE_KEYS.ROUNDS, updatedLocalList).catch(() => {});
-
-    activeRoundRef.current = null;
-    setActiveRound(null);
-    localStorage.removeItem(STORAGE_KEYS.ACTIVE_ROUND);
-    localStorage.removeItem('active_round_draft_backup');
-    localStorage.removeItem('active_round_resume_lock');
-    idbRemove(STORAGE_KEYS.ACTIVE_ROUND).catch(() => {});
-
-    finalAnomalies.forEach(anomaly => {
-      reportIncident({
-        id: anomaly.id,
-        timestamp: anomaly.timestamp,
-        title: anomaly.title,
-        description: anomaly.description,
-        area: anomaly.area,
-        severity: anomaly.severity,
-        status: anomaly.status || 'pendiente',
-        registeredBy: anomaly.registeredBy || signature || currentActive.technicianName,
-        equipmentId: anomaly.equipmentId,
-        equipmentTag: anomaly.equipmentTag,
-        photoUrl: anomaly.photoUrl,
-        photos: anomaly.photos
-      });
-    });
-
-    if (!wasReopened) {
-      notify('✅ Ronda cerrada al instante. Sincronizando fotos y registros en PostgreSQL...');
-    }
-
+    beginDbSave();
     try {
-      roundsChannel.current?.postMessage({ type: 'round_completed', round: optimisticCompleted });
-    } catch (e) {}
+      await syncPendingRoundPhotos(optimisticCompleted.id).catch(() => {});
+      const roundAfterPhotoSync = (roundsRef.current || []).find((r) => r && r.id === optimisticCompleted.id) || optimisticCompleted;
+      const baseRoundForAtomic = mergeRoundLists([roundAfterPhotoSync], [optimisticCompleted], getDeletedRoundIds())[0] || optimisticCompleted;
 
-    // 3. BACKGROUND SYNC WORKER: Compresión equilibrada (1280px, q=0.78, max 300KB) + subida de fotos pendientes + envío atómico con idempotencia estricta
-    void (async () => {
-      beginDbSave();
-      try {
-        await syncPendingRoundPhotos(optimisticCompleted.id).catch(() => {});
-        const roundAfterPhotoSync = (roundsRef.current || []).find((r) => r && r.id === optimisticCompleted.id) || optimisticCompleted;
-        const baseRoundForAtomic = mergeRoundLists([roundAfterPhotoSync], [optimisticCompleted], getDeletedRoundIds())[0] || optimisticCompleted;
+      const compressedRound = await compressRoundPhotos(baseRoundForAtomic, {
+        maxDimension: DEFAULT_CAPTURE_MAX_DIM,
+        quality: DEFAULT_CAPTURE_QUALITY,
+        maxBytes: DEFAULT_MAX_PHOTO_BYTES
+      });
 
-        const compressedRound = await compressRoundPhotos(baseRoundForAtomic, {
-          maxDimension: DEFAULT_CAPTURE_MAX_DIM,
-          quality: DEFAULT_CAPTURE_QUALITY,
-          maxBytes: DEFAULT_MAX_PHOTO_BYTES
-        });
+      const removedPhotoKeys = Array.from(removedRoundPhotoKeysRef.current.get(compressedRound.id) || []);
+      const atomicBody = JSON.stringify({
+        ...stripIdbPhotoRefsForJsonPayload(compressedRound),
+        clientMutationId: mutationId,
+        ...(removedPhotoKeys.length > 0 ? { removedPhotoKeys } : {}),
+        ...(wasReopened ? { silentReopenUpdate: true } : {})
+      });
 
-        // Actualizar copia local + cola pendiente con versión comprimida equilibrada
-        queuePendingOfflineRound(compressedRound);
-        const compressedList = mergeRoundLists([compressedRound], roundsRef.current || [], getDeletedRoundIds());
-        roundsRef.current = compressedList;
-        setRounds(compressedList);
-        safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(compressedList));
-        idbSet(STORAGE_KEYS.ROUNDS, compressedList).catch(() => {});
+      const retryDelays = [1200, 2500, 4500];
+      let authoritativeRound: DailyRound | null = null;
+      let savedCheckpointsCount = compressedRound.checkpoints.length;
 
-        const removedPhotoKeys = Array.from(removedRoundPhotoKeysRef.current.get(compressedRound.id) || []);
-        const atomicBody = JSON.stringify({
-          ...stripIdbPhotoRefsForJsonPayload(compressedRound),
-          clientMutationId: mutationId,
-          ...(removedPhotoKeys.length > 0 ? { removedPhotoKeys } : {}),
-          ...(wasReopened ? { silentReopenUpdate: true } : {})
-        });
-
-        const retryDelays = [1200, 2500];
-        let authoritativeRound: DailyRound | null = null;
-        let savedCheckpointsCount = compressedRound.checkpoints.length;
-
-        for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
-          if (getDeletedRoundIds().has(compressedRound.id)) {
-            removePendingOfflineRound(compressedRound.id);
-            void deleteRoundDraftRecord(compressedRound.id);
-            endDbSave(true);
-            return;
-          }
-
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 16000);
-          try {
-            const response = await fetch('/api/rounds/atomic', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-Client-Id': clientSessionId.current
-              },
-              body: atomicBody,
-              signal: controller.signal
-            });
-            clearTimeout(timeoutId);
-
-            let resPayload: any = null;
-            try {
-              resPayload = await response.json();
-            } catch {
-              resPayload = null;
-            }
-
-            if (response.ok && resPayload && resPayload.status === 'ok' && resPayload.success) {
-              authoritativeRound = resPayload.round
-                ? (mergeRoundLists([compressedRound], [resPayload.round], getDeletedRoundIds())[0] || resPayload.round)
-                : compressedRound;
-              savedCheckpointsCount = resPayload.savedCheckpointsCount || compressedRound.checkpoints.length;
-              break;
-            }
-          } catch {
-            clearTimeout(timeoutId);
-          }
-
-          if (attempt < retryDelays.length) {
-            await new Promise(r => setTimeout(r, retryDelays[attempt]));
-          }
-        }
-
-        if (!authoritativeRound) {
-          hasPendingLocalChanges.current = true;
-          endDbSave(false);
-          notify('📶 Señal débil: tu ronda quedó cerrada y respaldada localmente; se sincronizará automáticamente al reconectar.');
-          setTimeout(() => {
-            void flushPendingOfflineRounds();
-          }, 8000);
+      for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+        if (getDeletedRoundIds().has(compressedRound.id)) {
+          removePendingOfflineRound(compressedRound.id);
+          await deleteRoundDraftRecord(compressedRound.id);
+          endDbSave(true);
           return;
         }
 
-        removedRoundPhotoKeysRef.current.delete(authoritativeRound.id);
-        removePendingOfflineRound(authoritativeRound.id);
-        await deleteRoundDraftRecord(authoritativeRound.id);
-        markRoundSynced(authoritativeRound.id);
-        endDbSave(true);
-
-        const syncedList = mergeRoundLists([authoritativeRound], roundsRef.current || [], getDeletedRoundIds());
-        roundsRef.current = syncedList;
-        setRounds(syncedList);
-        safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(syncedList));
-        idbSet(STORAGE_KEYS.ROUNDS, syncedList).catch(() => {});
-
-        // Subir cualquier foto binaria pendiente en IndexedDB para esta ronda ya creada en PostgreSQL
-        void syncPendingRoundPhotos(authoritativeRound.id);
-        setTimeout(() => revokeRoundPhotoBlobUrls(authoritativeRound.id), 4000);
-
-        if (wasReopened) {
-          notify('Ronda actualizada');
-        } else {
-          notify('✅ Ronda guardada y confirmada en PostgreSQL');
-
-          const compShift = authoritativeRound.shift === 'manana' ? 'Turno Mañana' : authoritativeRound.shift === 'tarde' ? 'Turno Tarde' : 'Turno Noche';
-          const anomaliesCount = authoritativeRound.anomaliesCount || (authoritativeRound.anomalies ? authoritativeRound.anomalies.length : 0);
-
-          sendSystemNotification('📋 ✅ Ronda Guardada en Base de Datos', {
-            body: `Ronda finalizada por ${signature || currentActive.technicianName}.\n• Turno: ${compShift}\n• Puntos confirmados: ${savedCheckpointsCount}/${authoritativeRound.checkpoints.length}`,
-            tag: `round-saved-${authoritativeRound.id}`,
-            icon: '/pwa-192x192.png'
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 20000);
+        try {
+          const response = await fetch('/api/rounds/atomic', {
+            method: 'POST',
+            cache: 'no-store',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Client-Id': clientSessionId.current
+            },
+            body: atomicBody,
+            signal: controller.signal
           });
-          broadcastServerPushNotification({
-            category: 'rondas',
-            title: '📋 ✅ Ronda Técnica Guardada',
-            body: `Ronda finalizada por ${signature || currentActive.technicianName} (${compShift})\n• Cumplimiento: 100%\n• Anomalías detectadas: ${anomaliesCount}`,
-            url: '/?tab=rondas',
-            tag: `round-completed-${authoritativeRound.id}`,
-            excludeUserId: currentUser?.id,
-            excludeEmail: currentUser?.email
-          });
-          playAlertSound();
+          clearTimeout(timeoutId);
+
+          let resPayload: any = null;
+          try {
+            resPayload = await response.json();
+          } catch {
+            resPayload = null;
+          }
+
+          if (response.ok && resPayload && resPayload.status === 'ok' && resPayload.success) {
+            authoritativeRound = resPayload.round
+              ? (mergeRoundLists([compressedRound], [resPayload.round], getDeletedRoundIds())[0] || resPayload.round)
+              : compressedRound;
+            savedCheckpointsCount = resPayload.savedCheckpointsCount || compressedRound.checkpoints.length;
+            break;
+          }
+        } catch {
+          clearTimeout(timeoutId);
         }
 
-        try {
-          roundsChannel.current?.postMessage({ type: 'round_completed', round: authoritativeRound });
-        } catch (e) {}
-      } catch (bgErr) {
-        console.warn('Error en sincronización de ronda en segundo plano:', bgErr);
-        hasPendingLocalChanges.current = true;
-        endDbSave(false);
-      } finally {
-        completingAtomicRoundIdsRef.current.delete(optimisticCompleted.id);
+        if (attempt < retryDelays.length) {
+          await new Promise(r => setTimeout(r, retryDelays[attempt]));
+        }
       }
-    })();
 
-    return optimisticCompleted;
+      if (!authoritativeRound) {
+        hasPendingLocalChanges.current = true;
+        queuePendingOfflineRound(compressedRound);
+        endDbSave(false);
+        notify('📶 Señal débil o sin conexión con PostgreSQL. Tu ronda permanece abierta y segura en este dispositivo; vuelve a intentar al recuperar señal.');
+        throw new Error('No se recibió confirmación HTTP 200 OK de PostgreSQL');
+      }
+
+      // 3. Confirmado HTTP 200 OK por PostgreSQL: ahora sí cerrar ronda y limpiar borrador de IndexedDB
+      completedRoundIdsRef.current.add(authoritativeRound.id);
+      removedRoundPhotoKeysRef.current.delete(authoritativeRound.id);
+      removePendingOfflineRound(authoritativeRound.id);
+      await deleteRoundDraftRecord(authoritativeRound.id);
+      markRoundSynced(authoritativeRound.id);
+      endDbSave(true);
+
+      activeRoundRef.current = null;
+      setActiveRound(null);
+      localStorage.removeItem(STORAGE_KEYS.ACTIVE_ROUND);
+      localStorage.removeItem('active_round_draft_backup');
+      localStorage.removeItem('active_round_resume_lock');
+      idbRemove(STORAGE_KEYS.ACTIVE_ROUND).catch(() => {});
+
+      const syncedList = mergeRoundLists([authoritativeRound], roundsRef.current || [], getDeletedRoundIds());
+      roundsRef.current = syncedList;
+      setRounds(syncedList);
+      safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(syncedList));
+      idbSet(STORAGE_KEYS.ROUNDS, syncedList).catch(() => {});
+
+      finalAnomalies.forEach(anomaly => {
+        reportIncident({
+          id: anomaly.id,
+          timestamp: anomaly.timestamp,
+          title: anomaly.title,
+          description: anomaly.description,
+          area: anomaly.area,
+          severity: anomaly.severity,
+          status: anomaly.status || 'pendiente',
+          registeredBy: anomaly.registeredBy || signature || currentActive.technicianName,
+          equipmentId: anomaly.equipmentId,
+          equipmentTag: anomaly.equipmentTag,
+          photoUrl: anomaly.photoUrl,
+          photos: anomaly.photos
+        });
+      });
+
+      void syncPendingRoundPhotos(authoritativeRound.id);
+      setTimeout(() => revokeRoundPhotoBlobUrls(authoritativeRound.id), 4000);
+
+      if (wasReopened) {
+        notify('Ronda actualizada');
+      } else {
+        notify('✅ Ronda guardada y confirmada en PostgreSQL');
+
+        const compShift = authoritativeRound.shift === 'manana' ? 'Turno Mañana' : authoritativeRound.shift === 'tarde' ? 'Turno Tarde' : 'Turno Noche';
+        const anomaliesCount = authoritativeRound.anomaliesCount || (authoritativeRound.anomalies ? authoritativeRound.anomalies.length : 0);
+
+        sendSystemNotification('📋 ✅ Ronda Guardada en Base de Datos', {
+          body: `Ronda finalizada por ${signature || currentActive.technicianName}.\n• Turno: ${compShift}\n• Puntos confirmados: ${savedCheckpointsCount}/${authoritativeRound.checkpoints.length}`,
+          tag: `round-saved-${authoritativeRound.id}`,
+          icon: '/pwa-192x192.png'
+        });
+        broadcastServerPushNotification({
+          category: 'rondas',
+          title: '📋 ✅ Ronda Técnica Guardada',
+          body: `Ronda finalizada por ${signature || currentActive.technicianName} (${compShift})\n• Cumplimiento: 100%\n• Anomalías detectadas: ${anomaliesCount}`,
+          url: '/?tab=rondas',
+          tag: `round-completed-${authoritativeRound.id}`,
+          excludeUserId: currentUser?.id,
+          excludeEmail: currentUser?.email
+        });
+        playAlertSound();
+      }
+
+      try {
+        roundsChannel.current?.postMessage({ type: 'round_completed', round: authoritativeRound });
+      } catch {}
+
+      return authoritativeRound;
+    } catch (bgErr) {
+      console.warn('Error confirmando cierre de ronda en PostgreSQL:', bgErr);
+      hasPendingLocalChanges.current = true;
+      endDbSave(false);
+      throw bgErr;
+    } finally {
+      completingAtomicRoundIdsRef.current.delete(optimisticCompleted.id);
+    }
   };
 
   const cancelActiveRound = async () => {
@@ -12365,6 +12376,28 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       notify('Acceso restringido: Solo un Administrador puede eliminar rondas de PostgreSQL.');
       return;
     }
+    beginDbSave();
+    try {
+      const res = await fetchWithTimeout(`/api/rounds/${encodeURIComponent(roundId)}`, {
+        method: 'DELETE',
+        headers: {
+          'X-Client-Id': clientSessionId.current,
+          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
+        }
+      }, 12000);
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => null);
+        endDbSave(false);
+        notify(`❌ ${errPayload?.error || 'No se pudo eliminar la ronda en PostgreSQL.'}`);
+        return;
+      }
+      endDbSave(true);
+    } catch (err) {
+      endDbSave(false);
+      notify('❌ Sin conexión con PostgreSQL: la ronda no fue eliminada.');
+      return;
+    }
+
     if (setRoundsDebounceTimer.current) {
       clearTimeout(setRoundsDebounceTimer.current);
     }
@@ -12388,20 +12421,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(updated));
     idbSet(STORAGE_KEYS.ROUNDS, updated).catch(() => {});
 
-    let shouldClearActive = activeRound?.id === roundId || activeRoundRef.current?.id === roundId;
-    if (!shouldClearActive) {
-      try {
-        const rawActive = localStorage.getItem(STORAGE_KEYS.ACTIVE_ROUND);
-        if (rawActive && JSON.parse(rawActive)?.id === roundId) {
-          shouldClearActive = true;
-        }
-        const rawBackup = localStorage.getItem('active_round_draft_backup');
-        if (rawBackup && JSON.parse(rawBackup)?.id === roundId) {
-          shouldClearActive = true;
-        }
-      } catch {}
-    }
-
+    const shouldClearActive = activeRound?.id === roundId || activeRoundRef.current?.id === roundId;
     if (shouldClearActive) {
       if (syncActiveRoundTimeoutRef.current) {
         clearTimeout(syncActiveRoundTimeoutRef.current);
@@ -12418,22 +12438,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
     try {
       roundsChannel.current?.postMessage({ type: 'round_deleted', roundId });
-    } catch (e) {
-      console.warn('BroadcastChannel postMessage error:', e);
-    }
-
-    try {
-      await fetch(`/api/rounds/${roundId}`, {
-        method: 'DELETE',
-        headers: {
-          'X-Client-Id': clientSessionId.current,
-          ...(actor?.id ? { 'X-User-Id': actor.id } : {})
-        }
-      });
-    } catch (err) {
-      console.warn('Error calling delete round API:', err);
-    }
-    notify('Ronda eliminada con éxito');
+    } catch {}
+    notify('Ronda eliminada permanentemente');
   };
 
   const resumeRound = async (round: DailyRound) => {
@@ -12474,8 +12480,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     completedRoundIdsRef.current.delete(reconciled.id);
     activeRoundRef.current = reconciled;
     setActiveRound(reconciled);
-    safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(reconciled));
-    safeSetItem('active_round_draft_backup', JSON.stringify(reconciled));
     idbSet(STORAGE_KEYS.ACTIVE_ROUND, reconciled).catch(() => {});
 
     const updated = [...(roundsRef.current || []).map(r => r.id === reconciled.id ? reconciled : r)];
@@ -12539,8 +12543,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             const nextActive = mergedAfterReopen.find(r => r.id === serverReopened.id) || serverReopened;
             activeRoundRef.current = nextActive;
             setActiveRound(nextActive);
-            safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(nextActive));
-            safeSetItem('active_round_draft_backup', JSON.stringify(nextActive));
             idbSet(STORAGE_KEYS.ACTIVE_ROUND, nextActive).catch(() => {});
           }
         }
@@ -12582,7 +12584,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           reReconciled.technicianSignature = undefined;
           activeRoundRef.current = reReconciled;
           setActiveRound(reReconciled);
-          safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(reReconciled));
           idbSet(STORAGE_KEYS.ACTIVE_ROUND, reReconciled).catch(() => {});
         }
       });
@@ -12612,8 +12613,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       const updatedActive = { ...activeRoundRef.current, ...data, lastUpdated: nowIso };
       activeRoundRef.current = updatedActive;
       setActiveRound(updatedActive);
-      safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(updatedActive));
-      safeSetItem('active_round_draft_backup', JSON.stringify(updatedActive));
       idbSet(STORAGE_KEYS.ACTIVE_ROUND, updatedActive).catch(() => {});
     }
 

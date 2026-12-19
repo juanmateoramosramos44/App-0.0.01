@@ -18,10 +18,7 @@ import {
   Music,
   File as FileIcon
 } from 'lucide-react';
-import type { UploadedDocumentSheet } from '../../types';
 import { PdfCanvasViewer } from '../hojasvida/PdfCanvasViewer';
-import { ReadOnlyExcelViewer } from '../hojasvida/ReadOnlyExcelViewer';
-import { reparseExcelBufferToSheets } from '../../utils/excelEngine';
 import { loadDocumentBinaryDetailed } from '../../utils/documentBinaryCache';
 import { useResolvedRoundPhotoUrl, withImageSizeVariant } from '../../utils/useResolvedRoundPhotoUrl';
 
@@ -107,8 +104,7 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
   const docxHostRef = useRef<HTMLDivElement | null>(null);
   const [binaryLoading, setBinaryLoading] = useState<boolean>(false);
   const [binaryError, setBinaryError] = useState<string | null>(null);
-  const [excelSheets, setExcelSheets] = useState<UploadedDocumentSheet[]>([]);
-  const [excelZoom, setExcelZoom] = useState<number>(100);
+  const [excelPreviewUnavailable, setExcelPreviewUnavailable] = useState<boolean>(false);
   const [textContent, setTextContent] = useState<string>('');
 
   const resolvedThumbUrl = useResolvedRoundPhotoUrl(
@@ -163,8 +159,7 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
     setFullImageLoaded(false);
     setFullImageError(false);
     setBinaryError(null);
-    setExcelSheets([]);
-    setExcelZoom(100);
+    setExcelPreviewUnavailable(false);
     setTextContent('');
   }, [file?.id, file?.url, file?.name]);
 
@@ -183,7 +178,7 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
   // Load Word / Excel / Text documents via real binary HTTP fetch
   useEffect(() => {
     if (!isOpen || !file) return;
-    if (category !== 'docx' && category !== 'excel' && category !== 'text') return;
+    if (category !== 'docx' && category !== 'text') return;
 
     let cancelled = false;
     setBinaryLoading(true);
@@ -210,19 +205,7 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
 
         const buffer = res.data.buffer;
 
-        if (category === 'excel') {
-          const lower = (file.name || '').toLowerCase();
-          const ext = lower.endsWith('.csv') ? 'csv' : lower.endsWith('.xls') ? 'xls' : 'xlsx';
-          const sheets = await reparseExcelBufferToSheets(buffer, {
-            originalExtension: ext,
-            isCsv: ext === 'csv'
-          });
-          if (!cancelled) {
-            setExcelSheets(sheets);
-            setBinaryLoading(false);
-          }
-          return;
-        }
+
 
         if (category === 'text') {
           const decoded = new TextDecoder('utf-8').decode(buffer);
@@ -360,29 +343,7 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
               </>
             )}
 
-            {category === 'excel' && (
-              <div className="flex items-center gap-1 mr-1">
-                <button
-                  type="button"
-                  onClick={() => setExcelZoom((z) => Math.max(60, z - 10))}
-                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
-                  title="Alejar hoja"
-                >
-                  <ZoomOut className="w-4 h-4" />
-                </button>
-                <span className="text-xs font-bold tabular-nums px-1.5 text-slate-300">
-                  {excelZoom}%
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setExcelZoom((z) => Math.min(180, z + 10))}
-                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
-                  title="Acercar hoja"
-                >
-                  <ZoomIn className="w-4 h-4" />
-                </button>
-              </div>
-            )}
+
 
             {downloadHref && (
               <a
@@ -461,15 +422,46 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
           )}
 
           {category === 'excel' && (
-            <ReadOnlyExcelViewer
-              docId={file.id || file.storedFileId || file.name}
-              docName={file.name}
-              sheets={excelSheets}
-              zoom={excelZoom}
-              isFullscreen
-              isLoading={binaryLoading}
-              loadingLabel="Cargando hoja de cálculo..."
-            />
+            excelPreviewUnavailable ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-8 bg-slate-50 text-center gap-3">
+                <div className="w-14 h-14 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-center">
+                  <FileSpreadsheet className="w-7 h-7 text-emerald-600" />
+                </div>
+                <p className="text-sm font-bold text-slate-800">{file.name}</p>
+                <p className="text-xs text-slate-600 max-w-md">
+                  La vista previa fiel 1:1 en PDF requiere LibreOffice en el servidor de producción. Descarga el archivo original para verlo exacto en Excel.
+                </p>
+                {downloadHref && (
+                  <a
+                    href={downloadHref}
+                    download={file.name}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>Descargar Excel original</span>
+                  </a>
+                )}
+              </div>
+            ) : (
+              <PdfCanvasViewer
+                key={`excel-lo-${file.id || file.storedFileId || file.name}-${file.updatedAt || file.sha256 || file.version || '0'}`}
+                docId={file.id || file.storedFileId}
+                storedFileId={file.storedFileId || file.id}
+                updatedAt={file.updatedAt}
+                sha256={file.sha256}
+                version={file.version}
+                viewUrl={`/api/files/${encodeURIComponent(file.id || file.storedFileId || '')}/preview${
+                  file.sha256 || file.updatedAt || file.version
+                    ? `?v=${encodeURIComponent(String(file.sha256 || file.version || file.updatedAt))}`
+                    : ''
+                }`}
+                fileName={file.name}
+                isFullscreen
+                isConvertedPreview
+                downloadLabel="Descargar Excel"
+                onConversionUnavailable={() => setExcelPreviewUnavailable(true)}
+              />
+            )
           )}
 
           {category === 'docx' && (
