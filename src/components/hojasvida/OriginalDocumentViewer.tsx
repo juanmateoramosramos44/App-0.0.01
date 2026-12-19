@@ -490,6 +490,11 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   const [missingBinaryError, setMissingBinaryError] = useState<string | null>(null);
   const [isReplacingBinary, setIsReplacingBinary] = useState<boolean>(false);
   const replaceBinaryInputRef = useRef<HTMLInputElement | null>(null);
+  const [officePreviewMeta, setOfficePreviewMeta] = useState<{
+    key: string;
+    status: 'probing' | 'libreoffice' | 'fallback';
+    sheetNames: string[];
+  } | null>(null);
 
   // Windows Explorer state: 8 visual modes, Sort (10+ criteria + native insertion), Group By, Details & Preview panes
   const [winViewMode, setWinViewMode] = useState<WindowsViewMode>(() => {
@@ -956,13 +961,86 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     return `${currentDoc.id}|${currentDocVersionKey}|${currentDoc.sizeBytes || 0}`;
   }, [currentDoc?.id, currentDocVersionKey, currentDoc?.sizeBytes, currentVisualType]);
 
+  const currentOfficePreviewProbeKey = useMemo(() => {
+    if (!currentDoc?.id) return '';
+    if (currentVisualType !== 'spreadsheet' && currentVisualType !== 'word') return '';
+    return `${currentDoc.id}|${currentDocVersionKey || '0'}|${currentDoc.sizeBytes || 0}|${currentVisualType}`;
+  }, [currentDoc?.id, currentDocVersionKey, currentDoc?.sizeBytes, currentVisualType]);
+
+  useEffect(() => {
+    if (!isViewerModalOpen || !currentOfficePreviewProbeKey || !currentDoc?.id) {
+      return;
+    }
+    if (currentVisualType === 'spreadsheet' && currentDoc.sheetsModifiedAfterRaw) {
+      setOfficePreviewMeta({ key: currentOfficePreviewProbeKey, status: 'fallback', sheetNames: [] });
+      return;
+    }
+
+    let cancelled = false;
+    setOfficePreviewMeta((prev) =>
+      prev && prev.key === currentOfficePreviewProbeKey
+        ? prev
+        : { key: currentOfficePreviewProbeKey, status: 'probing', sheetNames: [] }
+    );
+
+    const probeUrl = `/api/files/${encodeURIComponent(currentDoc.id)}/preview-meta${
+      currentDocVersionKey ? `?v=${encodeURIComponent(currentDocVersionKey)}` : ''
+    }`;
+
+    void (async () => {
+      try {
+        const res = await fetch(probeUrl, { credentials: 'same-origin' });
+        if (cancelled) return;
+        if (!res.ok) {
+          setOfficePreviewMeta({ key: currentOfficePreviewProbeKey, status: 'fallback', sheetNames: [] });
+          return;
+        }
+        const meta = await res.json().catch(() => null);
+        if (cancelled) return;
+        const sheetNames = Array.isArray(meta?.sheetNames) ? meta.sheetNames : [];
+        if (meta?.libreofficeAvailable === true) {
+          setOfficePreviewMeta({ key: currentOfficePreviewProbeKey, status: 'libreoffice', sheetNames });
+        } else {
+          setOfficePreviewMeta({ key: currentOfficePreviewProbeKey, status: 'fallback', sheetNames });
+        }
+      } catch {
+        if (!cancelled) {
+          setOfficePreviewMeta({ key: currentOfficePreviewProbeKey, status: 'fallback', sheetNames: [] });
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isViewerModalOpen, currentOfficePreviewProbeKey, currentDoc?.id, currentDoc?.sheetsModifiedAfterRaw, currentDocVersionKey, currentVisualType]);
+
+  const isExcelLibreOfficePreview = Boolean(
+    currentVisualType === 'spreadsheet' &&
+    currentOfficePreviewProbeKey &&
+    officePreviewMeta?.key === currentOfficePreviewProbeKey &&
+    officePreviewMeta.status === 'libreoffice'
+  );
+  const isWordLibreOfficePreview = Boolean(
+    currentVisualType === 'word' &&
+    currentOfficePreviewProbeKey &&
+    officePreviewMeta?.key === currentOfficePreviewProbeKey &&
+    officePreviewMeta.status === 'libreoffice'
+  );
+  const isOfficeProbing = Boolean(
+    currentOfficePreviewProbeKey &&
+    (!officePreviewMeta || officePreviewMeta.key !== currentOfficePreviewProbeKey || officePreviewMeta.status === 'probing')
+  );
+
   // Re-parsear silenciosamente en memoria el binario original de PostgreSQL al abrir un Excel para aplicar mejoras de fechas y cero logos fantasma sin mutar la BD
   useEffect(() => {
     if (
       !isViewerModalOpen ||
       !currentDoc?.id ||
       currentVisualType !== 'spreadsheet' ||
-      currentDoc.isDeferredPayload
+      currentDoc.isDeferredPayload ||
+      isExcelLibreOfficePreview ||
+      isOfficeProbing
     ) {
       setReparsedSheetsState(null);
       setReparsingCacheKey('');
@@ -1020,7 +1098,9 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     currentDoc,
     currentVisualType,
     currentDocVersionKey,
-    currentSpreadsheetCacheKey
+    currentSpreadsheetCacheKey,
+    isExcelLibreOfficePreview,
+    isOfficeProbing
   ]);
 
   const effectiveSpreadsheetSheets = useMemo(() => {
@@ -1076,7 +1156,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     };
 
     if (currentVisualType === 'word') {
-      if (!isViewerModalOpen) return;
+      if (!isViewerModalOpen || isWordLibreOfficePreview || isOfficeProbing) return;
       setIsDecodingPreview(true);
       void (async () => {
         try {
@@ -1410,6 +1490,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
 
       latestDocRef.current = updatedDoc;
       setDraftDoc(updatedDoc);
+      setOfficePreviewMeta(null);
       setMissingBinaryError(null);
       if (onUpdateDocument) {
         await onUpdateDocument(updatedDoc, { silent: true, omitRawBase64: true });
@@ -1525,6 +1606,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       if (latestDocRef.current?.id === targetDoc.id) {
         latestDocRef.current = updatedDoc;
         setDraftDoc(updatedDoc);
+        setOfficePreviewMeta(null);
         setSheetZoom(1);
       }
 
@@ -3202,67 +3284,82 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
               <div className="flex items-center lg:justify-end gap-1.5 sm:gap-2 flex-wrap no-print">
                 {currentVisualType === 'spreadsheet' ? (
                   <>
-                    {/* 1. Imprimir */}
-                    <button
-                      type="button"
-                      onClick={handlePrintDocument}
-                      title="Imprimir documento Excel"
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Printer className="w-3.5 h-3.5 text-slate-600" />
-                      <span>Imprimir</span>
-                    </button>
+                    {/* 1 & 2. Imprimir y Zoom (solo para visor tabular fallback; en PDF LibreOffice ya están integrados) */}
+                    {!isExcelLibreOfficePreview && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={handlePrintDocument}
+                          title="Imprimir documento Excel"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <Printer className="w-3.5 h-3.5 text-slate-600" />
+                          <span>Imprimir</span>
+                        </button>
 
-                    {/* 2. Ampliar / Zoom */}
-                    <div
-                      className="inline-flex items-center rounded-lg border border-slate-200 bg-white overflow-hidden shrink-0"
-                      title="Zoom y ampliar vista del documento"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => applySheetZoom(sheetZoom - 0.1)}
-                        disabled={sheetZoom <= 0.5}
-                        className="px-2 py-1.5 hover:bg-slate-100 disabled:opacity-40 text-slate-700 cursor-pointer disabled:cursor-not-allowed"
-                        title="Alejar zoom"
-                      >
-                        <ZoomOut className="w-3.5 h-3.5" />
-                      </button>
-                      <select
-                        value={Math.round(sheetZoom * 100)}
-                        onChange={(e) => applySheetZoom((parseInt(e.target.value, 10) || 100) / 100)}
-                        aria-label="Porcentaje de zoom"
-                        className="px-1.5 py-1.5 text-[11px] font-bold text-slate-800 bg-white hover:bg-slate-50 border-x border-slate-200 tabular-nums cursor-pointer focus:outline-none"
-                      >
-                        {[50, 75, 90, 100, 125, 150, 175, 200].map((pct) => (
-                          <option key={pct} value={pct}>
-                            {pct}%
-                          </option>
-                        ))}
-                        {![50, 75, 90, 100, 125, 150, 175, 200].includes(Math.round(sheetZoom * 100)) && (
-                          <option value={Math.round(sheetZoom * 100)}>
-                            {Math.round(sheetZoom * 100)}%
-                          </option>
-                        )}
-                      </select>
-                      <button
-                        type="button"
-                        onClick={() => applySheetZoom(sheetZoom + 0.1)}
-                        disabled={sheetZoom >= 2}
-                        className="px-2 py-1.5 hover:bg-slate-100 disabled:opacity-40 text-slate-700 cursor-pointer disabled:cursor-not-allowed"
-                        title="Acercar zoom"
-                      >
-                        <ZoomIn className="w-3.5 h-3.5" />
-                      </button>
+                        <div
+                          className="inline-flex items-center rounded-lg border border-slate-200 bg-white overflow-hidden shrink-0"
+                          title="Zoom y ampliar vista del documento"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => applySheetZoom(sheetZoom - 0.1)}
+                            disabled={sheetZoom <= 0.5}
+                            className="px-2 py-1.5 hover:bg-slate-100 disabled:opacity-40 text-slate-700 cursor-pointer disabled:cursor-not-allowed"
+                            title="Alejar zoom"
+                          >
+                            <ZoomOut className="w-3.5 h-3.5" />
+                          </button>
+                          <select
+                            value={Math.round(sheetZoom * 100)}
+                            onChange={(e) => applySheetZoom((parseInt(e.target.value, 10) || 100) / 100)}
+                            aria-label="Porcentaje de zoom"
+                            className="px-1.5 py-1.5 text-[11px] font-bold text-slate-800 bg-white hover:bg-slate-50 border-x border-slate-200 tabular-nums cursor-pointer focus:outline-none"
+                          >
+                            {[50, 75, 90, 100, 125, 150, 175, 200].map((pct) => (
+                              <option key={pct} value={pct}>
+                                {pct}%
+                              </option>
+                            ))}
+                            {![50, 75, 90, 100, 125, 150, 175, 200].includes(Math.round(sheetZoom * 100)) && (
+                              <option value={Math.round(sheetZoom * 100)}>
+                                {Math.round(sheetZoom * 100)}%
+                              </option>
+                            )}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => applySheetZoom(sheetZoom + 0.1)}
+                            disabled={sheetZoom >= 2}
+                            className="px-2 py-1.5 hover:bg-slate-100 disabled:opacity-40 text-slate-700 cursor-pointer disabled:cursor-not-allowed"
+                            title="Acercar zoom"
+                          >
+                            <ZoomIn className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setIsFullscreen(!isFullscreen)}
+                            title={isFullscreen ? 'Salir de pantalla completa' : 'Ampliar a pantalla completa'}
+                            className="px-2.5 py-1.5 hover:bg-slate-100 text-slate-700 border-l border-slate-200 inline-flex items-center gap-1 text-xs font-bold cursor-pointer"
+                          >
+                            {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                            <span className="hidden sm:inline">{isFullscreen ? 'Reducir' : 'Ampliar'}</span>
+                          </button>
+                        </div>
+                      </>
+                    )}
+
+                    {isExcelLibreOfficePreview && (
                       <button
                         type="button"
                         onClick={() => setIsFullscreen(!isFullscreen)}
                         title={isFullscreen ? 'Salir de pantalla completa' : 'Ampliar a pantalla completa'}
-                        className="px-2.5 py-1.5 hover:bg-slate-100 text-slate-700 border-l border-slate-200 inline-flex items-center gap-1 text-xs font-bold cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
                       >
                         {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
                         <span className="hidden sm:inline">{isFullscreen ? 'Reducir' : 'Ampliar'}</span>
                       </button>
-                    </div>
+                    )}
 
                     {/* 3. Descargar */}
                     <button
@@ -3415,21 +3512,59 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
 
             {/* Interactive Renderer by File Type (100% Inside the App, Zero Forced Downloads) */}
             {currentVisualType === 'spreadsheet' ? (
-              <ReadOnlyExcelViewer
-                key={`${currentDoc.id}__${currentDocVersionKey || '0'}__${currentDoc.sizeBytes || 0}`}
-                docId={currentDoc.id}
-                docVersionKey={currentDocVersionKey}
-                docName={currentDoc.name}
-                sheets={effectiveSpreadsheetSheets}
-                zoom={sheetZoom}
-                isFullscreen={isFullscreen}
-                isLoading={
-                  isHydratingDoc ||
-                  Boolean(currentDoc.isDeferredPayload) ||
-                  Boolean(currentDoc.sheets?.some((s) => Boolean(s?.isDeferred))) ||
-                  (reparsingCacheKey !== '' && reparsingCacheKey === currentSpreadsheetCacheKey)
-                }
-              />
+              isOfficeProbing ? (
+                <div
+                  className={`w-full bg-slate-100 flex flex-col items-center justify-center gap-2.5 text-slate-600 text-xs font-semibold ${
+                    isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[74vh] min-h-[460px]'
+                  }`}
+                >
+                  <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
+                  <span>Preparando vista previa fiel de "{currentDoc.name}"...</span>
+                </div>
+              ) : isExcelLibreOfficePreview ? (
+                <PdfCanvasViewer
+                  key={`lo-pdf-${currentDoc.id}__${currentDocVersionKey || '0'}__${currentDoc.sizeBytes || 0}`}
+                  docId={currentDoc.id}
+                  storedFileId={currentDoc.storedFileId}
+                  updatedAt={currentDoc.updatedAt}
+                  sha256={currentDoc.sha256}
+                  version={currentDoc.version}
+                  viewUrl={`/api/files/${encodeURIComponent(currentDoc.id)}/preview${
+                    currentDocVersionKey ? `?v=${encodeURIComponent(currentDocVersionKey)}` : ''
+                  }`}
+                  fileName={currentDoc.name}
+                  isFullscreen={isFullscreen}
+                  isConvertedPreview={true}
+                  sheetNames={officePreviewMeta?.sheetNames}
+                  downloadLabel="Descargar Excel"
+                  onDownloadOriginal={() => handleOpenInComputerExcel(currentDoc)}
+                  onConversionUnavailable={() => {
+                    if (currentOfficePreviewProbeKey) {
+                      setOfficePreviewMeta({
+                        key: currentOfficePreviewProbeKey,
+                        status: 'fallback',
+                        sheetNames: officePreviewMeta?.sheetNames || []
+                      });
+                    }
+                  }}
+                />
+              ) : (
+                <ReadOnlyExcelViewer
+                  key={`${currentDoc.id}__${currentDocVersionKey || '0'}__${currentDoc.sizeBytes || 0}`}
+                  docId={currentDoc.id}
+                  docVersionKey={currentDocVersionKey}
+                  docName={currentDoc.name}
+                  sheets={effectiveSpreadsheetSheets}
+                  zoom={sheetZoom}
+                  isFullscreen={isFullscreen}
+                  isLoading={
+                    isHydratingDoc ||
+                    Boolean(currentDoc.isDeferredPayload) ||
+                    Boolean(currentDoc.sheets?.some((s) => Boolean(s?.isDeferred))) ||
+                    (reparsingCacheKey !== '' && reparsingCacheKey === currentSpreadsheetCacheKey)
+                  }
+                />
+              )
             ) : currentVisualType === 'pdf' ? (
               <PdfCanvasViewer
                 key={`${currentDoc.id}__${currentDocVersionKey || '0'}__${currentDoc.sizeBytes || 0}`}
@@ -3444,6 +3579,43 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                 isFullscreen={isFullscreen}
                 onReplaceMissingFile={handleReplaceMissingBinary}
               />
+            ) : currentVisualType === 'word' && (isOfficeProbing || isWordLibreOfficePreview) ? (
+              isOfficeProbing ? (
+                <div
+                  className={`w-full bg-slate-100 flex flex-col items-center justify-center gap-2.5 text-slate-600 text-xs font-semibold ${
+                    isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[74vh] min-h-[460px]'
+                  }`}
+                >
+                  <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
+                  <span>Preparando vista previa fiel de "{currentDoc.name}"...</span>
+                </div>
+              ) : (
+                <PdfCanvasViewer
+                  key={`lo-word-${currentDoc.id}__${currentDocVersionKey || '0'}__${currentDoc.sizeBytes || 0}`}
+                  docId={currentDoc.id}
+                  storedFileId={currentDoc.storedFileId}
+                  updatedAt={currentDoc.updatedAt}
+                  sha256={currentDoc.sha256}
+                  version={currentDoc.version}
+                  viewUrl={`/api/files/${encodeURIComponent(currentDoc.id)}/preview${
+                    currentDocVersionKey ? `?v=${encodeURIComponent(currentDocVersionKey)}` : ''
+                  }`}
+                  fileName={currentDoc.name}
+                  isFullscreen={isFullscreen}
+                  isConvertedPreview={true}
+                  downloadLabel="Descargar Word"
+                  onDownloadOriginal={() => handleOpenInComputerExcel(currentDoc)}
+                  onConversionUnavailable={() => {
+                    if (currentOfficePreviewProbeKey) {
+                      setOfficePreviewMeta({
+                        key: currentOfficePreviewProbeKey,
+                        status: 'fallback',
+                        sheetNames: []
+                      });
+                    }
+                  }}
+                />
+              )
             ) : missingBinaryError ? (
               <div
                 className={`w-full bg-slate-50 flex flex-col items-center justify-center p-6 text-center gap-3 ${

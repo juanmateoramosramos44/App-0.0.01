@@ -519,9 +519,9 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
     if (!rawBlob) return;
 
     const compressed = await compressImageToBlob(rawBlob, {
-      maxDimension: 1200,
-      quality: 0.72,
-      maxBytes: 200 * 1024
+      maxDimension: DEFAULT_CAPTURE_MAX_DIM,
+      quality: DEFAULT_CAPTURE_QUALITY,
+      maxBytes: DEFAULT_MAX_PHOTO_BYTES
     });
 
     // Force torch OFF and release camera immediately after snap
@@ -566,9 +566,9 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
     for (const file of files) {
       try {
         const compressed = await compressImageToBlob(file, {
-          maxDimension: 1200,
-          quality: 0.72,
-          maxBytes: 200 * 1024
+          maxDimension: DEFAULT_CAPTURE_MAX_DIM,
+          quality: DEFAULT_CAPTURE_QUALITY,
+          maxBytes: DEFAULT_MAX_PHOTO_BYTES
         });
         if (compressed && compressed.blob) {
           const cid = generateClientPhotoId();

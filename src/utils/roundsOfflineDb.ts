@@ -5,7 +5,7 @@
  */
 
 const OFFLINE_DB_NAME = 'ManteProRoundsOfflineDB';
-const OFFLINE_DB_VERSION = 1;
+const OFFLINE_DB_VERSION = 2;
 const STORE_ROUND_DRAFTS = 'round_drafts';
 const STORE_PENDING_PHOTOS = 'pending_photos';
 
@@ -75,6 +75,13 @@ function openOfflineDb(): Promise<IDBDatabase> {
             const photos = db.createObjectStore(STORE_PENDING_PHOTOS, { keyPath: 'client_photo_id' });
             photos.createIndex('round_id', 'round_id', { unique: false });
             photos.createIndex('sync_status', 'sync_status', { unique: false });
+            photos.createIndex('round_point', ['round_id', 'point_id'], { unique: false });
+          } else if (evt.target && (evt.target as IDBOpenDBRequest).transaction) {
+            const tx = (evt.target as IDBOpenDBRequest).transaction!;
+            const photos = tx.objectStore(STORE_PENDING_PHOTOS);
+            if (!photos.indexNames.contains('round_point')) {
+              photos.createIndex('round_point', ['round_id', 'point_id'], { unique: false });
+            }
           }
         };
         req.onsuccess = () => resolve(req.result);
@@ -254,6 +261,27 @@ export async function getPendingPhotosForRound(roundId?: string): Promise<Pendin
       req.onsuccess = () => {
         const list = Array.isArray(req.result) ? req.result : [];
         resolve(list.filter((p) => p && p.sync_status !== 'synced'));
+      };
+      req.onerror = () => resolve([]);
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function getPhotosForRoundPoint(roundId: string, pointId: string): Promise<PendingRoundPhotoRecord[]> {
+  if (!roundId || !pointId) return [];
+  try {
+    const db = await openOfflineDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_PENDING_PHOTOS, 'readonly');
+      const store = tx.objectStore(STORE_PENDING_PHOTOS);
+      const req = store.indexNames.contains('round_point')
+        ? store.index('round_point').getAll([roundId, pointId])
+        : store.index('round_id').getAll(roundId);
+      req.onsuccess = () => {
+        const list = Array.isArray(req.result) ? req.result : [];
+        resolve(list.filter((p) => p && p.round_id === roundId && p.point_id === pointId && p.sync_status !== 'synced'));
       };
       req.onerror = () => resolve([]);
     });

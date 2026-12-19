@@ -30,6 +30,11 @@ interface PdfCanvasViewerProps {
   viewUrl?: string;
   fileName: string;
   isFullscreen?: boolean;
+  isConvertedPreview?: boolean;
+  sheetNames?: string[];
+  downloadLabel?: string;
+  onDownloadOriginal?: () => void;
+  onConversionUnavailable?: () => void;
   onReplaceMissingFile?: (file: File) => Promise<void> | void;
 }
 
@@ -231,13 +236,18 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   viewUrl,
   fileName,
   isFullscreen = false,
+  isConvertedPreview = false,
+  sheetNames,
+  downloadLabel,
+  onDownloadOriginal,
+  onConversionUnavailable,
   onReplaceMissingFile
 }) => {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const pageElementsRef = useRef<Map<number, HTMLDivElement>>(new Map());
   const replaceInputRef = useRef<HTMLInputElement | null>(null);
   const docVersionKey = computeDocVersionKey({ sha256, version, updatedAt });
-  const hasSyncCache = Boolean(getCachedDocumentBinary(docId, docVersionKey) || rawBase64);
+  const hasSyncCache = !isConvertedPreview && Boolean(getCachedDocumentBinary(docId, docVersionKey) || rawBase64);
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
@@ -298,8 +308,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     let loadedProxy: pdfjsLib.PDFDocumentProxy | null = null;
     let createdBlobUrl: string | null = null;
 
-    const cachedImmediate = getCachedDocumentBinary(docId, docVersionKey);
-    setIsLoading(!cachedImmediate && !rawBase64);
+    const cachedImmediate = isConvertedPreview ? null : getCachedDocumentBinary(docId, docVersionKey);
+    setIsLoading(!cachedImmediate && (isConvertedPreview || !rawBase64));
     setLoadError(null);
     setIsMissingInServer(false);
     setUseNativeFallback(false);
@@ -312,7 +322,36 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     const loadPdf = async () => {
       try {
         let bufferToRender: ArrayBuffer | null = cachedImmediate ? cachedImmediate.buffer : null;
-        if (!bufferToRender) {
+        if (isConvertedPreview && directHttpViewUrl) {
+          const previewRes = await fetch(directHttpViewUrl, { credentials: 'same-origin' });
+          if (cancelled) return;
+          if (previewRes.status === 404 || previewRes.status === 410) {
+            setIsMissingInServer(true);
+            setLoadError('Archivo no encontrado en el servidor');
+            setIsLoading(false);
+            return;
+          }
+          const cType = (previewRes.headers.get('content-type') || '').toLowerCase();
+          if (cType.includes('application/json')) {
+            if (onConversionUnavailable) {
+              onConversionUnavailable();
+              return;
+            }
+            setLoadError('Vista previa PDF no disponible; usando visor alternativo.');
+            setIsLoading(false);
+            return;
+          }
+          if (!previewRes.ok) {
+            if (onConversionUnavailable) {
+              onConversionUnavailable();
+              return;
+            }
+            setLoadError('No se pudo cargar la vista previa PDF.');
+            setIsLoading(false);
+            return;
+          }
+          bufferToRender = await previewRes.arrayBuffer();
+        } else if (!bufferToRender) {
           const loadResult = await loadDocumentBinaryDetailed({
             id: docId || '',
             storedFileId,
@@ -418,7 +457,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         } catch {}
       }
     };
-  }, [docId, storedFileId, docVersionKey, updatedAt, sha256, version, rawBase64, viewUrl, directHttpViewUrl, fileName]);
+  }, [docId, storedFileId, docVersionKey, updatedAt, sha256, version, rawBase64, viewUrl, directHttpViewUrl, fileName, isConvertedPreview]);
 
   const handlePageRenderFailed = useCallback((pageNum: number, reason: string) => {
     console.warn(`[Visor PDF] Fallback nativo activado por fallo en pág. ${pageNum}: ${reason}`);
@@ -550,7 +589,17 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               <span className="hidden sm:inline">{useNativeFallback ? 'Modo páginas' : 'Visor nativo'}</span>
             </button>
           )}
-          {resolvedDownloadHref && (
+          {onDownloadOriginal ? (
+            <button
+              type="button"
+              onClick={onDownloadOriginal}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-semibold text-white cursor-pointer"
+              title={downloadLabel || 'Descargar archivo original'}
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{downloadLabel || 'Descargar original'}</span>
+            </button>
+          ) : resolvedDownloadHref ? (
             <button
               type="button"
               onClick={handleDownloadPdf}
@@ -560,9 +609,32 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               <Download className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Descargar PDF</span>
             </button>
-          )}
+          ) : null}
         </div>
       </div>
+
+      {Array.isArray(sheetNames) && sheetNames.length > 0 && !useNativeFallback && (
+        <div className="px-3 py-1.5 bg-slate-100 border-b border-slate-300 flex items-center gap-1.5 overflow-x-auto shrink-0">
+          {sheetNames.map((sheetName, idx) => {
+            const targetPage = Math.min(Math.max(1, numPages || sheetNames.length), idx + 1);
+            const isActive = currentPage === targetPage;
+            return (
+              <button
+                key={`${sheetName}-${idx}`}
+                type="button"
+                onClick={() => scrollToPage(targetPage)}
+                className={`px-3 py-1 rounded-md text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
+                  isActive
+                    ? 'bg-emerald-600 text-white border border-emerald-700'
+                    : 'bg-white text-slate-700 hover:bg-slate-200 border border-slate-300'
+                }`}
+              >
+                {sheetName}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       <div
         ref={scrollContainerRef}

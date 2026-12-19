@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
 import { useMaintenance } from '../../context/MaintenanceContext';
@@ -291,6 +291,395 @@ const TECHNICAL_AREAS_LIST = [
   'Toda la Infraestructura'
 ];
 
+interface ScheduleDayInfo {
+  dateIso: string;
+  dayName: string;
+  dayNum: number;
+  monthName: string;
+  isToday: boolean;
+  isHoliday: boolean;
+  holidayName?: string;
+}
+
+interface SchedulePersonItem {
+  id: string;
+  displayName: string;
+  role?: string;
+  department?: string;
+}
+
+interface ScheduleShiftCellProps {
+  day: ScheduleDayInfo;
+  daySched: TechnicianSchedule | undefined;
+  techId: string;
+  isAdmin: boolean;
+  onEditSchedule: (sched: TechnicianSchedule) => void;
+  onAddSchedule: (techId: string, dateIso: string) => void;
+}
+
+const ScheduleShiftCell = React.memo<ScheduleShiftCellProps>(({
+  day,
+  daySched,
+  techId,
+  isAdmin,
+  onEditSchedule,
+  onAddSchedule,
+}) => {
+  const preset = daySched ? getShiftPreset(daySched.shiftType) : null;
+
+  return (
+    <td
+      className={`p-1 border-l text-center align-middle ${
+        day.isHoliday
+          ? 'bg-rose-100/60 dark:bg-rose-950/40 border-x border-rose-300/80 dark:border-rose-800/80'
+          : day.isToday
+          ? 'bg-indigo-50/40 dark:bg-indigo-950/20 border-slate-200 dark:border-slate-800'
+          : 'border-slate-200 dark:border-slate-800'
+      }`}
+    >
+      {daySched ? (
+        <div
+          onClick={() => isAdmin && onEditSchedule(daySched)}
+          className={`p-1.5 rounded-xl border ${
+            day.isHoliday
+              ? 'border-2 bg-rose-50/95 dark:bg-rose-950/90 border-rose-400 dark:border-rose-600 text-rose-900 dark:text-rose-100'
+              : `${preset?.badgeBg} ${preset?.badgeText} ${preset?.border}`
+          } ${isAdmin ? 'cursor-pointer' : ''} group relative flex flex-col items-center justify-center min-h-[46px]`}
+          title={day.isHoliday ? `🇨🇴 Festivo Colombia (${day.holidayName}): ${preset?.label} (${daySched.startTime}-${daySched.endTime})` : `${preset?.label} (${daySched.startTime}-${daySched.endTime})`}
+        >
+          <div className="font-bold text-[11px] flex items-center justify-center gap-0.5 leading-none">
+            <span>{preset?.icon}</span>
+            <span className="truncate text-[10px]">
+              {daySched.shiftType === 'diurno'
+                ? 'Intermedia'
+                : daySched.shiftType === 'descanso'
+                ? 'Descanso'
+                : daySched.shiftType === 'vacaciones'
+                ? 'Vacaciones'
+                : daySched.shiftType === 'stay'
+                ? 'Stay'
+                : daySched.shiftType === 'cumpleanos'
+                ? 'Cumpleaños'
+                : daySched.shiftType === 'manana'
+                ? 'Mañana'
+                : daySched.shiftType === 'tarde'
+                ? 'Tarde'
+                : daySched.shiftType === 'noche'
+                ? 'Noche'
+                : daySched.shiftType === 'supervisor'
+                ? 'Supervisor'
+                : (preset?.label || '').replace('Turno ', '')}
+            </span>
+          </div>
+
+          {(daySched.shiftType !== 'descanso' && daySched.shiftType !== 'vacaciones' && daySched.shiftType !== 'cumpleanos' && (daySched.shiftType !== 'stay' || (daySched.startTime !== '00:00' && daySched.endTime !== '00:00'))) ? (
+            <div className="flex items-center justify-center gap-1 text-[9px] font-semibold opacity-90 mt-0.5 tracking-tighter">
+              <span>{daySched.startTime}</span>
+              <span className="font-black px-1 py-0.2 bg-black/10 dark:bg-white/10 rounded text-[8px] text-slate-700 dark:text-slate-200">
+                {getShiftWorkedHours(daySched)}h
+              </span>
+            </div>
+          ) : (
+            <div className="text-[8px] font-bold text-slate-400 dark:text-slate-500 mt-0.5">
+              0h
+            </div>
+          )}
+
+          {daySched.isOnCall && (
+            <span className="mt-0.5 px-1 py-0.2 bg-emerald-500 text-white text-[7px] font-bold rounded-full inline-block">
+              Intermedio
+            </span>
+          )}
+
+          {isAdmin && (
+            <div className="absolute top-0.5 right-0.5 opacity-0 group-hover:opacity-100">
+              <Edit3 className="w-2.5 h-2.5 text-slate-600 dark:text-slate-300" />
+            </div>
+          )}
+        </div>
+      ) : (
+        day.isHoliday ? (
+          isAdmin ? (
+            <button
+              onClick={() => onAddSchedule(techId, day.dateIso)}
+              className="w-full py-2 border-2 border-dashed border-rose-300 dark:border-rose-700/80 rounded-xl bg-rose-100/60 dark:bg-rose-950/40 hover:bg-rose-200/70 dark:hover:bg-rose-900/50 text-rose-700 dark:text-rose-300 flex items-center justify-center cursor-pointer min-h-[46px]"
+              title={`Asignar Turno en Día Festivo: ${day.holidayName}`}
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          ) : (
+            <div className="w-full py-2.5 px-1 rounded-xl bg-rose-100/60 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 text-rose-700 dark:text-rose-300 text-[10px] font-black text-center flex items-center justify-center min-h-[46px]">
+              -
+            </div>
+          )
+        ) : (
+          isAdmin ? (
+            <button
+              onClick={() => onAddSchedule(techId, day.dateIso)}
+              className="w-full py-2 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:border-indigo-400 dark:hover:border-indigo-500 hover:bg-indigo-50/50 dark:hover:bg-indigo-950/30 flex items-center justify-center cursor-pointer min-h-[46px]"
+              title="Asignar Turno"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          ) : (
+            <span className="text-slate-300 dark:text-slate-700 text-[10px] italic">-</span>
+          )
+        )
+      )}
+    </td>
+  );
+});
+
+interface ScheduleGridRowProps {
+  tech: SchedulePersonItem;
+  displayedDays: ScheduleDayInfo[];
+  dayScheduleMap: Record<string, TechnicianSchedule | undefined>;
+  totalHoursRounded: number;
+  matrixPeriodMode: 'quincena1' | 'quincena2' | 'semana';
+  showOnlyBolitas: boolean;
+  isCompactNames: boolean;
+  isAdmin: boolean;
+  isEditingName: boolean;
+  editingTechName: string;
+  onEditingTechNameChange: (val: string) => void;
+  onStartEditName: (techId: string, currentName: string) => void;
+  onSaveTechName: (techId: string) => void;
+  onCancelEditName: () => void;
+  onToggleBolitas: (val: boolean) => void;
+  onMoveTechnician: (techId: string, direction: 'up' | 'down') => void;
+  onDeletePerson: (techId: string, name: string) => void;
+  onEditSchedule: (sched: TechnicianSchedule) => void;
+  onAddSchedule: (techId: string, dateIso: string) => void;
+}
+
+const ScheduleGridRow = React.memo<ScheduleGridRowProps>(({
+  tech,
+  displayedDays,
+  dayScheduleMap,
+  totalHoursRounded,
+  matrixPeriodMode,
+  showOnlyBolitas,
+  isCompactNames,
+  isAdmin,
+  isEditingName,
+  editingTechName,
+  onEditingTechNameChange,
+  onStartEditName,
+  onSaveTechName,
+  onCancelEditName,
+  onToggleBolitas,
+  onMoveTechnician,
+  onDeletePerson,
+  onEditSchedule,
+  onAddSchedule,
+}) => {
+  return (
+    <tr className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+      {/* CELDA DE INFORMACIÓN DEL TÉCNICO CON ORDENACIÓN Y BORRADO */}
+      <td
+        className={`sticky left-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 z-10 ${
+          showOnlyBolitas
+            ? 'w-12 sm:w-14 min-w-[46px] max-w-[56px] p-1 text-center'
+            : isCompactNames
+            ? 'w-24 sm:w-32 min-w-[90px] p-2'
+            : 'w-56 sm:w-64 min-w-[200px] p-2'
+        }`}
+      >
+        {isEditingName ? (
+          <div className="flex items-center space-x-1 py-1">
+            <input
+              type="text"
+              value={editingTechName}
+              onChange={(e) => onEditingTechNameChange(e.target.value)}
+              className="w-full px-2 py-1 text-xs border border-indigo-500 rounded bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none"
+              autoFocus
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') onSaveTechName(tech.id);
+                if (e.key === 'Escape') onCancelEditName();
+              }}
+            />
+            <button
+              onClick={() => onSaveTechName(tech.id)}
+              className="p-1 bg-indigo-600 text-white rounded hover:bg-indigo-700 cursor-pointer shrink-0"
+              title="Guardar"
+            >
+              <Check className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={onCancelEditName}
+              className="p-1 bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 rounded hover:bg-slate-300 cursor-pointer shrink-0 text-xs px-1.5"
+              title="Cancelar"
+            >
+              ✕
+            </button>
+          </div>
+        ) : showOnlyBolitas ? (
+          <div
+            className="flex flex-col items-center justify-center py-1 group/avatar"
+            title={`${tech.displayName} - ${tech.role || 'Técnico'} (Toca para ver nombres)`}
+          >
+            <div
+              className="w-8 h-8 rounded-full bg-indigo-600 text-white font-black flex items-center justify-center shrink-0 text-[11px] cursor-pointer"
+              title={`${tech.displayName} (Toca para ver nombres)`}
+              onClick={() => onToggleBolitas(false)}
+            >
+              {tech.displayName.substring(0, 2).toUpperCase()}
+            </div>
+
+            <span
+              className="text-[9px] font-black text-indigo-700 dark:text-indigo-300 mt-1 bg-indigo-50 dark:bg-indigo-950/80 px-1 py-0.5 rounded border border-indigo-200/60 dark:border-indigo-800/60 tracking-tighter"
+              title={`Total acumulado para ${tech.displayName}: ${totalHoursRounded} horas`}
+            >
+              {totalHoursRounded}h
+            </span>
+
+            {isAdmin && (
+              <div className="opacity-0 group-hover/avatar:opacity-100 flex items-center gap-0.5 mt-0.5">
+                <button
+                  onClick={() => onMoveTechnician(tech.id, 'up')}
+                  className="p-0.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 hover:text-indigo-600 rounded cursor-pointer"
+                  title="Subir"
+                >
+                  <ArrowUp className="w-2.5 h-2.5" />
+                </button>
+                <button
+                  onClick={() => onMoveTechnician(tech.id, 'down')}
+                  className="p-0.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 hover:text-indigo-600 rounded cursor-pointer"
+                  title="Abajo"
+                >
+                  <ArrowDown className="w-2.5 h-2.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        ) : isCompactNames ? (
+          <div className="flex items-center justify-between gap-1 group relative">
+            <div className="flex items-center space-x-1.5 min-w-0" title={`${tech.displayName} - ${tech.role || 'Técnico'}`}>
+              <div className="w-7 h-7 rounded-full bg-indigo-600 text-white font-bold flex items-center justify-center shrink-0 text-[10px]">
+                {tech.displayName.substring(0, 2).toUpperCase()}
+              </div>
+              <div className="min-w-0">
+                <span className="font-bold text-slate-800 dark:text-slate-100 text-[11px] truncate block max-w-[80px] sm:max-w-[100px]" title={tech.displayName}>
+                  {tech.displayName}
+                </span>
+                <span className="text-[9px] font-black text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950 px-1 py-0.2 rounded border border-indigo-200/50">
+                  ⏱️ {totalHoursRounded}h
+                </span>
+              </div>
+            </div>
+
+            {isAdmin && (
+              <div className="flex items-center space-x-0.5 shrink-0 opacity-70 hover:opacity-100">
+                <button
+                  onClick={() => onStartEditName(tech.id, tech.displayName)}
+                  className="p-0.5 hover:bg-indigo-100 dark:hover:bg-indigo-950 text-slate-500 hover:text-indigo-600 rounded cursor-pointer"
+                  title="Editar nombre"
+                >
+                  <Edit3 className="w-3 h-3" />
+                </button>
+                <button
+                  onClick={() => onMoveTechnician(tech.id, 'up')}
+                  className="p-0.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 hover:text-indigo-600 rounded cursor-pointer"
+                  title="Arriba"
+                >
+                  <ArrowUp className="w-3 h-3" />
+                </button>
+                <button
+                  onClick={() => onMoveTechnician(tech.id, 'down')}
+                  className="p-0.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 hover:text-indigo-600 rounded cursor-pointer"
+                  title="Abajo"
+                >
+                  <ArrowDown className="w-3 h-3" />
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center space-x-2 min-w-0">
+              <div className="w-8 h-8 rounded-full bg-indigo-600 text-white font-bold flex items-center justify-center shrink-0 text-xs">
+                {tech.displayName.substring(0, 2).toUpperCase()}
+              </div>
+              <div className="min-w-0">
+                <div className="font-bold text-slate-800 dark:text-slate-100 truncate text-xs flex items-center gap-1">
+                  <span title={tech.displayName}>{tech.displayName}</span>
+                </div>
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate flex items-center gap-1.5 mt-0.5">
+                  <span>{tech.role || 'Técnico'}</span>
+                  <span className="text-[9px] font-black text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950 px-1.5 py-0.2 rounded border border-indigo-200/60 dark:border-indigo-800/60 shrink-0">
+                    ⏱️ {totalHoursRounded}h
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {isAdmin && (
+              <div className="flex items-center space-x-0.5 shrink-0 opacity-80 hover:opacity-100">
+                <button
+                  onClick={() => onStartEditName(tech.id, tech.displayName)}
+                  className="p-1 hover:bg-indigo-100 dark:hover:bg-indigo-950/50 text-slate-400 hover:text-indigo-600 rounded cursor-pointer"
+                  title="Editar nombre"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  onClick={() => onMoveTechnician(tech.id, 'up')}
+                  className="p-1 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 hover:text-indigo-600 dark:text-slate-400 rounded cursor-pointer"
+                  title="Mover arriba"
+                >
+                  <ArrowUp className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  onClick={() => onMoveTechnician(tech.id, 'down')}
+                  className="p-1 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 hover:text-indigo-600 dark:text-slate-400 rounded cursor-pointer"
+                  title="Mover abajo"
+                >
+                  <ArrowDown className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  onClick={() => onDeletePerson(tech.id, tech.displayName)}
+                  className="p-1 hover:bg-rose-100 dark:hover:bg-rose-950/50 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                  title="Quitar personal"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </td>
+
+      {/* CELDAS DE TURNOS PARA CADA DÍA */}
+      {displayedDays.map((day) => (
+        <ScheduleShiftCell
+          key={day.dateIso}
+          day={day}
+          daySched={dayScheduleMap[day.dateIso]}
+          techId={tech.id}
+          isAdmin={isAdmin}
+          onEditSchedule={onEditSchedule}
+          onAddSchedule={onAddSchedule}
+        />
+      ))}
+
+      {/* CELDA TOTAL HORAS DE LA QUINCENA - STICKY A LA DERECHA */}
+      <td className="sticky right-0 z-10 p-1.5 border-l border-slate-200 dark:border-slate-800 text-center align-middle bg-indigo-50/95 dark:bg-slate-900/95 shadow-[-4px_0_6px_-1px_rgba(0,0,0,0.08)]">
+        <div
+          className="inline-flex flex-col items-center justify-center px-2 py-1.5 rounded-xl bg-indigo-100/90 dark:bg-indigo-950/90 border border-indigo-200 dark:border-indigo-800 cursor-default"
+          title={`Total acumulado para ${tech.displayName}: ${totalHoursRounded} horas trabajadas en esta quincena (${displayedDays.length} días, descansos excluidos)`}
+        >
+          <span className="text-xs font-black text-indigo-700 dark:text-indigo-300">
+            {totalHoursRounded}h
+          </span>
+          <span className="text-[8px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-tighter">
+            {matrixPeriodMode === 'quincena1' ? '1ª Quin' : matrixPeriodMode === 'quincena2' ? '2ª Quin' : 'Sem'}
+          </span>
+        </div>
+      </td>
+    </tr>
+  );
+});
+
 export const TechnicianSchedulesView: React.FC = () => {
   const { 
     schedules, 
@@ -573,12 +962,12 @@ export const TechnicianSchedulesView: React.FC = () => {
   });
   const [selectedDayIso, setSelectedDayIso] = useState<string>(() => getHotelCurrentDateIso());
 
-  const handleToggleBolitas = (val: boolean) => {
+  const handleToggleBolitas = useCallback((val: boolean) => {
     setShowOnlyBolitas(val);
     try {
       localStorage.setItem('hotel_maint_shifts_only_bolitas', String(val));
     } catch {}
-  };
+  }, []);
 
   // Custom Futuristic Dropdowns Popover States
   const [isStartTimeOpen, setIsStartTimeOpen] = useState(false);
@@ -1131,7 +1520,7 @@ export const TechnicianSchedulesView: React.FC = () => {
   }, [schedulePersonnel, techOrder]);
 
   // Handler to move technician position UP or DOWN
-  const handleMoveTechnician = async (techId: string, direction: 'up' | 'down') => {
+  const handleMoveTechnician = useCallback(async (techId: string, direction: 'up' | 'down') => {
     const currentIds = technicianUsers.map(u => u.id);
     const index = currentIds.indexOf(techId);
     if (index === -1) return;
@@ -1145,7 +1534,7 @@ export const TechnicianSchedulesView: React.FC = () => {
     setTechOrder(newIds);
     await syncSchedulePersonnelCloud(schedulePersonnel, newIds);
     notify('↕️ Orden de personal actualizado en la nube');
-  };
+  }, [technicianUsers, schedulePersonnel, notify]);
 
   // Handler to create brand new person in schedule view (independent of system users)
   const handleCreatePerson = async (e: React.FormEvent) => {
@@ -1185,9 +1574,9 @@ export const TechnicianSchedulesView: React.FC = () => {
   };
 
   // Handler to delete / remove technician from schedule view (does NOT affect system users)
-  const handleDeletePerson = (techId: string, name: string) => {
+  const handleDeletePerson = useCallback((techId: string, name: string) => {
     setPendingScheduleDelete({ kind: 'person', id: techId, label: name });
-  };
+  }, []);
 
   // Current Month Label
   const currentMonthLabel = useMemo(() => {
@@ -1259,6 +1648,31 @@ export const TechnicianSchedulesView: React.FC = () => {
     }
     return days;
   }, [matrixPeriodMode, currentMonthOffset, currentWeekOffset, currentHotelDateIso]);
+
+  const matrixScheduleRows = useMemo(() => {
+    const displayedDateSet = new Set(displayedDays.map(d => d.dateIso));
+    const filteredTechs = technicianUsers.filter(
+      u => !searchTerm || u.displayName.toLowerCase().includes(searchTerm.toLowerCase())
+    );
+    const list = schedules || [];
+    return filteredTechs.map(tech => {
+      const dayScheduleMap: Record<string, TechnicianSchedule | undefined> = {};
+      let totalTechHours = 0;
+      for (let i = 0; i < list.length; i++) {
+        const s = list[i];
+        if (!s || !s.date || !displayedDateSet.has(s.date)) continue;
+        if (isScheduleForTech(s, tech) && !dayScheduleMap[s.date]) {
+          dayScheduleMap[s.date] = s;
+          totalTechHours += getShiftWorkedHours(s);
+        }
+      }
+      return {
+        tech,
+        dayScheduleMap,
+        totalHoursRounded: Math.round(totalTechHours * 10) / 10,
+      };
+    });
+  }, [technicianUsers, searchTerm, displayedDays, schedules]);
 
   // Helper to accurately classify any active technician by shift preset or hours
   function classifyShift(item: TechnicianSchedule): 'manana' | 'supervisor' | 'diurno' | 'tarde' | 'noche' {
@@ -1422,7 +1836,7 @@ export const TechnicianSchedulesView: React.FC = () => {
   };
 
   // Open modal to add or edit schedule
-  const handleOpenAddModal = (initialTechId?: string, initialDate?: string) => {
+  const handleOpenAddModal = useCallback((initialTechId?: string, initialDate?: string) => {
     const selectedTech = technicianUsers.find(u => u.id === initialTechId) || technicianUsers[0];
     setEditingSchedule(null);
     setFormData({
@@ -1439,9 +1853,9 @@ export const TechnicianSchedulesView: React.FC = () => {
       notes: ''
     });
     setIsAddEditModalOpen(true);
-  };
+  }, [technicianUsers]);
 
-  const handleOpenEditModal = (sched: TechnicianSchedule) => {
+  const handleOpenEditModal = useCallback((sched: TechnicianSchedule) => {
     setEditingSchedule(sched);
     setFormData({
       technicianId: sched.technicianId,
@@ -1457,7 +1871,16 @@ export const TechnicianSchedulesView: React.FC = () => {
       notes: sched.notes || ''
     });
     setIsAddEditModalOpen(true);
-  };
+  }, []);
+
+  const handleStartEditTechName = useCallback((techId: string, currentName: string) => {
+    setEditingTechId(techId);
+    setEditingTechName(currentName);
+  }, []);
+
+  const handleCancelEditTechName = useCallback(() => {
+    setEditingTechId(null);
+  }, []);
 
   const handleShiftPresetChange = (presetKey: ShiftType) => {
     const preset = getShiftPreset(presetKey);

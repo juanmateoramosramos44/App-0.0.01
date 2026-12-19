@@ -5,7 +5,11 @@ import path from "path";
 import fs from "fs";
 import multer from "multer";
 import { Readable } from "stream";
+import { execFile } from "child_process";
+import { promisify } from "util";
 import sharp from "sharp";
+import ExcelJS from "exceljs";
+import * as XLSX from "xlsx";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import webpush from "web-push";
@@ -13,6 +17,7 @@ import pg from "pg";
 const { Pool } = pg;
 import { HISTORICAL_ROUNDS } from "./src/data/historicalRounds.ts";
 
+const execFileAsync = promisify(execFile);
 const CANONICAL_HISTORICAL_ROUND_IDS = new Set<string>();
 
 
@@ -73,6 +78,7 @@ app.use(compression({
       urlPath.includes('/view') ||
       urlPath.includes('/download') ||
       urlPath.includes('/content') ||
+      urlPath.includes('/preview') ||
       urlPath === '/api/events'
     ) {
       return false;
@@ -100,7 +106,8 @@ app.use((req, res, next) => {
   res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
   if (req.path.startsWith('/api/')) {
     const isCacheableBinary =
-      /^\/api\/files\/[^/]+\/(view|content)$/.test(req.path) ||
+      /^\/api\/files\/[^/]+$/.test(req.path) ||
+      /^\/api\/files\/[^/]+\/(view|content|preview)$/.test(req.path) ||
       /^\/api\/uploaded-documents\/[^/]+\/view$/.test(req.path) ||
       req.path === '/api/events';
     if (!isCacheableBinary) {
@@ -424,6 +431,12 @@ async function initPostgresSchema() {
           ALTER TABLE round_photos ADD COLUMN IF NOT EXISTS client_photo_id VARCHAR(128);
           ALTER TABLE stored_files ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
           ALTER TABLE stored_files ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1;
+          ALTER TABLE stored_files ADD COLUMN IF NOT EXISTS thumbnail_data BYTEA;
+          ALTER TABLE stored_files ADD COLUMN IF NOT EXISTS preview_pdf BYTEA;
+          ALTER TABLE stored_files ADD COLUMN IF NOT EXISTS preview_hash TEXT;
+          ALTER TABLE stored_files ADD COLUMN IF NOT EXISTS entity_type TEXT;
+          ALTER TABLE stored_files ADD COLUMN IF NOT EXISTS entity_id TEXT;
+          CREATE INDEX IF NOT EXISTS idx_stored_files_entity ON stored_files(entity_type, entity_id);
           ALTER TABLE rounds ADD COLUMN IF NOT EXISTS client_mutation_id VARCHAR(128);
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS started_at TIMESTAMP;
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS closed_at TIMESTAMP;
@@ -3728,12 +3741,45 @@ function dataUriToBufferServer(input: string, fallbackMime: string = 'applicatio
   }
 }
 
+const DOCUMENT_PDF_CACHE_MAX = 24;
+const documentPdfMemoryCache = new Map<string, { pdfBuffer: Buffer; hash: string }>();
+
+function clearFilePreviewCaches(fileId: string) {
+  if (!fileId) return;
+  documentPdfMemoryCache.delete(fileId);
+  if (fileId.startsWith('sf-master-')) {
+    documentPdfMemoryCache.delete(fileId.slice('sf-master-'.length));
+  } else if (fileId.startsWith('sf-')) {
+    documentPdfMemoryCache.delete(fileId.slice('sf-'.length));
+  } else {
+    documentPdfMemoryCache.delete(`sf-${fileId}`);
+    documentPdfMemoryCache.delete(`sf-master-${fileId}`);
+  }
+}
+
+async function generateImageThumbnailBufferServer(buffer: Buffer, mimeType: string): Promise<Buffer | null> {
+  const lowerMime = String(mimeType || '').toLowerCase();
+  if (!lowerMime.startsWith('image/') || lowerMime.includes('svg') || lowerMime.includes('gif')) {
+    return null;
+  }
+  try {
+    return await sharp(buffer)
+      .rotate()
+      .resize(320, 320, { fit: 'inside', withoutEnlargement: true })
+      .webp({ quality: 78 })
+      .toBuffer();
+  } catch {
+    return null;
+  }
+}
+
 async function upsertStoredFileBinaryServer(
   fileId: string,
   buffer: Buffer,
   originalName: string,
   mimeType: string,
-  dbClient?: pg.PoolClient
+  dbClient?: pg.PoolClient,
+  options?: { entityType?: string; entityId?: string }
 ): Promise<{ id: string; checksum: string; fileSize: number; byte_size: number; updated_at: string; mimeType: string; version: number }> {
   if (!buffer || !Buffer.isBuffer(buffer) || buffer.length <= 0) {
     throw new Error('Archivo binario vacío o inválido (0 bytes)');
@@ -3742,24 +3788,32 @@ async function upsertStoredFileBinaryServer(
   const safeName = String(originalName || `${fileId}`).slice(0, 255);
   const safeMime = String(mimeType || 'application/octet-stream').slice(0, 160);
   const fileSize = buffer.length;
+  const thumbBuffer = await generateImageThumbnailBufferServer(buffer, safeMime);
+  const entityType = options?.entityType ? String(options.entityType).slice(0, 80) : null;
+  const entityId = options?.entityId ? String(options.entityId).slice(0, 160) : null;
   let verifiedByteSize = fileSize;
   let verifiedUpdatedAt = new Date().toISOString();
   let verifiedVersion = 1;
 
   const executeInsert = async (runner: pg.PoolClient) => {
     const q = await runner.query(
-      `INSERT INTO stored_files (id, original_name, mime_type, file_size, file_data, checksum, version, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+      `INSERT INTO stored_files (id, original_name, mime_type, file_size, file_data, checksum, thumbnail_data, preview_pdf, preview_hash, entity_type, entity_id, version, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, $8, $9, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
        ON CONFLICT (id) DO UPDATE SET
          original_name = EXCLUDED.original_name,
          mime_type = EXCLUDED.mime_type,
          file_size = EXCLUDED.file_size,
          file_data = EXCLUDED.file_data,
          checksum = EXCLUDED.checksum,
+         thumbnail_data = EXCLUDED.thumbnail_data,
+         preview_pdf = NULL,
+         preview_hash = NULL,
+         entity_type = COALESCE(EXCLUDED.entity_type, stored_files.entity_type),
+         entity_id = COALESCE(EXCLUDED.entity_id, stored_files.entity_id),
          version = COALESCE(stored_files.version, 1) + 1,
          updated_at = CURRENT_TIMESTAMP
        RETURNING id, octet_length(file_data) AS byte_size, updated_at, version`,
-      [fileId, safeName, safeMime, fileSize, buffer, checksum]
+      [fileId, safeName, safeMime, fileSize, buffer, checksum, thumbBuffer, entityType, entityId]
     );
     const row = q.rows?.[0];
     const byteSize = Number(row?.byte_size || 0);
@@ -3786,6 +3840,8 @@ async function upsertStoredFileBinaryServer(
       client.release();
     }
   }
+
+  clearFilePreviewCaches(fileId);
 
   memoryStoredFiles.set(fileId, {
     id: fileId,
@@ -5983,10 +6039,13 @@ app.post("/api/rounds/:id/photos/upload", uploadMemory.single('file'), async (re
       scheduleSaveToDisk();
     }
     return res.json({
+      success: true,
       ok: true,
       saved: true,
+      clientPhotoId,
       client_photo_id: clientPhotoId,
       storedFileId: sfId,
+      photoUrl: viewUrl,
       url: viewUrl,
       sha256: savedBin.checksum,
       byte_size: savedBin.byte_size
@@ -5996,7 +6055,10 @@ app.post("/api/rounds/:id/photos/upload", uploadMemory.single('file'), async (re
   const client = await pgPool.connect();
   try {
     await client.query('BEGIN');
-    const savedBin = await upsertStoredFileBinaryServer(sfId, incoming.buffer, `${sfId}.${ext}`, mimeType, client);
+    const savedBin = await upsertStoredFileBinaryServer(sfId, incoming.buffer, `${sfId}.${ext}`, mimeType, client, {
+      entityType: 'round_photo',
+      entityId: roundId
+    });
 
     await client.query(
       `INSERT INTO round_photos
@@ -6038,7 +6100,9 @@ app.post("/api/rounds/:id/photos/upload", uploadMemory.single('file'), async (re
     broadcastSse({
       type: 'round_photo_synced',
       roundId,
+      clientPhotoId,
       client_photo_id: clientPhotoId,
+      photoUrl: viewUrl,
       url: viewUrl,
       checkpointId,
       sourceType,
@@ -6047,10 +6111,13 @@ app.post("/api/rounds/:id/photos/upload", uploadMemory.single('file'), async (re
     });
 
     return res.json({
+      success: true,
       ok: true,
       saved: true,
+      clientPhotoId,
       client_photo_id: clientPhotoId,
       storedFileId: sfId,
+      photoUrl: viewUrl,
       url: viewUrl,
       sha256: savedBin.checksum,
       byte_size: savedBin.byte_size
@@ -6719,8 +6786,13 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
            sf.mime_type AS sf_mime_type,
            sf.original_name AS sf_original_name,
            sf.checksum AS sf_checksum,
+           sf.thumbnail_data AS sf_thumbnail_data,
+           sf.preview_pdf AS sf_preview_pdf,
+           sf.preview_hash AS sf_preview_hash,
            msf.file_data AS master_file_data,
            msf.checksum AS master_checksum,
+           msf.preview_pdf AS master_preview_pdf,
+           msf.preview_hash AS master_preview_hash,
            COALESCE(NULLIF(u.data->>'rawBase64', ''), NULLIF(u.data->>'masterRawBase64', '')) AS raw_base64,
            u.data->>'name' AS doc_name,
            u.data->>'mimeType' AS mime_type,
@@ -6750,7 +6822,29 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
           );
           const checksum = ((isSpreadsheet && sheetsUnmodified) ? row.master_checksum : row.sf_checksum) ||
             crypto.createHash('sha256').update(buffer).digest('hex');
-          return { ok: true, status: 200, doc: { id: row.id, name: row.doc_name }, buffer, fileName, rawMime, ext, checksum };
+          const previewSfId = (isSpreadsheet && sheetsUnmodified && row.master_file_data)
+            ? `sf-master-${row.id}`
+            : (row.stored_file_id || (row.master_file_data ? `sf-master-${row.id}` : null));
+          const cachedPdfRaw = (isSpreadsheet && sheetsUnmodified && row.master_preview_pdf && row.master_preview_hash === checksum)
+            ? row.master_preview_pdf
+            : (row.sf_preview_pdf && row.sf_preview_hash === checksum ? row.sf_preview_pdf : null);
+          const previewPdf = cachedPdfRaw ? (Buffer.isBuffer(cachedPdfRaw) ? cachedPdfRaw : Buffer.from(cachedPdfRaw)) : null;
+          const thumbnailData = row.sf_thumbnail_data
+            ? (Buffer.isBuffer(row.sf_thumbnail_data) ? row.sf_thumbnail_data : Buffer.from(row.sf_thumbnail_data))
+            : null;
+          return {
+            ok: true,
+            status: 200,
+            doc: { id: row.id, name: row.doc_name },
+            buffer,
+            fileName,
+            rawMime,
+            ext,
+            checksum,
+            storedFileId: previewSfId || row.stored_file_id || undefined,
+            thumbnailData,
+            previewPdf
+          };
         }
         doc = {
           id: row.id,
@@ -6768,7 +6862,7 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
   if (!doc && pgPool) {
     try {
       const sfQ = await pgPool.query(
-        `SELECT id, original_name, mime_type, file_data, checksum
+        `SELECT id, original_name, mime_type, file_data, checksum, thumbnail_data, preview_pdf, preview_hash
          FROM stored_files
          WHERE id = $1
          LIMIT 1`,
@@ -6779,20 +6873,37 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
         const buffer = Buffer.isBuffer(r.file_data) ? r.file_data : Buffer.from(r.file_data);
         const { fileName, ext, rawMime } = resolveFileMetaServer(r.original_name || id, r.mime_type);
         const checksum = r.checksum || crypto.createHash('sha256').update(buffer).digest('hex');
-        return { ok: true, status: 200, buffer, fileName, rawMime, ext, checksum };
+        const thumbnailData = r.thumbnail_data
+          ? (Buffer.isBuffer(r.thumbnail_data) ? r.thumbnail_data : Buffer.from(r.thumbnail_data))
+          : null;
+        const previewPdf = (r.preview_pdf && r.preview_hash === checksum)
+          ? (Buffer.isBuffer(r.preview_pdf) ? r.preview_pdf : Buffer.from(r.preview_pdf))
+          : null;
+        return {
+          ok: true,
+          status: 200,
+          buffer,
+          fileName,
+          rawMime,
+          ext,
+          checksum,
+          storedFileId: r.id,
+          thumbnailData,
+          previewPdf
+        };
       }
     } catch {}
   } else if (!doc && memoryStoredFiles.has(id)) {
     const sf = memoryStoredFiles.get(id)!;
     const { fileName, ext, rawMime } = resolveFileMetaServer(sf.originalName || id, sf.mimeType);
-    return { ok: true, status: 200, buffer: sf.fileData, fileName, rawMime, ext, checksum: sf.checksum };
+    return { ok: true, status: 200, buffer: sf.fileData, fileName, rawMime, ext, checksum: sf.checksum, storedFileId: sf.id };
   }
 
   // 3. Check round_photos fallback (JOIN stored_files OR legacy data_url)
   if (!doc && pgPool) {
     try {
       const rpQ = await pgPool.query(
-        `SELECT rp.id, rp.data_url, rp.stored_file_id, sf.file_data, sf.mime_type, sf.original_name, sf.checksum
+        `SELECT rp.id, rp.data_url, rp.stored_file_id, sf.file_data, sf.mime_type, sf.original_name, sf.checksum, sf.thumbnail_data
          FROM round_photos rp
          LEFT JOIN stored_files sf ON sf.id = rp.stored_file_id
          WHERE rp.id = $1 OR rp.stored_file_id = $1
@@ -6805,7 +6916,10 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
           const buffer = Buffer.isBuffer(r.file_data) ? r.file_data : Buffer.from(r.file_data);
           const { fileName, ext, rawMime } = resolveFileMetaServer(r.original_name || `${id}.jpg`, r.mime_type || 'image/jpeg');
           const checksum = r.checksum || crypto.createHash('sha256').update(buffer).digest('hex');
-          return { ok: true, status: 200, buffer, fileName, rawMime, ext, checksum };
+          const thumbnailData = r.thumbnail_data
+            ? (Buffer.isBuffer(r.thumbnail_data) ? r.thumbnail_data : Buffer.from(r.thumbnail_data))
+            : null;
+          return { ok: true, status: 200, buffer, fileName, rawMime, ext, checksum, storedFileId: r.stored_file_id || undefined, thumbnailData };
         }
         if (typeof r.data_url === 'string' && r.data_url.startsWith('data:')) {
           const parsed = dataUriToBufferServer(r.data_url, 'image/jpeg');
@@ -6824,7 +6938,7 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
     try {
       const paQ = await pgPool.query(
         `SELECT pa.id, pa.nombre_archivo, pa.tipo_mime, pa.datos_binarios, pa.stored_file_id,
-                sf.file_data AS sf_file_data, sf.mime_type AS sf_mime_type, sf.original_name AS sf_original_name, sf.checksum AS sf_checksum
+                sf.file_data AS sf_file_data, sf.mime_type AS sf_mime_type, sf.original_name AS sf_original_name, sf.checksum AS sf_checksum, sf.thumbnail_data AS sf_thumbnail_data
          FROM ordenes_proveedores_adjuntos pa
          LEFT JOIN stored_files sf ON sf.id = pa.stored_file_id
          WHERE pa.id = $1 OR pa.stored_file_id = $1
@@ -6841,7 +6955,10 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
             r.tipo_mime || r.sf_mime_type
           );
           const checksum = r.sf_checksum || crypto.createHash('sha256').update(buffer).digest('hex');
-          return { ok: true, status: 200, buffer, fileName, rawMime, ext, checksum };
+          const thumbnailData = r.sf_thumbnail_data
+            ? (Buffer.isBuffer(r.sf_thumbnail_data) ? r.sf_thumbnail_data : Buffer.from(r.sf_thumbnail_data))
+            : null;
+          return { ok: true, status: 200, buffer, fileName, rawMime, ext, checksum, storedFileId: r.stored_file_id || undefined, thumbnailData };
         }
       }
     } catch {}
@@ -6869,7 +6986,9 @@ async function getImageVariantServer(
   rawMime: string,
   ext: string,
   checksum: string,
-  sizeParam: string
+  sizeParam: string,
+  storedFileId?: string,
+  preloadedThumb?: Buffer | null
 ): Promise<{ buffer: Buffer; mimeType: string; checksum: string }> {
   const cleanSize = sizeParam === 'thumb' ? 'thumb' : sizeParam === 'full' ? 'full' : '';
   const isResizableRaster =
@@ -6882,6 +7001,10 @@ async function getImageVariantServer(
 
   if (!isResizableRaster) {
     return { buffer, mimeType: rawMime, checksum };
+  }
+
+  if (cleanSize === 'thumb' && preloadedThumb && preloadedThumb.length > 0) {
+    return { buffer: preloadedThumb, mimeType: 'image/webp', checksum: `${checksum}-thumb` };
   }
 
   const cacheKey = `${checksum}:${cleanSize}`;
@@ -6908,6 +7031,14 @@ async function getImageVariantServer(
       if (oldestKey) imageVariantCache.delete(oldestKey);
     }
     imageVariantCache.set(cacheKey, entry);
+
+    if (cleanSize === 'thumb' && storedFileId && pgPool && outBuffer.length > 0) {
+      void pgPool.query(
+        `UPDATE stored_files SET thumbnail_data = $2 WHERE id = $1 AND thumbnail_data IS NULL`,
+        [storedFileId, outBuffer]
+      ).catch(() => {});
+    }
+
     return entry;
   } catch {
     return { buffer, mimeType: rawMime, checksum };
@@ -6917,7 +7048,7 @@ async function getImageVariantServer(
 async function streamBinaryResponse(
   req: express.Request,
   res: express.Response,
-  resolved: { buffer?: Buffer; fileName?: string; rawMime?: string; ext?: string; checksum?: string },
+  resolved: { buffer?: Buffer; fileName?: string; rawMime?: string; ext?: string; checksum?: string; storedFileId?: string; thumbnailData?: Buffer | null },
   disposition: 'inline' | 'attachment'
 ) {
   let buffer = resolved.buffer!;
@@ -6926,9 +7057,20 @@ async function streamBinaryResponse(
   const ext = resolved.ext || '';
   let checksum = resolved.checksum || crypto.createHash('sha256').update(buffer).digest('hex');
 
-  const sizeParam = typeof req.query.size === 'string' ? req.query.size.trim().toLowerCase() : '';
+  const isThumbQuery = req.query.thumb === '1' || req.query.thumb === 'true' || String(req.query.size || '').trim().toLowerCase() === 'thumb';
+  const sizeParam = isThumbQuery
+    ? 'thumb'
+    : (typeof req.query.size === 'string' ? req.query.size.trim().toLowerCase() : '');
   if (disposition === 'inline' && (sizeParam === 'thumb' || sizeParam === 'full')) {
-    const variant = await getImageVariantServer(buffer, rawMime, ext, checksum, sizeParam);
+    const variant = await getImageVariantServer(
+      buffer,
+      rawMime,
+      ext,
+      checksum,
+      sizeParam,
+      resolved.storedFileId,
+      resolved.thumbnailData
+    );
     buffer = variant.buffer;
     rawMime = variant.mimeType;
     checksum = variant.checksum;
@@ -7006,6 +7148,142 @@ async function streamBinaryResponse(
   fullStream.pipe(res);
 }
 
+let cachedSofficePath: string | null | undefined = undefined;
+async function detectSofficeBinaryServer(): Promise<string | null> {
+  if (cachedSofficePath !== undefined) return cachedSofficePath;
+  const candidates = ['/usr/bin/soffice', '/usr/local/bin/soffice', '/usr/bin/libreoffice'];
+  for (const cand of candidates) {
+    try {
+      if (fs.existsSync(cand)) {
+        cachedSofficePath = cand;
+        return cand;
+      }
+    } catch {}
+  }
+  try {
+    const { stdout } = await execFileAsync('which', ['soffice'], { timeout: 3000 });
+    const found = String(stdout || '').trim();
+    if (found && fs.existsSync(found)) {
+      cachedSofficePath = found;
+      return found;
+    }
+  } catch {}
+  cachedSofficePath = null;
+  return null;
+}
+
+const SPREADSHEET_EXTS = new Set(['xlsx', 'xls', 'xlsm', 'xlsb', 'ods', 'csv']);
+const WORD_EXTS = new Set(['docx', 'doc', 'rtf', 'odt']);
+
+async function extractSpreadsheetSheetNamesServer(buffer: Buffer, ext: string): Promise<string[]> {
+  if (!SPREADSHEET_EXTS.has(ext) || ext === 'csv') return ext === 'csv' ? ['Hoja 1'] : [];
+  try {
+    if (ext === 'xlsx' || ext === 'xlsm') {
+      const wb = new ExcelJS.Workbook();
+      await wb.xlsx.load(buffer as any);
+      const names = (wb.worksheets || []).map((w) => String(w.name || '').trim()).filter(Boolean);
+      if (names.length > 0) return names.slice(0, 50);
+    }
+  } catch {}
+  try {
+    const wb = XLSX.read(buffer, { type: 'buffer', bookSheets: true });
+    if (Array.isArray(wb.SheetNames) && wb.SheetNames.length > 0) {
+      return wb.SheetNames.map((n) => String(n || '').trim()).filter(Boolean).slice(0, 50);
+    }
+  } catch {}
+  return [];
+}
+
+const inFlightPdfConversions = new Map<string, Promise<{ ok: true; pdfBuffer: Buffer } | { ok: false; reason: 'soffice_unavailable' | 'conversion_failed' }>>();
+
+async function convertOfficeBufferToPdfServer(
+  buffer: Buffer,
+  ext: string,
+  cacheKey: string
+): Promise<{ ok: true; pdfBuffer: Buffer } | { ok: false; reason: 'soffice_unavailable' | 'conversion_failed' }> {
+  const sofficePath = await detectSofficeBinaryServer();
+  if (!sofficePath) {
+    return { ok: false, reason: 'soffice_unavailable' };
+  }
+
+  const existingJob = inFlightPdfConversions.get(cacheKey);
+  if (existingJob) return existingJob;
+
+  const jobPromise = (async (): Promise<{ ok: true; pdfBuffer: Buffer } | { ok: false; reason: 'soffice_unavailable' | 'conversion_failed' }> => {
+    const jobId = crypto.randomUUID();
+    const workDir = path.join('/tmp', `doc_preview_${jobId}`);
+    const profileDir = path.join('/tmp', `lo_profile_${jobId}`);
+    try {
+      fs.mkdirSync(workDir, { recursive: true });
+      fs.mkdirSync(profileDir, { recursive: true });
+      const safeExt = (ext || 'bin').replace(/[^a-z0-9]/gi, '') || 'bin';
+      const inputPath = path.join(workDir, `document.${safeExt}`);
+      fs.writeFileSync(inputPath, buffer);
+
+      const isSpreadsheet = SPREADSHEET_EXTS.has(safeExt);
+      const convertTarget = isSpreadsheet
+        ? 'pdf:calc_pdf_Export:{"SinglePageSheets":{"type":"boolean","value":"true"}}'
+        : 'pdf';
+
+      const args = [
+        '--headless',
+        '--norestore',
+        '--nolockcheck',
+        '--nodefault',
+        `-env:UserInstallation=file://${profileDir}`,
+        '--convert-to',
+        convertTarget,
+        '--outdir',
+        workDir,
+        inputPath
+      ];
+
+      await execFileAsync(sofficePath, args, {
+        timeout: 60000,
+        maxBuffer: 20 * 1024 * 1024,
+        env: { ...process.env, HOME: profileDir }
+      });
+
+      const outPdfPath = path.join(workDir, 'document.pdf');
+      if (!fs.existsSync(outPdfPath)) {
+        const filesInDir = fs.readdirSync(workDir).filter((f) => f.toLowerCase().endsWith('.pdf'));
+        if (filesInDir.length === 0) {
+          return { ok: false, reason: 'conversion_failed' };
+        }
+        const pdfBuffer = fs.readFileSync(path.join(workDir, filesInDir[0]));
+        return pdfBuffer.length > 0 ? { ok: true, pdfBuffer } : { ok: false, reason: 'conversion_failed' };
+      }
+
+      const pdfBuffer = fs.readFileSync(outPdfPath);
+      return pdfBuffer.length > 0 ? { ok: true, pdfBuffer } : { ok: false, reason: 'conversion_failed' };
+    } catch (err: any) {
+      console.warn('[LibreOffice Preview] Falló conversión segura a PDF (usando fallback):', err?.message || err);
+      return { ok: false, reason: 'conversion_failed' };
+    } finally {
+      try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
+      try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {}
+    }
+  })();
+
+  inFlightPdfConversions.set(cacheKey, jobPromise);
+  try {
+    return await jobPromise;
+  } finally {
+    if (inFlightPdfConversions.get(cacheKey) === jobPromise) {
+      inFlightPdfConversions.delete(cacheKey);
+    }
+  }
+}
+
+app.get("/api/files/:id", async (req, res) => {
+  const resolved = await resolveStoredDocumentBinary(req.params.id);
+  if (!resolved.ok || !resolved.buffer) {
+    return res.status(resolved.status).json({ error: resolved.error || "Archivo no encontrado en el servidor", code: "FILE_NOT_FOUND" });
+  }
+  const wantsDownload = req.query.download === '1' || req.query.download === 'true';
+  return streamBinaryResponse(req, res, resolved, wantsDownload ? 'attachment' : 'inline');
+});
+
 app.get("/api/files/:id/view", async (req, res) => {
   const resolved = await resolveStoredDocumentBinary(req.params.id);
   if (!resolved.ok || !resolved.buffer) {
@@ -7031,6 +7309,138 @@ app.get("/api/files/:id/content", async (req, res) => {
   }
   const wantsDownload = req.query.download === '1' || req.query.download === 'true';
   return streamBinaryResponse(req, res, resolved, wantsDownload ? 'attachment' : 'inline');
+});
+
+app.get("/api/files/:id/preview-meta", async (req, res) => {
+  const resolved = await resolveStoredDocumentBinary(req.params.id);
+  if (!resolved.ok || !resolved.buffer) {
+    return res.status(resolved.status).json({ ok: false, error: resolved.error || "Archivo no encontrado en el servidor", code: "FILE_NOT_FOUND" });
+  }
+  const ext = String(resolved.ext || '').toLowerCase();
+  const isPdf = ext === 'pdf' || String(resolved.rawMime || '').includes('pdf');
+  const isSpreadsheet = SPREADSHEET_EXTS.has(ext);
+  const isWord = WORD_EXTS.has(ext);
+  const sofficePath = await detectSofficeBinaryServer();
+  const libreofficeAvailable = Boolean(sofficePath);
+  const sheetNames = isSpreadsheet ? await extractSpreadsheetSheetNamesServer(resolved.buffer, ext) : [];
+  const hasCachedPdf = isPdf || Boolean(resolved.previewPdf && resolved.previewPdf.length > 0);
+  return res.json({
+    ok: true,
+    id: req.params.id,
+    fileName: resolved.fileName,
+    ext,
+    checksum: resolved.checksum,
+    isPdf,
+    isSpreadsheet,
+    isWord,
+    libreofficeAvailable,
+    hasCachedPdf,
+    sheetNames
+  });
+});
+
+app.get("/api/files/:id/preview", async (req, res) => {
+  const resolved = await resolveStoredDocumentBinary(req.params.id);
+  if (!resolved.ok || !resolved.buffer) {
+    return res.status(resolved.status).json({ ok: false, error: resolved.error || "Archivo no encontrado en el servidor", code: "FILE_NOT_FOUND" });
+  }
+
+  const ext = String(resolved.ext || '').toLowerCase();
+  const isPdf = ext === 'pdf' || String(resolved.rawMime || '').includes('pdf');
+  const isOfficeDoc = SPREADSHEET_EXTS.has(ext) || WORD_EXTS.has(ext);
+  const checksum = resolved.checksum || crypto.createHash('sha256').update(resolved.buffer).digest('hex');
+
+  if (isPdf) {
+    return streamBinaryResponse(req, res, { ...resolved, rawMime: 'application/pdf' }, 'inline');
+  }
+
+  if (!isOfficeDoc) {
+    return streamBinaryResponse(req, res, resolved, 'inline');
+  }
+
+  const forceFresh = req.query.force === '1' || req.query.nocache !== undefined;
+  const pdfFileName = `${String(resolved.fileName || 'documento').replace(/\.[^.]+$/, '')}.pdf`;
+
+  if (!forceFresh) {
+    if (resolved.previewPdf && resolved.previewPdf.length > 0) {
+      return streamBinaryResponse(
+        req,
+        res,
+        {
+          buffer: resolved.previewPdf,
+          fileName: pdfFileName,
+          rawMime: 'application/pdf',
+          ext: 'pdf',
+          checksum: `${checksum}-pdf`
+        },
+        'inline'
+      );
+    }
+    const memCached = documentPdfMemoryCache.get(req.params.id) || (resolved.storedFileId ? documentPdfMemoryCache.get(resolved.storedFileId) : undefined);
+    if (memCached && memCached.hash === checksum && memCached.pdfBuffer.length > 0) {
+      return streamBinaryResponse(
+        req,
+        res,
+        {
+          buffer: memCached.pdfBuffer,
+          fileName: pdfFileName,
+          rawMime: 'application/pdf',
+          ext: 'pdf',
+          checksum: `${checksum}-pdf`
+        },
+        'inline'
+      );
+    }
+  }
+
+  const conversion = await convertOfficeBufferToPdfServer(
+    resolved.buffer,
+    ext,
+    `${req.params.id}:${checksum}`
+  );
+
+  if (!conversion.ok) {
+    const sheetNames = SPREADSHEET_EXTS.has(ext)
+      ? await extractSpreadsheetSheetNamesServer(resolved.buffer, ext)
+      : [];
+    return res.status(200).json({
+      ok: conversion.reason === 'soffice_unavailable',
+      mode: 'fallback',
+      reason: conversion.reason,
+      libreofficeAvailable: false,
+      fileName: resolved.fileName,
+      ext,
+      sheetNames
+    });
+  }
+
+  if (documentPdfMemoryCache.size >= DOCUMENT_PDF_CACHE_MAX) {
+    const oldestKey = documentPdfMemoryCache.keys().next().value;
+    if (oldestKey) documentPdfMemoryCache.delete(oldestKey);
+  }
+  documentPdfMemoryCache.set(req.params.id, { pdfBuffer: conversion.pdfBuffer, hash: checksum });
+  if (resolved.storedFileId) {
+    documentPdfMemoryCache.set(resolved.storedFileId, { pdfBuffer: conversion.pdfBuffer, hash: checksum });
+    if (pgPool) {
+      void pgPool.query(
+        `UPDATE stored_files SET preview_pdf = $2, preview_hash = $3 WHERE id = $1`,
+        [resolved.storedFileId, conversion.pdfBuffer, checksum]
+      ).catch(() => {});
+    }
+  }
+
+  return streamBinaryResponse(
+    req,
+    res,
+    {
+      buffer: conversion.pdfBuffer,
+      fileName: pdfFileName,
+      rawMime: 'application/pdf',
+      ext: 'pdf',
+      checksum: `${checksum}-pdf`
+    },
+    'inline'
+  );
 });
 
 function extractIncomingBinaryServer(req: express.Request): {
@@ -8117,19 +8527,37 @@ function getBogotaNowFullServer(): { date: string; time: string; shift: 'manana'
 app.get("/api/bitacora", async (_req, res) => {
   const store = getCachedData();
   const deletedSet = await getAuthoritativeDeletedIdsSet();
+  const normalizeEntryPhotos = async (entry: any) => {
+    if (!entry || typeof entry !== 'object') return entry;
+    const rawList = mergeUniquePhotosServer(entry.photos, entry.photoUrl);
+    const hasInlineBase64 = rawList.some((p: string) => p.startsWith('data:image/'));
+    if (!hasInlineBase64) return entry;
+    const cleanPhotos = await persistInlinePhotoListToStoredFilesServer(`bit-${entry.id}`, rawList);
+    const nextEntry = {
+      ...entry,
+      photos: cleanPhotos,
+      ...(cleanPhotos.length > 0 ? { photoUrl: cleanPhotos[cleanPhotos.length - 1] } : {})
+    };
+    if (pgPool) {
+      void pgUpsert('bitacora_tecnica', nextEntry.id, nextEntry, false).catch(() => {});
+    }
+    return nextEntry;
+  };
   if (pgPool) {
     try {
       const q = await pgPool.query('SELECT id, data FROM bitacora_tecnica ORDER BY updated_at DESC');
-      const pgBitacora = (q.rows || [])
+      const rawBitacora = (q.rows || [])
         .map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null)
         .filter((b: any) => b && b.id && !deletedSet.has(b.id));
+      const pgBitacora = await Promise.all(rawBitacora.map(normalizeEntryPhotos));
       store.bitacora = pgBitacora;
       return res.json(pgBitacora);
     } catch (e) {
       console.warn("[PostgreSQL] Notice loading bitacora_tecnica from DB:", (e as any)?.message || e);
     }
   }
-  res.json((store.bitacora || []).filter((b: any) => b && b.id && !deletedSet.has(b.id)));
+  const cleanFallback = await Promise.all((store.bitacora || []).filter((b: any) => b && b.id && !deletedSet.has(b.id)).map(normalizeEntryPhotos));
+  res.json(cleanFallback);
 });
 
 app.post("/api/bitacora", async (req, res) => {

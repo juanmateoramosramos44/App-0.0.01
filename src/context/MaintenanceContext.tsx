@@ -3863,6 +3863,105 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     []
   );
 
+  const restorePendingIdbPhotosIntoRound = useCallback(async (round: DailyRound): Promise<DailyRound> => {
+    if (!round || !round.id) return round;
+    try {
+      const pending = await getPendingPhotosForRound(round.id);
+      if (!Array.isArray(pending) || pending.length === 0) return round;
+
+      const removedKeys = removedRoundPhotoKeysRef.current.get(round.id);
+      let nextRound: DailyRound = round;
+      let mutated = false;
+
+      const appendMissingPhotoToHolder = (
+        holder: any,
+        listKey: string,
+        singleKey: string,
+        cidMapKey: string,
+        photoUrl: string,
+        cid: string
+      ) => {
+        const curList = Array.isArray(holder?.[listKey]) ? holder[listKey] : [];
+        const curSingle = holder?.[singleKey];
+        const curCids = (holder?.[cidMapKey] && typeof holder[cidMapKey] === 'object') ? holder[cidMapKey] : {};
+        const alreadyHas =
+          curList.some((u: any) => u === photoUrl || extractIdbPhotoId(u) === cid) ||
+          curSingle === photoUrl ||
+          extractIdbPhotoId(curSingle) === cid ||
+          Object.values(curCids).includes(cid);
+        if (alreadyHas) return holder;
+
+        mutated = true;
+        const merged = mergePhotosWithClientIds(
+          [
+            { photos: [...curList, ...(curSingle ? [curSingle] : [])], photoClientIds: curCids },
+            { photos: [photoUrl], photoClientIds: { [photoUrl]: cid } }
+          ],
+          removedKeys
+        );
+        return {
+          ...(holder || {}),
+          [listKey]: merged.photos.length > 0 ? merged.photos : undefined,
+          [singleKey]: merged.photos[merged.photos.length - 1] || undefined,
+          [cidMapKey]: merged.photoClientIds
+        };
+      };
+
+      for (const rec of pending) {
+        if (!rec || !rec.client_photo_id) continue;
+        const cid = rec.client_photo_id;
+        const refUrl = rec.remote_url || makeIdbPhotoRef(cid);
+        if (removedKeys && (removedKeys.has(cid) || removedKeys.has(refUrl) || removedKeys.has(makeIdbPhotoRef(cid)))) {
+          continue;
+        }
+        const st = String(rec.source_type || 'checkpoint');
+
+        if ((st === 'checkpoint' || st === 'checkpoint_field' || st === 'field') && rec.point_id && Array.isArray(nextRound.checkpoints)) {
+          const updatedChks = nextRound.checkpoints.map((chk) => {
+            if (!chk || chk.id !== rec.point_id) return chk;
+            if ((st === 'checkpoint_field' || st === 'field') && rec.field_index !== undefined && rec.field_index !== null && Array.isArray(chk.measurementFields)) {
+              const fIdx = Number(rec.field_index);
+              const nextFields = chk.measurementFields.map((mf, idx) =>
+                idx === fIdx ? appendMissingPhotoToHolder(mf, 'photos', 'photoUrl', 'photoClientIds', refUrl, cid) : mf
+              );
+              return { ...chk, measurementFields: nextFields };
+            }
+            return appendMissingPhotoToHolder(chk, 'photos', 'photoUrl', 'photoClientIds', refUrl, cid);
+          });
+          nextRound = { ...nextRound, checkpoints: updatedChks };
+        } else if (st === 'meter_water' || st === 'generalWater') {
+          nextRound = {
+            ...nextRound,
+            meterReadings: appendMissingPhotoToHolder(nextRound.meterReadings || {}, 'waterMeterPhotos', 'waterMeterPhotoUrl', 'waterPhotoClientIds', refUrl, cid)
+          };
+        } else if (st === 'meter_electric' || st === 'generalElectric') {
+          nextRound = {
+            ...nextRound,
+            meterReadings: appendMissingPhotoToHolder(nextRound.meterReadings || {}, 'electricMeterPhotos', 'electricMeterPhotoUrl', 'electricPhotoClientIds', refUrl, cid)
+          };
+        } else if (st === 'meter_gas' || st === 'generalGas') {
+          nextRound = {
+            ...nextRound,
+            meterReadings: appendMissingPhotoToHolder(nextRound.meterReadings || {}, 'gasMeterPhotos', 'gasMeterPhotoUrl', 'gasPhotoClientIds', refUrl, cid)
+          };
+        } else if ((st === 'meter_custom' || st === 'customMeter') && rec.point_id) {
+          const cmKey = rec.point_id.replace(/^custom:/, '');
+          const mr = { ...(nextRound.meterReadings || {}) };
+          const customMeters = { ...(mr.customMeters || {}) };
+          if (customMeters[cmKey]) {
+            customMeters[cmKey] = appendMissingPhotoToHolder(customMeters[cmKey], 'photos', 'photoUrl', 'photoClientIds', refUrl, cid);
+            mr.customMeters = customMeters;
+            nextRound = { ...nextRound, meterReadings: mr };
+          }
+        }
+      }
+
+      return mutated ? nextRound : round;
+    } catch {
+      return round;
+    }
+  }, []);
+
   const photoUploadInFlightRef = useRef<Set<string>>(new Set());
   const syncPendingRoundPhotos = useCallback(async (targetRoundId?: string) => {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -3927,7 +4026,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
               }
               const payload = await res.json().catch(() => null);
               const remoteUrl = payload?.photoUrl || payload?.url;
-              if (payload?.success && typeof remoteUrl === 'string' && remoteUrl.length > 0) {
+              if ((payload?.success || payload?.ok || payload?.saved) && typeof remoteUrl === 'string' && remoteUrl.length > 0) {
                 await markPendingPhotoStatus(photo.client_photo_id, 'synced', remoteUrl);
 
                 if (activeRoundRef.current && activeRoundRef.current.id === photo.round_id) {
@@ -6845,6 +6944,15 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
     const onVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
+        if (activeRoundRef.current) {
+          const currentTarget = activeRoundRef.current;
+          void restorePendingIdbPhotosIntoRound(currentTarget).then((restored) => {
+            if (restored !== currentTarget && activeRoundRef.current?.id === restored.id) {
+              activeRoundRef.current = restored;
+              setActiveRound(restored);
+            }
+          });
+        }
         performBackgroundSync();
         flushPendingOfflineRounds();
         void syncPendingRoundPhotos();
@@ -6953,8 +7061,16 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
               localStorage.removeItem('active_round_draft_backup');
               idbRemove(STORAGE_KEYS.ACTIVE_ROUND).catch(() => {});
             }
-          } else if (payload && payload.type === 'round_photo_synced' && payload.roundId && payload.clientPhotoId && payload.photoUrl) {
-            const { roundId: pRoundId, clientPhotoId: pCid, photoUrl: pRemoteUrl } = payload;
+          } else if (
+            payload &&
+            payload.type === 'round_photo_synced' &&
+            payload.roundId &&
+            (payload.clientPhotoId || payload.client_photo_id) &&
+            (payload.photoUrl || payload.url)
+          ) {
+            const pRoundId = payload.roundId;
+            const pCid = payload.clientPhotoId || payload.client_photo_id;
+            const pRemoteUrl = payload.photoUrl || payload.url;
             if (activeRoundRef.current && activeRoundRef.current.id === pRoundId) {
               const patchedActive = replaceIdbPhotoInRoundObject(activeRoundRef.current, pCid, pRemoteUrl);
               if (patchedActive !== activeRoundRef.current) {
@@ -11767,10 +11883,15 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     allowPartial: boolean = false,
     onProgress?: (stage: string) => void
   ): Promise<DailyRound | undefined> => {
-    const currentActive = activeRoundRef.current || activeRound;
-    if (!currentActive) return undefined;
-    if (completingAtomicRoundIdsRef.current.has(currentActive.id)) {
+    const rawActive = activeRoundRef.current || activeRound;
+    if (!rawActive) return undefined;
+    if (completingAtomicRoundIdsRef.current.has(rawActive.id)) {
       return undefined;
+    }
+    const currentActive = await restorePendingIdbPhotosIntoRound(rawActive);
+    if (currentActive !== rawActive && activeRoundRef.current?.id === currentActive.id) {
+      activeRoundRef.current = currentActive;
+      setActiveRound(currentActive);
     }
     flushActiveRoundStorageNow(currentActive);
 
@@ -12003,11 +12124,15 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       roundsChannel.current?.postMessage({ type: 'round_completed', round: optimisticCompleted });
     } catch (e) {}
 
-    // 3. BACKGROUND SYNC WORKER: Compresión equilibrada (1280px, q=0.75, max 260KB) + envío atómico con idempotencia estricta
+    // 3. BACKGROUND SYNC WORKER: Compresión equilibrada (1280px, q=0.78, max 300KB) + subida de fotos pendientes + envío atómico con idempotencia estricta
     void (async () => {
       beginDbSave();
       try {
-        const compressedRound = await compressRoundPhotos(optimisticCompleted, {
+        await syncPendingRoundPhotos(optimisticCompleted.id).catch(() => {});
+        const roundAfterPhotoSync = (roundsRef.current || []).find((r) => r && r.id === optimisticCompleted.id) || optimisticCompleted;
+        const baseRoundForAtomic = mergeRoundLists([roundAfterPhotoSync], [optimisticCompleted], getDeletedRoundIds())[0] || optimisticCompleted;
+
+        const compressedRound = await compressRoundPhotos(baseRoundForAtomic, {
           maxDimension: DEFAULT_CAPTURE_MAX_DIM,
           quality: DEFAULT_CAPTURE_QUALITY,
           maxBytes: DEFAULT_MAX_PHOTO_BYTES

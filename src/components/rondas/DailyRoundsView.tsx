@@ -205,6 +205,7 @@ const ResolvedPhotoLightboxContent: React.FC<{
           <img
             src={resolvedThumbSrc}
             alt={title || 'Foto de evidencia'}
+            decoding="async"
             className="max-h-[68vh] w-auto max-w-full object-contain rounded-xl shadow-xl border border-slate-800 blur-[1px] opacity-95"
           />
         )}
@@ -213,6 +214,7 @@ const ResolvedPhotoLightboxContent: React.FC<{
           <img
             src={resolvedFullSrc}
             alt={title || 'Foto de evidencia'}
+            decoding="async"
             onLoad={() => setFullLoaded(true)}
             className={`max-h-[68vh] w-auto max-w-full object-contain rounded-xl shadow-xl border border-slate-800 transition-opacity duration-200 ${
               fullLoaded ? 'opacity-100' : 'opacity-0 absolute inset-0 m-auto'
@@ -288,6 +290,186 @@ const STANDARD_MEASUREMENT_UNITS = [
   { value: 'Unidades', label: 'Unidades (Conteo / Cantidad)', color: 'slate' },
   { value: 'CUSTOM', label: '✏️ Otra Unidad Personalizada...', color: 'slate' },
 ];
+
+interface RoundHistoryRowProps {
+  rnd: DailyRound;
+  keyReadings: string;
+  totalPhotos: number;
+  truly100: boolean;
+  isAdmin: boolean;
+  strictCanDelete: boolean;
+  onResume: (rnd: DailyRound) => void;
+  onOpenDetail: (rnd: DailyRound, initialTab: 'todos' | 'fotos') => void;
+  onOpenShare: (rnd: DailyRound) => void;
+  onDownloadPdf: (rnd: DailyRound) => void;
+  onDelete: (rnd: DailyRound) => void;
+}
+
+const RoundHistoryRow = React.memo<RoundHistoryRowProps>(({
+  rnd,
+  keyReadings,
+  totalPhotos,
+  truly100,
+  isAdmin,
+  strictCanDelete,
+  onResume,
+  onOpenDetail,
+  onOpenShare,
+  onDownloadPdf,
+  onDelete,
+}) => {
+  const anomalyCount = (rnd.anomalies || []).length;
+  return (
+    <tr className="hover:bg-blue-50/50 border-b border-slate-200">
+      <td className="py-3.5 px-4 font-mono">
+        <div className="flex flex-col">
+          <span className="font-bold text-slate-900 text-xs flex items-center gap-1.5">
+            <Calendar className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+            <span>{rnd.date}</span>
+          </span>
+          <span className="text-slate-600 font-semibold text-[11px] flex items-center gap-1.5 mt-0.5">
+            <Clock className="w-3 h-3 text-slate-500 shrink-0" />
+            <span>Horario: {rnd.time || '00:00'} hs</span>
+          </span>
+        </div>
+      </td>
+      <td className="py-3.5 px-4">
+        <span className={`px-2.5 py-1 rounded-md text-[10px] font-extrabold uppercase border ${
+          rnd.shift === 'manana' ? 'bg-amber-100 text-amber-900 border-amber-300' :
+          rnd.shift === 'tarde' ? 'bg-blue-100 text-blue-900 border-blue-300' :
+          'bg-purple-100 text-purple-900 border-purple-300'
+        }`}>
+          {formatShiftName(rnd.shift, true)}
+        </span>
+      </td>
+      <td className="py-3.5 px-4 font-bold text-slate-900">
+        {rnd.technicianName}
+      </td>
+      <td className="py-3.5 px-4 text-[11px] text-slate-600 font-medium">
+        <div>
+          <span className="font-bold text-slate-800">{keyReadings}</span>
+          {totalPhotos > 0 && (
+            <div className="mt-1">
+              <button
+                type="button"
+                onClick={() => onOpenDetail(rnd, 'fotos')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 font-extrabold text-[10px] cursor-pointer"
+                title={`Ver las ${totalPhotos} fotografías registradas en esta ronda`}
+              >
+                <Camera className="w-3 h-3 text-emerald-600" />
+                <span>{totalPhotos} foto{totalPhotos > 1 ? 's' : ''} ✓</span>
+              </button>
+            </div>
+          )}
+        </div>
+      </td>
+      <td className="py-3.5 px-4">
+        {anomalyCount > 0 ? (
+          <span className="inline-flex items-center text-rose-700 bg-rose-50 px-2 py-0.5 rounded border border-rose-200 font-bold text-[11px]">
+            <AlertTriangle className="w-3.5 h-3.5 mr-1 text-rose-600" />
+            {anomalyCount} novedad(es)
+          </span>
+        ) : (
+          <span className="text-emerald-700 font-bold text-[11px] bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">✓ Sin novedades</span>
+        )}
+      </td>
+      <td className="py-3.5 px-4">
+        {rnd.isReopened || rnd.status === 'reabierta' ? (
+          <span className="inline-flex items-center text-amber-900 font-extrabold bg-amber-100 px-2.5 py-0.5 rounded-md border border-amber-300 text-[10px]">
+            <RefreshCw className="w-3 h-3 mr-1 text-amber-700" />
+            Reabierta ({rnd.compliancePercentage ?? 0}%)
+          </span>
+        ) : rnd.status === 'en_progreso' ? (
+          <span className="inline-flex items-center text-blue-900 font-extrabold bg-blue-100 px-2.5 py-0.5 rounded-md border border-blue-300 text-[10px]">
+            <Clock className="w-3 h-3 mr-1 text-blue-700" />
+            En Progreso ({rnd.compliancePercentage ?? 0}%)
+          </span>
+        ) : rnd.status === 'pendiente' ? (
+          <span className="inline-flex items-center text-slate-800 font-extrabold bg-slate-100 px-2.5 py-0.5 rounded-md border border-slate-300 text-[10px]">
+            <Clock className="w-3 h-3 mr-1 text-slate-600" />
+            Pendiente
+          </span>
+        ) : rnd.status === 'incompleta' ? (
+          <span className="inline-flex items-center text-rose-900 font-extrabold bg-rose-100 px-2.5 py-0.5 rounded-md border border-rose-300 text-[10px]">
+            <AlertTriangle className="w-3 h-3 mr-1 text-rose-700" />
+            Incompleta ({rnd.compliancePercentage ?? 0}%)
+          </span>
+        ) : truly100 ? (
+          <span className="inline-flex items-center text-emerald-800 font-extrabold bg-emerald-100 px-2.5 py-0.5 rounded-md border border-emerald-300 text-[10px]">
+            <CheckCircle2 className="w-3.5 h-3.5 mr-1 text-emerald-700" />
+            100% OK
+          </span>
+        ) : (
+          <span className="inline-flex items-center text-amber-900 font-extrabold bg-amber-100 px-2.5 py-0.5 rounded-md border border-amber-300 text-[10px]">
+            <CheckCircle2 className="w-3 h-3 mr-1 text-amber-700" />
+            Registrada ({rnd.compliancePercentage ?? 100}%)
+          </span>
+        )}
+      </td>
+      <td className="py-3.5 px-4 text-right space-x-1.5 whitespace-nowrap">
+        <button
+          onClick={() => onResume(rnd)}
+          className={`p-1.5 rounded-lg inline-flex items-center cursor-pointer ${
+            rnd.status === 'en_progreso'
+              ? 'text-emerald-700 hover:text-emerald-900 hover:bg-emerald-100 border border-emerald-300'
+              : 'text-amber-700 hover:text-amber-900 hover:bg-amber-100 border border-amber-300'
+          }`}
+          title={rnd.status === 'en_progreso' ? "Continuar llenando esta ronda" : "Reanudar ronda para completar o corregir puntos"}
+        >
+          <Play className="w-4 h-4" />
+        </button>
+
+        <button
+          onClick={() => onOpenDetail(rnd, 'todos')}
+          className="p-1.5 text-slate-600 hover:text-blue-700 hover:bg-blue-100/70 border border-slate-200 hover:border-blue-300 rounded-lg inline-flex items-center cursor-pointer"
+          title="Ver detalle completo de la ronda"
+        >
+          <Eye className="w-4 h-4" />
+        </button>
+
+        {totalPhotos > 0 && (
+          <button
+            onClick={() => onOpenDetail(rnd, 'fotos')}
+            className="p-1.5 text-emerald-700 hover:text-emerald-950 bg-emerald-50 hover:bg-emerald-100/80 border border-emerald-300 rounded-lg inline-flex items-center cursor-pointer"
+            title={`Ver las ${totalPhotos} fotos cargadas en esta ronda`}
+          >
+            <Camera className="w-4 h-4" />
+          </button>
+        )}
+
+        {isAdmin && rnd.status !== 'en_progreso' && (
+          <button
+            onClick={() => onOpenShare(rnd)}
+            className="p-1.5 text-indigo-700 hover:text-indigo-950 hover:bg-indigo-100/80 border border-indigo-200 hover:border-indigo-300 rounded-lg inline-flex items-center cursor-pointer"
+            title="Ajustes de ronda, descargar PDF y enviar a WhatsApp / Redes (Exclusivo Administrador)"
+          >
+            <Sliders className="w-4 h-4" />
+          </button>
+        )}
+
+        {rnd.status !== 'en_progreso' && (
+          <button
+            onClick={() => onDownloadPdf(rnd)}
+            className="p-1.5 text-rose-600 hover:text-rose-800 hover:bg-rose-100/70 border border-rose-200 hover:border-rose-300 rounded-lg inline-flex items-center cursor-pointer"
+            title="Descargar Reporte PDF Oficial"
+          >
+            <FileDown className="w-4 h-4" />
+          </button>
+        )}
+
+        {strictCanDelete && (
+          <button
+            onClick={() => onDelete(rnd)}
+            className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 border border-slate-200 hover:border-rose-200 rounded-lg inline-flex items-center cursor-pointer"
+            title="Eliminar ronda (Solo Administrador)"
+          >
+            <Trash2 className="w-4 h-4" />
+          </button>
+        )}
+      </td>
+    </tr>
+  );
+});
 
 export const DailyRoundsView: React.FC = () => {
   const { 
@@ -714,8 +896,13 @@ export const DailyRoundsView: React.FC = () => {
   // Filter state for rounds history
   const [searchTerm, setSearchTerm] = useState('');
   const [filterShift, setFilterShift] = useState<string>('todos');
+  const [visibleRoundsLimit, setVisibleRoundsLimit] = useState<number>(20);
   const [selectedRoundDetail, setSelectedRoundDetail] = useState<DailyRound | null>(null);
   const [modalFilterTab, setModalFilterTab] = useState<'todos' | 'cargados' | 'pendientes' | 'novedades' | 'fotos'>('todos');
+
+  useEffect(() => {
+    setVisibleRoundsLimit(20);
+  }, [searchTerm, filterShift]);
 
   // Derive live real-time version of selected round so any checkpoint updated by a colleague renders live!
   const liveSelectedRoundDetail = selectedRoundDetail 
@@ -885,32 +1072,36 @@ export const DailyRoundsView: React.FC = () => {
     return seen.size;
   }, [cachedRoundPhotoCounts, isInitialSyncDone]);
 
-  const handleOpenRoundDetail = (rnd: DailyRound, initialTab: 'todos' | 'cargados' | 'pendientes' | 'novedades' | 'fotos' = 'todos') => {
+  const handleOpenRoundDetail = useCallback((rnd: DailyRound, initialTab: 'todos' | 'cargados' | 'pendientes' | 'novedades' | 'fotos' = 'todos') => {
     setSelectedRoundDetail(rnd);
     setModalFilterTab(initialTab);
     if (rnd.photosDeferred && (rnd.photoCount ?? 1) > 0) {
       void ensureRoundFullLoaded(rnd.id);
     }
-  };
+  }, [ensureRoundFullLoaded]);
 
-  const handleOpenRoundShare = (rnd: DailyRound) => {
+  const handleOpenRoundShare = useCallback((rnd: DailyRound) => {
     setRoundToShare(rnd);
     setIsJustCompletedShare(false);
     if (rnd.photosDeferred && (rnd.photoCount ?? 1) > 0) {
       void ensureRoundFullLoaded(rnd.id);
     }
-  };
+  }, [ensureRoundFullLoaded]);
 
-  const handleDownloadRoundPdfSafe = async (rnd: DailyRound) => {
+  const handleDownloadRoundPdfSafe = useCallback(async (rnd: DailyRound) => {
     let targetRound = rnd;
     if (rnd.photosDeferred && (rnd.photoCount ?? 1) > 0) {
       const hydrated = await ensureRoundFullLoaded(rnd.id);
       if (hydrated) targetRound = hydrated;
     }
     downloadRoundPdf(targetRound, settings?.hotelInfo);
-  };
+  }, [ensureRoundFullLoaded, settings?.hotelInfo]);
 
-  const getRoundDisplayKeyReadings = (rnd: DailyRound): string => {
+  const handleTriggerRoundPdf = useCallback((rnd: DailyRound) => {
+    void handleDownloadRoundPdfSafe(rnd);
+  }, [handleDownloadRoundPdfSafe]);
+
+  const getRoundDisplayKeyReadings = useCallback((rnd: DailyRound): string => {
     if (!rnd) return '72 PSI • 60°C ACS';
 
     // 1. Extraer presión general de la red
@@ -945,7 +1136,7 @@ export const DailyRoundsView: React.FC = () => {
     }
 
     return `${pressure} PSI • ${temp}°C ACS`;
-  };
+  }, []);
 
   const openMeterScanner = useCallback((config: ScannerOpenRequest) => {
     setScannerConfig(config);
@@ -974,7 +1165,18 @@ export const DailyRoundsView: React.FC = () => {
 
     if (activeRound?.id && result.photoBlobs) {
       const pointId = scannerConfig.checkpointId || scannerConfig.customMeterId || scannerConfig.targetType;
-      const sourceType = scannerConfig.targetType;
+      const resolvedSourceType =
+        scannerConfig.targetType === 'field'
+          ? 'checkpoint_field'
+          : scannerConfig.targetType === 'generalWater'
+            ? 'meter_water'
+            : scannerConfig.targetType === 'generalElectric'
+              ? 'meter_electric'
+              : scannerConfig.targetType === 'generalGas'
+                ? 'meter_gas'
+                : scannerConfig.targetType === 'customMeter'
+                  ? 'meter_custom'
+                  : scannerConfig.targetType;
       const fieldIdx = scannerConfig.fieldIndex;
       const entries = Object.entries(result.photoBlobs);
       if (entries.length > 0) {
@@ -986,7 +1188,7 @@ export const DailyRoundsView: React.FC = () => {
               round_id: activeRound.id,
               point_id: pointId,
               ...(fieldIdx !== undefined ? { field_index: fieldIdx } : {}),
-              source_type: sourceType,
+              source_type: resolvedSourceType,
               mime_type: meta.mimeType,
               size_bytes: meta.sizeBytes,
               created_at: new Date().toISOString(),
@@ -2335,161 +2537,39 @@ export const DailyRoundsView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y-2 divide-slate-200 text-slate-700 bg-white">
-                {filteredRounds.map(rnd => (
-                  <tr key={rnd.id} className="hover:bg-blue-50/50 transition-colors border-b border-slate-200">
-                    <td className="py-3.5 px-4 font-mono">
-                      <div className="flex flex-col">
-                        <span className="font-bold text-slate-900 text-xs flex items-center gap-1.5">
-                          <Calendar className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                          <span>{rnd.date}</span>
-                        </span>
-                        <span className="text-slate-600 font-semibold text-[11px] flex items-center gap-1.5 mt-0.5">
-                          <Clock className="w-3 h-3 text-slate-500 shrink-0" />
-                          <span>Horario: {rnd.time || '00:00'} hs</span>
-                        </span>
-                      </div>
-                    </td>
-                    <td className="py-3.5 px-4">
-                      <span className={`px-2.5 py-1 rounded-md text-[10px] font-extrabold uppercase border shadow-2xs ${
-                        rnd.shift === 'manana' ? 'bg-amber-100 text-amber-900 border-amber-300' :
-                        rnd.shift === 'tarde' ? 'bg-blue-100 text-blue-900 border-blue-300' :
-                        'bg-purple-100 text-purple-900 border-purple-300'
-                      }`}>
-                        {formatShiftName(rnd.shift, true)}
-                      </span>
-                    </td>
-                    <td className="py-3.5 px-4 font-bold text-slate-900">
-                      {rnd.technicianName}
-                    </td>
-                    <td className="py-3.5 px-4 text-[11px] text-slate-600 font-medium">
-                      <div>
-                        <span className="font-bold text-slate-800">{getRoundDisplayKeyReadings(rnd)}</span>
-                        {getRoundTotalPhotos(rnd) > 0 && (
-                          <div className="mt-1">
-                            <button
-                              type="button"
-                              onClick={() => handleOpenRoundDetail(rnd, 'fotos')}
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 font-extrabold text-[10px] transition-colors cursor-pointer shadow-2xs"
-                              title={`Ver las ${getRoundTotalPhotos(rnd)} fotografías registradas en esta ronda`}
-                            >
-                              <Camera className="w-3 h-3 text-emerald-600" />
-                              <span>{getRoundTotalPhotos(rnd)} foto{getRoundTotalPhotos(rnd) > 1 ? 's' : ''} ✓</span>
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    </td>
-                    <td className="py-3.5 px-4">
-                      {(rnd.anomalies || []).length > 0 ? (
-                        <span className="inline-flex items-center text-rose-700 bg-rose-50 px-2 py-0.5 rounded border border-rose-200 font-bold text-[11px]">
-                          <AlertTriangle className="w-3.5 h-3.5 mr-1 text-rose-600" />
-                          {(rnd.anomalies || []).length} novedad(es)
-                        </span>
-                      ) : (
-                        <span className="text-emerald-700 font-bold text-[11px] bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">✓ Sin novedades</span>
-                      )}
-                    </td>
-                    <td className="py-3.5 px-4">
-                      {rnd.isReopened || rnd.status === 'reabierta' ? (
-                        <span className="inline-flex items-center text-amber-900 font-extrabold bg-amber-100 px-2.5 py-0.5 rounded-md border border-amber-300 text-[10px] shadow-2xs">
-                          <RefreshCw className="w-3 h-3 mr-1 text-amber-700" />
-                          Reabierta ({rnd.compliancePercentage ?? 0}%)
-                        </span>
-                      ) : rnd.status === 'en_progreso' ? (
-                        <span className="inline-flex items-center text-blue-900 font-extrabold bg-blue-100 px-2.5 py-0.5 rounded-md border border-blue-300 text-[10px] shadow-2xs">
-                          <Clock className="w-3 h-3 mr-1 text-blue-700" />
-                          En Progreso ({rnd.compliancePercentage ?? 0}%)
-                        </span>
-                      ) : rnd.status === 'pendiente' ? (
-                        <span className="inline-flex items-center text-slate-800 font-extrabold bg-slate-100 px-2.5 py-0.5 rounded-md border border-slate-300 text-[10px] shadow-2xs">
-                          <Clock className="w-3 h-3 mr-1 text-slate-600" />
-                          Pendiente
-                        </span>
-                      ) : rnd.status === 'incompleta' ? (
-                        <span className="inline-flex items-center text-rose-900 font-extrabold bg-rose-100 px-2.5 py-0.5 rounded-md border border-rose-300 text-[10px] shadow-2xs">
-                          <AlertTriangle className="w-3 h-3 mr-1 text-rose-700" />
-                          Incompleta ({rnd.compliancePercentage ?? 0}%)
-                        </span>
-                      ) : isRoundTruly100(rnd) ? (
-                        <span className="inline-flex items-center text-emerald-800 font-extrabold bg-emerald-100 px-2.5 py-0.5 rounded-md border border-emerald-300 text-[10px] shadow-2xs">
-                          <CheckCircle2 className="w-3.5 h-3.5 mr-1 text-emerald-700" />
-                          100% OK
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center text-amber-900 font-extrabold bg-amber-100 px-2.5 py-0.5 rounded-md border border-amber-300 text-[10px] shadow-2xs">
-                          <CheckCircle2 className="w-3 h-3 mr-1 text-amber-700" />
-                          Registrada ({rnd.compliancePercentage ?? 100}%)
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-3.5 px-4 text-right space-x-1.5 whitespace-nowrap">
-                      <button
-                        onClick={() => {
-                          resumeRound(rnd);
-                        }}
-                        className={`p-1.5 rounded-lg transition-colors inline-flex items-center cursor-pointer shadow-2xs ${
-                          rnd.status === 'en_progreso'
-                            ? 'text-emerald-700 hover:text-emerald-900 hover:bg-emerald-100 border border-emerald-300'
-                            : 'text-amber-700 hover:text-amber-900 hover:bg-amber-100 border border-amber-300'
-                        }`}
-                        title={rnd.status === 'en_progreso' ? "Continuar llenando esta ronda" : "Reanudar ronda para completar o corregir puntos"}
-                      >
-                        <Play className="w-4 h-4" />
-                      </button>
-
-                      <button
-                        onClick={() => handleOpenRoundDetail(rnd, 'todos')}
-                        className="p-1.5 text-slate-600 hover:text-blue-700 hover:bg-blue-100/70 border border-slate-200 hover:border-blue-300 rounded-lg transition-colors inline-flex items-center cursor-pointer"
-                        title="Ver detalle completo de la ronda"
-                      >
-                        <Eye className="w-4 h-4" />
-                      </button>
-
-                      {getRoundTotalPhotos(rnd) > 0 && (
-                        <button
-                          onClick={() => handleOpenRoundDetail(rnd, 'fotos')}
-                          className="p-1.5 text-emerald-700 hover:text-emerald-950 bg-emerald-50 hover:bg-emerald-100/80 border border-emerald-300 rounded-lg transition-colors inline-flex items-center cursor-pointer shadow-2xs"
-                          title={`Ver las ${getRoundTotalPhotos(rnd)} fotos cargadas en esta ronda`}
-                        >
-                          <Camera className="w-4 h-4" />
-                        </button>
-                      )}
-                      
-                      {/* Ajustes y opciones de compartir (Exclusivo para Administrador) */}
-                      {isAdmin && rnd.status !== 'en_progreso' && (
-                        <button
-                          onClick={() => handleOpenRoundShare(rnd)}
-                          className="p-1.5 text-indigo-700 hover:text-indigo-950 hover:bg-indigo-100/80 border border-indigo-200 hover:border-indigo-300 rounded-lg transition-colors inline-flex items-center cursor-pointer shadow-2xs"
-                          title="Ajustes de ronda, descargar PDF y enviar a WhatsApp / Redes (Exclusivo Administrador)"
-                        >
-                          <Sliders className="w-4 h-4" />
-                        </button>
-                      )}
-
-                      {rnd.status !== 'en_progreso' && (
-                        <button
-                          onClick={() => { void handleDownloadRoundPdfSafe(rnd); }}
-                          className="p-1.5 text-rose-600 hover:text-rose-800 hover:bg-rose-100/70 border border-rose-200 hover:border-rose-300 rounded-lg transition-colors inline-flex items-center cursor-pointer"
-                          title="Descargar Reporte PDF Oficial"
-                        >
-                          <FileDown className="w-4 h-4" />
-                        </button>
-                      )}
-
-                      {strictCanDelete && (
-                        <button
-                          onClick={() => setRoundToDelete(rnd)}
-                          className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 border border-slate-200 hover:border-rose-200 rounded-lg transition-colors inline-flex items-center cursor-pointer"
-                          title="Eliminar ronda (Solo Administrador)"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      )}
-                    </td>
-                  </tr>
+                {filteredRounds.slice(0, visibleRoundsLimit).map(rnd => (
+                  <RoundHistoryRow
+                    key={rnd.id}
+                    rnd={rnd}
+                    keyReadings={getRoundDisplayKeyReadings(rnd)}
+                    totalPhotos={getRoundTotalPhotos(rnd)}
+                    truly100={isRoundTruly100(rnd)}
+                    isAdmin={isAdmin}
+                    strictCanDelete={strictCanDelete}
+                    onResume={resumeRound}
+                    onOpenDetail={handleOpenRoundDetail}
+                    onOpenShare={handleOpenRoundShare}
+                    onDownloadPdf={handleTriggerRoundPdf}
+                    onDelete={setRoundToDelete}
+                  />
                 ))}
               </tbody>
             </table>
+            {filteredRounds.length > visibleRoundsLimit && (
+              <div className="mt-4 pt-3 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-2 px-2">
+                <span className="text-[11px] font-semibold text-slate-500">
+                  Mostrando {Math.min(visibleRoundsLimit, filteredRounds.length)} de {filteredRounds.length} rondas registradas
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setVisibleRoundsLimit(prev => prev + 20)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
+                >
+                  <ChevronsDown className="w-4 h-4" />
+                  <span>Cargar más ({Math.min(20, filteredRounds.length - visibleRoundsLimit)} más)</span>
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
