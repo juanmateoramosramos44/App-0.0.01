@@ -10,15 +10,32 @@ import { promisify } from "util";
 import sharp from "sharp";
 import ExcelJS from "exceljs";
 import * as XLSX from "xlsx";
-import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import webpush from "web-push";
 import pg from "pg";
 const { Pool } = pg;
-import { HISTORICAL_ROUNDS } from "./src/data/historicalRounds.ts";
 
 const execFileAsync = promisify(execFile);
 const CANONICAL_HISTORICAL_ROUND_IDS = new Set<string>();
+
+let cachedHistoricalRounds: any[] | null = null;
+let historicalRoundsLoadingPromise: Promise<any[]> | null = null;
+
+async function ensureHistoricalRoundsLoadedServer(): Promise<any[]> {
+  if (cachedHistoricalRounds !== null) return cachedHistoricalRounds;
+  if (!historicalRoundsLoadingPromise) {
+    historicalRoundsLoadingPromise = import("./src/data/historicalRounds.ts")
+      .then((mod: any) => {
+        cachedHistoricalRounds = Array.isArray(mod?.HISTORICAL_ROUNDS) ? mod.HISTORICAL_ROUNDS : [];
+        return cachedHistoricalRounds;
+      })
+      .catch(() => {
+        cachedHistoricalRounds = [];
+        return cachedHistoricalRounds;
+      });
+  }
+  return historicalRoundsLoadingPromise;
+}
 
 
 
@@ -115,6 +132,29 @@ app.use((req, res, next) => {
       res.setHeader('Pragma', 'no-cache');
       res.setHeader('Expires', '0');
     }
+  }
+  next();
+});
+
+let dbInitCompleted = false;
+let dbInitPromise: Promise<void> | null = null;
+
+app.get('/api/health', (_req, res) => {
+  return res.status(200).json({
+    ok: true,
+    status: 'ok',
+    pgAvailable,
+    dbReady: dbInitCompleted
+  });
+});
+
+// Ensure /api routes wait for initial PostgreSQL schema/cache load without blocking port binding
+app.use('/api', async (req, _res, next) => {
+  if (req.path === '/health') return next();
+  if (dbInitPromise && !dbInitCompleted) {
+    try {
+      await dbInitPromise;
+    } catch {}
   }
   next();
 });
@@ -676,7 +716,7 @@ function sanitizeCheckpointTemplateServer(chk: any) {
 }
 
 function getCanonicalBaselineCheckpointsServer(): any[] {
-  const source = HISTORICAL_ROUNDS?.[0]?.checkpoints;
+  const source = (cachedHistoricalRounds || [])?.[0]?.checkpoints;
   if (!Array.isArray(source)) return [];
   return source.map(sanitizeCheckpointTemplateServer);
 }
@@ -840,7 +880,7 @@ function buildLiteUploadedDocServer(doc: any): any {
   };
 }
 
-function buildInitialSeedData() {
+async function buildInitialSeedData() {
   let seed: any = null;
   try {
     if (fs.existsSync(DATA_FILE)) {
@@ -851,8 +891,9 @@ function buildInitialSeedData() {
     console.warn("Notice reading data.json for initial seed:", e);
   }
   if (!seed || typeof seed !== 'object') {
+    const histRounds = await ensureHistoricalRoundsLoadedServer();
     seed = createEmptyMemoryStore();
-    seed.rounds = (HISTORICAL_ROUNDS || []).map((hr: any) => ({ ...hr, status: 'completada', compliancePercentage: 100 }));
+    seed.rounds = (histRounds || []).map((hr: any) => ({ ...hr, status: 'completada', compliancePercentage: 100 }));
     seed.users = [
       {
         id: 'usr-1789230683226',
@@ -917,8 +958,9 @@ function buildInitialSeedData() {
     ];
   }
   if (!Array.isArray(seed.roundTemplate) || seed.roundTemplate.length === 0) {
-    if (HISTORICAL_ROUNDS && HISTORICAL_ROUNDS[0] && HISTORICAL_ROUNDS[0].checkpoints) {
-      seed.roundTemplate = HISTORICAL_ROUNDS[0].checkpoints.map(sanitizeCheckpointTemplateServer);
+    const histRounds = await ensureHistoricalRoundsLoadedServer();
+    if (histRounds && histRounds[0] && histRounds[0].checkpoints) {
+      seed.roundTemplate = histRounds[0].checkpoints.map(sanitizeCheckpointTemplateServer);
     }
   }
   return seed;
@@ -941,7 +983,7 @@ async function syncMemoryToPostgresIfEmpty(client: any) {
 
     if (totalExistingRecords === 0) {
       console.log('[PostgreSQL] Database is completely empty across all tables and deleted_ids. Seeding initial baseline data...');
-      const seedData = buildInitialSeedData();
+      const seedData = await buildInitialSeedData();
       await seedPostgresFromData(seedData, client);
       await loadPostgresIntoMemory(client);
       console.log('[PostgreSQL] Database baseline initialized without overwriting.');
@@ -1088,6 +1130,9 @@ async function loadPostgresIntoMemory(client: any) {
     if (tplQ.rows.length > 0 && tplQ.rows[0].data) {
       const tplData = tplQ.rows[0].data;
       if (!memoryCache.appData) memoryCache.appData = {};
+      if ((!Array.isArray(tplData.items) || tplData.items.length === 0) && tplData.clearedByUser !== true) {
+        await ensureHistoricalRoundsLoadedServer();
+      }
       const healedItems = mergeBaselineRoundTemplateServer(
         tplData.items,
         tplData.deletedCheckpointIds,
@@ -1804,12 +1849,12 @@ function getCachedData() {
       console.error("Error reading initial data.json:", e);
     }
     if (!memoryCache) {
-      memoryCache = pgPool ? createEmptyMemoryStore() : buildInitialSeedData();
+      memoryCache = createEmptyMemoryStore();
     }
 
     if (!Array.isArray(memoryCache.roundTemplate) || memoryCache.roundTemplate.length === 0) {
-      if (!pgPool && HISTORICAL_ROUNDS && HISTORICAL_ROUNDS[0] && HISTORICAL_ROUNDS[0].checkpoints) {
-        memoryCache.roundTemplate = HISTORICAL_ROUNDS[0].checkpoints.map(sanitizeCheckpointTemplateServer);
+      if (!pgPool && cachedHistoricalRounds && cachedHistoricalRounds[0] && cachedHistoricalRounds[0].checkpoints) {
+        memoryCache.roundTemplate = cachedHistoricalRounds[0].checkpoints.map(sanitizeCheckpointTemplateServer);
       } else if (!Array.isArray(memoryCache.roundTemplate)) {
         memoryCache.roundTemplate = [];
       }
@@ -3083,6 +3128,9 @@ app.get("/api/data", async (req, res) => {
       if (qTemplate?.rows?.[0]?.data) {
         const tplMeta = qTemplate.rows[0].data;
         if (!data.appData) data.appData = {};
+        if ((!Array.isArray(tplMeta.items) || tplMeta.items.length === 0) && tplMeta.clearedByUser !== true) {
+          await ensureHistoricalRoundsLoadedServer();
+        }
         const healedTemplate = mergeBaselineRoundTemplateServer(
           tplMeta.items,
           tplMeta.deletedCheckpointIds,
@@ -3091,6 +3139,9 @@ app.get("/api/data", async (req, res) => {
         data.roundTemplate = healedTemplate;
         data.appData['round_template'] = { ...tplMeta, items: healedTemplate };
       } else {
+        if (!Array.isArray(data.roundTemplate) || data.roundTemplate.length === 0) {
+          await ensureHistoricalRoundsLoadedServer();
+        }
         data.roundTemplate = mergeBaselineRoundTemplateServer(data.roundTemplate);
       }
       if (qScheduleConfig?.rows?.[0]?.data) {
@@ -3145,6 +3196,9 @@ app.get("/api/data", async (req, res) => {
     }
   } else {
     const tplMeta = data.appData?.round_template || {};
+    if ((!Array.isArray(data.roundTemplate) || data.roundTemplate.length === 0) && tplMeta.clearedByUser !== true) {
+      await ensureHistoricalRoundsLoadedServer();
+    }
     data.roundTemplate = mergeBaselineRoundTemplateServer(
       data.roundTemplate,
       tplMeta.deletedCheckpointIds,
@@ -6762,6 +6816,9 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
   rawMime?: string;
   ext?: string;
   checksum?: string;
+  storedFileId?: string;
+  thumbnailData?: Buffer | null;
+  previewPdf?: Buffer | null;
 }> {
   if (!id || typeof id !== 'string' || id.length > 255) {
     return { ok: false, status: 400, error: "Invalid document id" };
@@ -7399,7 +7456,7 @@ app.get("/api/files/:id/preview", async (req, res) => {
     `${req.params.id}:${checksum}`
   );
 
-  if (!conversion.ok) {
+  if (!('pdfBuffer' in conversion)) {
     const sheetNames = SPREADSHEET_EXTS.has(ext)
       ? await extractSpreadsheetSheetNamesServer(resolved.buffer, ext)
       : [];
@@ -11092,6 +11149,9 @@ app.get("/api/app-data/:id", async (req, res) => {
     const dbData = await pgGet('app_data', id);
     if (dbData) {
       if (id === 'round_template') {
+        if ((!Array.isArray(dbData.items) || dbData.items.length === 0) && dbData.clearedByUser !== true) {
+          await ensureHistoricalRoundsLoadedServer();
+        }
         const healedItems = mergeBaselineRoundTemplateServer(
           dbData.items,
           dbData.deletedCheckpointIds,
@@ -11108,8 +11168,12 @@ app.get("/api/app-data/:id", async (req, res) => {
   }
   if (id === 'round_template') {
     const localMeta = store.appData[id] || {};
+    const curItems = localMeta.items || store.roundTemplate;
+    if ((!Array.isArray(curItems) || curItems.length === 0) && localMeta.clearedByUser !== true) {
+      await ensureHistoricalRoundsLoadedServer();
+    }
     const healedItems = mergeBaselineRoundTemplateServer(
-      localMeta.items || store.roundTemplate,
+      curItems,
       localMeta.deletedCheckpointIds,
       localMeta.clearedByUser
     );
@@ -11353,11 +11417,22 @@ app.use((req, res, next) => {
 });
 
 async function startServer() {
-  await initPostgresSchema();
+  dbInitPromise = (async () => {
+    try {
+      await initPostgresSchema();
+      if (!pgPool && !fs.existsSync(DATA_FILE)) {
+        memoryCache = await buildInitialSeedData();
+      }
+    } finally {
+      dbInitCompleted = true;
+    }
+  })();
+
   const distPath = path.join(process.cwd(), 'dist');
 
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",

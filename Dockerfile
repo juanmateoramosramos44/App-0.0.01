@@ -1,7 +1,6 @@
-FROM node:20-bookworm-slim
+FROM node:22-bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
-ENV NODE_ENV=production
 ENV PORT=3000
 
 # LibreOffice Calc/Writer + fuentes estándar para renderizado fiel 1:1 a PDF
@@ -18,13 +17,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY package.json package-lock.json* ./
-RUN npm ci || npm install
+COPY package.json ./
+RUN npm install --no-audit --no-fund
 
 COPY . .
 
 RUN npm run build
 
+ENV NODE_ENV=production
+
 EXPOSE 3000
 
-CMD ["npm", "start"]
+CMD ["node", "server.ts"]

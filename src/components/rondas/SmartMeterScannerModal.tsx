@@ -25,7 +25,8 @@ import {
   dataUrlToBlobObjectUrl,
   revokeBlobObjectUrl,
   DEFAULT_CAPTURE_MAX_DIM,
-  DEFAULT_CAPTURE_QUALITY
+  DEFAULT_CAPTURE_QUALITY,
+  DEFAULT_MAX_PHOTO_BYTES
 } from '../../utils/imageCompression';
 import {
   makeIdbPhotoRef,
