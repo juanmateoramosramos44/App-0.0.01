@@ -19,6 +19,7 @@ import {
   File as FileIcon
 } from 'lucide-react';
 import { PdfCanvasViewer } from '../hojasvida/PdfCanvasViewer';
+import { OnlyOfficeExcelViewer } from '../hojasvida/OnlyOfficeExcelViewer';
 import { loadDocumentBinaryDetailed } from '../../utils/documentBinaryCache';
 import { useResolvedRoundPhotoUrl, withImageSizeVariant } from '../../utils/useResolvedRoundPhotoUrl';
 
@@ -104,7 +105,6 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
   const docxHostRef = useRef<HTMLDivElement | null>(null);
   const [binaryLoading, setBinaryLoading] = useState<boolean>(false);
   const [binaryError, setBinaryError] = useState<string | null>(null);
-  const [excelPreviewUnavailable, setExcelPreviewUnavailable] = useState<boolean>(false);
   const [textContent, setTextContent] = useState<string>('');
 
   const resolvedThumbUrl = useResolvedRoundPhotoUrl(
@@ -159,7 +159,6 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
     setFullImageLoaded(false);
     setFullImageError(false);
     setBinaryError(null);
-    setExcelPreviewUnavailable(false);
     setTextContent('');
   }, [file?.id, file?.url, file?.name]);
 
@@ -422,46 +421,16 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
           )}
 
           {category === 'excel' && (
-            excelPreviewUnavailable ? (
-              <div className="flex-1 flex flex-col items-center justify-center p-8 bg-slate-50 text-center gap-3">
-                <div className="w-14 h-14 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-center">
-                  <FileSpreadsheet className="w-7 h-7 text-emerald-600" />
-                </div>
-                <p className="text-sm font-bold text-slate-800">{file.name}</p>
-                <p className="text-xs text-slate-600 max-w-md">
-                  La vista previa fiel 1:1 en PDF requiere LibreOffice en el servidor de producción. Descarga el archivo original para verlo exacto en Excel.
-                </p>
-                {downloadHref && (
-                  <a
-                    href={downloadHref}
-                    download={file.name}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>Descargar Excel original</span>
-                  </a>
-                )}
-              </div>
-            ) : (
-              <PdfCanvasViewer
-                key={`excel-lo-${file.id || file.storedFileId || file.name}-${file.updatedAt || file.sha256 || file.version || '0'}`}
-                docId={file.id || file.storedFileId}
-                storedFileId={file.storedFileId || file.id}
-                updatedAt={file.updatedAt}
-                sha256={file.sha256}
-                version={file.version}
-                viewUrl={`/api/files/${encodeURIComponent(file.id || file.storedFileId || '')}/preview${
-                  file.sha256 || file.updatedAt || file.version
-                    ? `?v=${encodeURIComponent(String(file.sha256 || file.version || file.updatedAt))}`
-                    : ''
-                }`}
+            <div className="flex-1 overflow-auto bg-slate-100">
+              <OnlyOfficeExcelViewer
+                key={`onlyoffice-universal-${file.id || file.storedFileId || file.name}-${file.updatedAt || file.sha256 || file.version || '0'}`}
+                fileId={file.id || file.storedFileId || ''}
                 fileName={file.name}
+                versionKey={file.sha256 || file.version || file.updatedAt || '0'}
+                downloadUrl={downloadHref || undefined}
                 isFullscreen
-                isConvertedPreview
-                downloadLabel="Descargar Excel"
-                onConversionUnavailable={() => setExcelPreviewUnavailable(true)}
               />
-            )
+            </div>
           )}
 
           {category === 'docx' && (

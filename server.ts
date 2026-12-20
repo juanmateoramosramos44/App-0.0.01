@@ -1,6 +1,7 @@
 import express from "express";
 import compression from "compression";
 import crypto from "crypto";
+import jwt from "jsonwebtoken";
 import path from "path";
 import fs from "fs";
 import multer from "multer";
@@ -7831,6 +7832,455 @@ app.get("/api/files/:id/preview", async (req, res) => {
     },
     'inline'
   );
+});
+
+// =====================================================================
+// ONLYOFFICE Docs Document Server — Visor y editor nativo 1:1 de Excel
+// =====================================================================
+const ONLYOFFICE_MAX_CALLBACK_BYTES = 25 * 1024 * 1024; // 25 MB
+const ONLYOFFICE_XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+function normalizeBaseUrl(raw?: string | null): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  return trimmed.replace(/\/+$/, '');
+}
+
+function getOnlyOfficeEnv(req?: express.Request) {
+  const onlyofficeUrl = normalizeBaseUrl(process.env.ONLYOFFICE_URL);
+  const onlyofficeInternalUrl = normalizeBaseUrl(process.env.ONLYOFFICE_INTERNAL_URL);
+  const jwtSecret = String(process.env.ONLYOFFICE_JWT_SECRET || '').trim();
+  let appPublicUrl = normalizeBaseUrl(process.env.APP_PUBLIC_URL);
+  if (!appPublicUrl && req) {
+    const xfProtoRaw = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    const proto = xfProtoRaw === 'https' || xfProtoRaw === 'http' ? xfProtoRaw : (req.protocol || 'https');
+    const xfHostRaw = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    if (xfHostRaw && /^[a-zA-Z0-9.:-]+$/.test(xfHostRaw)) {
+      appPublicUrl = `${proto}://${xfHostRaw}`;
+    }
+  }
+  return { onlyofficeUrl, onlyofficeInternalUrl, jwtSecret, appPublicUrl };
+}
+
+function sanitizeOnlyOfficeKey(fileId: string, stamp: string): string {
+  const cleanId = String(fileId || 'file').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const cleanStamp = String(stamp || Date.now()).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const combined = `${cleanId}_${cleanStamp}`;
+  if (combined.length <= 128) return combined;
+  const hash = crypto.createHash('sha256').update(combined).digest('hex').slice(0, 24);
+  return `${cleanId.slice(0, 72)}_${cleanStamp.slice(-24)}_${hash}`.slice(0, 128);
+}
+
+function isBlockedMetadataHost(hostname: string): boolean {
+  const h = String(hostname || '').toLowerCase().trim();
+  return (
+    !h ||
+    h === '169.254.169.254' ||
+    h === 'metadata.google.internal' ||
+    h === 'metadata' ||
+    h.startsWith('169.254.')
+  );
+}
+
+function buildOnlyOfficeDownloadCandidates(rawCallbackUrl: string, onlyofficeInternalUrl: string, onlyofficeUrl: string): string[] {
+  const candidates: string[] = [];
+  let parsed: URL;
+  try {
+    parsed = new URL(rawCallbackUrl);
+  } catch {
+    return candidates;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return candidates;
+  if (isBlockedMetadataHost(parsed.hostname)) return candidates;
+
+  const allowedOrigins = new Set<string>();
+  for (const base of [onlyofficeUrl, onlyofficeInternalUrl]) {
+    if (!base) continue;
+    try {
+      allowedOrigins.add(new URL(base).origin.toLowerCase());
+    } catch {}
+  }
+
+  if (onlyofficeInternalUrl) {
+    try {
+      const internalBase = new URL(onlyofficeInternalUrl);
+      if ((internalBase.protocol === 'http:' || internalBase.protocol === 'https:') && !isBlockedMetadataHost(internalBase.hostname)) {
+        const rewritten = new URL(parsed.pathname + parsed.search + parsed.hash, internalBase.origin);
+        candidates.push(rewritten.toString());
+      }
+    } catch {}
+  }
+
+  const parsedOrigin = parsed.origin.toLowerCase();
+  if (allowedOrigins.size === 0 || allowedOrigins.has(parsedOrigin)) {
+    if (!candidates.includes(parsed.toString())) {
+      candidates.push(parsed.toString());
+    }
+  }
+  return candidates;
+}
+
+async function fetchOnlyOfficeUpdatedBuffer(candidates: string[]): Promise<Buffer> {
+  let lastErr: unknown = new Error('No se pudo descargar el archivo editado desde ONLYOFFICE.');
+  for (const candidateUrl of candidates) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 30000);
+    try {
+      const resp = await fetch(candidateUrl, {
+        method: 'GET',
+        signal: controller.signal,
+        redirect: 'manual'
+      });
+      if (!resp.ok) {
+        lastErr = new Error(`ONLYOFFICE devolvió HTTP ${resp.status} al descargar el archivo.`);
+        continue;
+      }
+      const contentLen = Number(resp.headers.get('content-length') || 0);
+      if (Number.isFinite(contentLen) && contentLen > ONLYOFFICE_MAX_CALLBACK_BYTES) {
+        throw new Error('El archivo devuelto por ONLYOFFICE excede el límite permitido (25 MB).');
+      }
+      const ab = await resp.arrayBuffer();
+      const buf = Buffer.from(ab);
+      if (buf.length <= 0) {
+        lastErr = new Error('ONLYOFFICE devolvió un archivo vacío.');
+        continue;
+      }
+      if (buf.length > ONLYOFFICE_MAX_CALLBACK_BYTES) {
+        throw new Error('El archivo devuelto por ONLYOFFICE excede el límite permitido (25 MB).');
+      }
+      return buf;
+    } catch (err) {
+      lastErr = err;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+  throw lastErr;
+}
+
+function getOnlyOfficeMimeByExt(ext: string, fallbackMime?: string): string {
+  const lower = String(ext || '').toLowerCase();
+  if (lower === 'xlsx') return ONLYOFFICE_XLSX_MIME;
+  if (lower === 'xlsm') return 'application/vnd.ms-excel.sheet.macroEnabled.12';
+  if (lower === 'xls') return 'application/vnd.ms-excel';
+  if (lower === 'xlsb') return 'application/vnd.ms-excel.sheet.binary.macroEnabled.12';
+  if (lower === 'ods') return 'application/vnd.oasis.opendocument.spreadsheet';
+  if (lower === 'csv') return 'text/csv; charset=utf-8';
+  return fallbackMime || ONLYOFFICE_XLSX_MIME;
+}
+
+app.get("/api/onlyoffice/config/:fileId", async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  const fileId = String(req.params.fileId || '').trim();
+  const modeParam = String(req.query.mode || 'view').toLowerCase() === 'edit' ? 'edit' : 'view';
+
+  if (!fileId || fileId.length > 255) {
+    return res.status(400).json({ ok: false, error: 'Identificador de archivo inválido.' });
+  }
+
+  const { onlyofficeUrl, jwtSecret, appPublicUrl } = getOnlyOfficeEnv(req);
+  const missingVars: string[] = [];
+  if (!onlyofficeUrl) missingVars.push('ONLYOFFICE_URL');
+  if (!jwtSecret) missingVars.push('ONLYOFFICE_JWT_SECRET');
+  if (!appPublicUrl) missingVars.push('APP_PUBLIC_URL');
+
+  if (missingVars.length > 0) {
+    return res.status(503).json({
+      ok: false,
+      code: 'ONLYOFFICE_NOT_CONFIGURED',
+      missingVars,
+      error: `ONLYOFFICE no está configurado en el servidor. Faltan variables de entorno: ${missingVars.join(', ')}.`
+    });
+  }
+
+  const resolved = await resolveStoredDocumentBinary(fileId);
+  if (!resolved.ok || !resolved.buffer) {
+    return res.status(resolved.status || 404).json({
+      ok: false,
+      code: resolved.status === 410 ? 'FILE_DELETED' : 'FILE_NOT_FOUND',
+      error: resolved.status === 410
+        ? 'El archivo fue eliminado.'
+        : 'No se encontró el archivo Excel en PostgreSQL.'
+    });
+  }
+
+  const extLower = String(resolved.ext || 'xlsx').toLowerCase().replace(/[^a-z0-9]/g, '') || 'xlsx';
+  const fileType = ['xlsx', 'xlsm', 'xls', 'xlsb', 'ods', 'csv'].includes(extLower) ? extLower : 'xlsx';
+  const displayName = resolved.fileName || `${fileId}.${fileType}`;
+  const updatedMs = resolved.doc?.updatedAt ? new Date(resolved.doc.updatedAt).getTime() : Date.now();
+  const checksumShort = String(resolved.checksum || '').slice(0, 12);
+  const keyStamp = `${Number.isFinite(updatedMs) ? updatedMs : Date.now()}_${checksumShort || resolved.buffer.length}`;
+  const documentKey = sanitizeOnlyOfficeKey(fileId, keyStamp);
+
+  const fileToken = jwt.sign(
+    { purpose: 'onlyoffice_file', fileId },
+    jwtSecret,
+    { algorithm: 'HS256', expiresIn: '15m' }
+  );
+
+  const documentUrl = `${appPublicUrl}/api/onlyoffice/file/${encodeURIComponent(fileId)}?token=${encodeURIComponent(fileToken)}`;
+  const callbackUrl = `${appPublicUrl}/api/onlyoffice/callback/${encodeURIComponent(fileId)}`;
+
+  const requestedUserName = String(req.query.userName || '').trim().slice(0, 80) || 'Usuario MantePro';
+  const requestedUserId = String(req.query.userId || '').trim().slice(0, 80) || 'mantepro-user';
+
+  const editorConfig: Record<string, any> = {
+    mode: modeParam,
+    lang: 'es',
+    region: 'es-CO',
+    user: {
+      id: requestedUserId,
+      name: requestedUserName
+    },
+    customization: {
+      forcesave: true,
+      autosave: true,
+      compactHeader: true,
+      feedback: false,
+      help: false
+    }
+  };
+  if (modeParam === 'edit') {
+    editorConfig.callbackUrl = callbackUrl;
+  }
+
+  const configPayload: Record<string, any> = {
+    type: 'desktop',
+    documentType: 'cell',
+    document: {
+      title: displayName,
+      url: documentUrl,
+      fileType,
+      key: documentKey,
+      permissions: {
+        edit: modeParam === 'edit',
+        download: true,
+        print: true,
+        comment: false,
+        review: false,
+        copy: true
+      }
+    },
+    editorConfig
+  };
+
+  const token = jwt.sign(configPayload, jwtSecret, { algorithm: 'HS256', expiresIn: '2h' });
+
+  return res.json({
+    ok: true,
+    onlyofficeUrl,
+    apiScriptUrl: `${onlyofficeUrl}/web-apps/apps/api/documents/api.js`,
+    mode: modeParam,
+    fileName: displayName,
+    config: {
+      ...configPayload,
+      token
+    }
+  });
+});
+
+app.get("/api/onlyoffice/file/:fileId", async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  const fileId = String(req.params.fileId || '').trim();
+  const queryToken = String(req.query.token || '').trim();
+  const { jwtSecret } = getOnlyOfficeEnv(req);
+
+  if (!jwtSecret) {
+    return res.status(503).json({ ok: false, error: 'ONLYOFFICE_JWT_SECRET no está configurado.' });
+  }
+  if (!fileId || !queryToken) {
+    return res.status(401).json({ ok: false, error: 'Token de acceso requerido.' });
+  }
+
+  try {
+    const decoded = jwt.verify(queryToken, jwtSecret, { algorithms: ['HS256'] }) as jwt.JwtPayload;
+    if (!decoded || decoded.purpose !== 'onlyoffice_file' || decoded.fileId !== fileId) {
+      return res.status(403).json({ ok: false, error: 'Token inválido para este archivo.' });
+    }
+  } catch {
+    return res.status(401).json({ ok: false, error: 'Token inválido o expirado.' });
+  }
+
+  const resolved = await resolveStoredDocumentBinary(fileId);
+  if (!resolved.ok || !resolved.buffer) {
+    return res.status(resolved.status || 404).json({ ok: false, error: 'Archivo no encontrado en PostgreSQL.' });
+  }
+
+  const extLower = String(resolved.ext || 'xlsx').toLowerCase();
+  const mimeType = getOnlyOfficeMimeByExt(extLower, resolved.rawMime);
+  const safeFileName = String(resolved.fileName || `${fileId}.${extLower || 'xlsx'}`).replace(/["\r\n]/g, '_');
+
+  res.setHeader('Content-Type', mimeType);
+  res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(safeFileName)}"`);
+  res.setHeader('Content-Length', String(resolved.buffer.length));
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  return res.end(resolved.buffer);
+});
+
+app.post("/api/onlyoffice/callback/:fileId", async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const fileId = String(req.params.fileId || '').trim();
+  const { onlyofficeUrl, onlyofficeInternalUrl, jwtSecret } = getOnlyOfficeEnv(req);
+
+  if (!jwtSecret) {
+    return res.status(503).json({ error: 1, message: 'ONLYOFFICE_JWT_SECRET no configurado' });
+  }
+
+  const authHeader = String(req.headers.authorization || '').trim();
+  const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+  const bodyToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+  const incomingToken = bearerToken || bodyToken;
+
+  if (!incomingToken) {
+    return res.status(401).json({ error: 1, message: 'Token JWT de callback requerido' });
+  }
+
+  let verifiedBody: Record<string, any> = req.body && typeof req.body === 'object' ? req.body : {};
+  try {
+    const decoded = jwt.verify(incomingToken, jwtSecret, { algorithms: ['HS256'] }) as Record<string, any>;
+    if (decoded && typeof decoded.payload === 'object' && decoded.payload !== null) {
+      verifiedBody = decoded.payload;
+    } else if (decoded && typeof decoded === 'object' && (decoded.status !== undefined || decoded.key !== undefined)) {
+      verifiedBody = decoded;
+    }
+  } catch {
+    return res.status(401).json({ error: 1, message: 'Token JWT inválido' });
+  }
+
+  const status = Number(verifiedBody.status ?? req.body?.status ?? 0);
+  if (status !== 2 && status !== 6) {
+    return res.json({ error: 0 });
+  }
+
+  const downloadUrl = String(verifiedBody.url || req.body?.url || '').trim();
+  if (!downloadUrl) {
+    console.warn(`[ONLYOFFICE] Callback status=${status} para ${fileId} sin URL de descarga.`);
+    return res.json({ error: 0 });
+  }
+
+  const candidates = buildOnlyOfficeDownloadCandidates(downloadUrl, onlyofficeInternalUrl, onlyofficeUrl);
+  if (candidates.length === 0) {
+    console.warn(`[ONLYOFFICE] Callback rechazado por URL no permitida para ${fileId}.`);
+    return res.json({ error: 1, message: 'URL de callback no permitida' });
+  }
+
+  try {
+    const updatedBuffer = await fetchOnlyOfficeUpdatedBuffer(candidates);
+    const existingCheck = await resolveStoredDocumentBinary(fileId);
+    const existingExt = String(existingCheck.ext || 'xlsx').toLowerCase();
+    const mimeType = getOnlyOfficeMimeByExt(existingExt, existingCheck.rawMime);
+    const fileName = existingCheck.fileName || `${fileId}.${existingExt || 'xlsx'}`;
+
+    const magicCheck = validateMagicBytesForFileServer(updatedBuffer, existingExt, mimeType);
+    if (!magicCheck.ok) {
+      console.warn(`[ONLYOFFICE] Archivo devuelto inválido para ${fileId}: ${magicCheck.error}`);
+      return res.json({ error: 1, message: magicCheck.error || 'Formato inválido devuelto por ONLYOFFICE' });
+    }
+
+    const store = getCachedData();
+    if (!Array.isArray(store.uploadedDocuments)) store.uploadedDocuments = [];
+
+    const client = pgPool ? await pgPool.connect() : null;
+    try {
+      let docId: string | null = null;
+      let existingDoc: any = null;
+      let targetSfId = existingCheck.storedFileId || fileId;
+      let currentDbVersion = 1;
+
+      if (client) {
+        const qDoc = await client.query(
+          `SELECT id, data, stored_file_id, version FROM uploaded_documents WHERE id = $1 OR stored_file_id = $1 LIMIT 1`,
+          [fileId]
+        );
+        if (qDoc.rows && qDoc.rows[0]) {
+          docId = qDoc.rows[0].id;
+          existingDoc = qDoc.rows[0].data ? { ...qDoc.rows[0].data, id: qDoc.rows[0].id } : { id: qDoc.rows[0].id };
+          targetSfId = qDoc.rows[0].stored_file_id || existingDoc.storedFileId || `sf-${docId}`;
+          currentDbVersion = Number(qDoc.rows[0].version || existingDoc.version || 1);
+        }
+        await client.query('BEGIN');
+      }
+
+      const savedBin = await upsertStoredFileBinaryServer(
+        targetSfId,
+        updatedBuffer,
+        fileName,
+        mimeType,
+        client || undefined
+      );
+
+      let updatedDoc: any = null;
+      if (docId) {
+        const isSpreadsheet = ['xlsx', 'xlsm', 'xls', 'xlsb', 'ods', 'csv'].includes(existingExt);
+        if (isSpreadsheet) {
+          await upsertStoredFileBinaryServer(
+            `sf-master-${docId}`,
+            updatedBuffer,
+            `master_${fileName}`,
+            mimeType,
+            client || undefined
+          );
+        }
+        const nextVersion = Math.max(currentDbVersion + 1, Number(savedBin.version || 1), 1);
+        updatedDoc = {
+          ...(existingDoc || { id: docId }),
+          id: docId,
+          name: fileName,
+          mimeType: savedBin.mimeType,
+          sizeBytes: savedBin.byte_size,
+          storedFileId: targetSfId,
+          hasRawBinary: true,
+          sheetsModifiedAfterRaw: false,
+          sha256: savedBin.checksum,
+          version: nextVersion,
+          updatedAt: savedBin.updated_at || new Date().toISOString()
+        };
+        delete updatedDoc.rawBase64;
+        delete updatedDoc.masterRawBase64;
+
+        if (client) {
+          await client.query(
+            `UPDATE uploaded_documents
+             SET data = $2::jsonb,
+                 stored_file_id = $3,
+                 original_xlsx_buffer = $4,
+                 sha256 = $5,
+                 version = $6,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = $1`,
+            [docId, JSON.stringify(updatedDoc), targetSfId, isSpreadsheet ? updatedBuffer : null, savedBin.checksum, nextVersion]
+          );
+        }
+
+        const idx = store.uploadedDocuments.findIndex((d: any) => d && d.id === docId);
+        if (idx >= 0) store.uploadedDocuments[idx] = updatedDoc;
+      }
+
+      if (client) await client.query('COMMIT');
+      clearFilePreviewCaches(fileId);
+      if (docId && docId !== fileId) clearFilePreviewCaches(docId);
+      if (targetSfId) clearFilePreviewCaches(targetSfId);
+      scheduleSaveToDisk();
+
+      if (updatedDoc) {
+        broadcastSse({ type: 'uploaded_document_updated', document: updatedDoc, clientId: 'onlyoffice', time: Date.now() });
+      }
+      console.log(`[ONLYOFFICE] Guardado exitoso (${savedBin.byte_size} bytes) en PostgreSQL para ${fileId} (status=${status}).`);
+    } catch (err) {
+      if (client) {
+        try { await client.query('ROLLBACK'); } catch {}
+      }
+      throw err;
+    } finally {
+      if (client) client.release();
+    }
+
+    return res.json({ error: 0 });
+  } catch (err: any) {
+    console.error(`[ONLYOFFICE] Error al guardar callback de ${fileId}:`, err?.message || err);
+    return res.json({ error: 1, message: 'No se pudo persistir el archivo actualizado en PostgreSQL' });
+  }
 });
 
 function extractIncomingBinaryServer(req: express.Request): {

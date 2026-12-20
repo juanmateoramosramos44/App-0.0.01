@@ -25,7 +25,7 @@ import {
   isCheckpointMissingPhoto
 } from '../../utils/roundButtonUtils';
 import { mergePhotosWithClientIds } from '../../utils/imageCompression';
-import { useResolvedRoundPhotoUrl } from '../../utils/useResolvedRoundPhotoUrl';
+import { useResolvedRoundPhotoUrl, resolveLocalFallbackBlobUrl } from '../../utils/useResolvedRoundPhotoUrl';
 
 const getStablePhotoKey = (url: string, prefix: string): string => {
   if (!url) return prefix;
@@ -36,18 +36,36 @@ const MemoRoundPhotoImg = React.memo<{
   src: string;
   alt: string;
   className?: string;
-}>(({ src, alt, className }) => {
-  const resolvedSrc = useResolvedRoundPhotoUrl(src, 'thumb');
-  if (!resolvedSrc) {
+  clientPhotoId?: string;
+}>(({ src, alt, className, clientPhotoId }) => {
+  const resolvedSrc = useResolvedRoundPhotoUrl(src, 'thumb', clientPhotoId);
+  const [fallbackSrc, setFallbackSrc] = React.useState<string>('');
+  const triedFallbackRef = React.useRef<string>('');
+
+  React.useEffect(() => {
+    setFallbackSrc('');
+    triedFallbackRef.current = '';
+  }, [src, clientPhotoId]);
+
+  const activeSrc = fallbackSrc || resolvedSrc;
+  if (!activeSrc) {
     return <div className={className ? `${className} bg-slate-200` : 'w-full h-full bg-slate-200'} />;
   }
   return (
     <img
-      src={resolvedSrc}
+      src={activeSrc}
       alt={alt}
       loading="lazy"
       decoding="async"
       className={className}
+      onError={() => {
+        const key = `${src}|${clientPhotoId || ''}`;
+        if (triedFallbackRef.current === key) return;
+        triedFallbackRef.current = key;
+        void resolveLocalFallbackBlobUrl(src, clientPhotoId).then((blobUrl) => {
+          if (blobUrl) setFallbackSrc(blobUrl);
+        });
+      }}
     />
   );
 });
@@ -449,7 +467,7 @@ export const RoundCheckpointCard: React.FC<RoundCheckpointCardProps> = React.mem
                         className="w-9 h-9 rounded-lg overflow-hidden border-2 border-emerald-300 bg-slate-100 cursor-pointer hover:ring-2 hover:ring-emerald-400 transition-all block"
                         title={`Ver foto ${pIdx + 1}`}
                       >
-                        <MemoRoundPhotoImg src={pUrl} alt={`Foto ${pIdx + 1}`} className="w-full h-full object-cover" />
+                        <MemoRoundPhotoImg src={pUrl} clientPhotoId={chk.photoClientIds?.[pUrl]} alt={`Foto ${pIdx + 1}`} className="w-full h-full object-cover" />
                       </button>
                       <button
                         type="button"
@@ -595,7 +613,7 @@ export const RoundCheckpointCard: React.FC<RoundCheckpointCardProps> = React.mem
                                       className="w-8 h-8 rounded-lg overflow-hidden border border-emerald-400 bg-slate-100 cursor-pointer hover:ring-2 hover:ring-emerald-400 transition-all block"
                                       title={`Ver foto ${pIdx + 1}`}
                                     >
-                                      <MemoRoundPhotoImg src={pUrl} alt={`Foto ${pIdx + 1}`} className="w-full h-full object-cover" />
+                                      <MemoRoundPhotoImg src={pUrl} clientPhotoId={field.photoClientIds?.[pUrl] || chk.photoClientIds?.[pUrl]} alt={`Foto ${pIdx + 1}`} className="w-full h-full object-cover" />
                                     </button>
                                     <button
                                       type="button"
@@ -762,7 +780,7 @@ export const RoundCheckpointCard: React.FC<RoundCheckpointCardProps> = React.mem
                               className="w-9 h-9 rounded-lg overflow-hidden border-2 border-emerald-300 bg-slate-100 cursor-pointer hover:ring-2 hover:ring-emerald-400 transition-all block"
                               title={`Ver foto ${pIdx + 1}`}
                             >
-                              <MemoRoundPhotoImg src={pUrl} alt={`Foto ${pIdx + 1}`} className="w-full h-full object-cover" />
+                              <MemoRoundPhotoImg src={pUrl} clientPhotoId={chk.photoClientIds?.[pUrl]} alt={`Foto ${pIdx + 1}`} className="w-full h-full object-cover" />
                             </button>
                             <button
                               type="button"
@@ -913,7 +931,7 @@ export const RoundCheckpointCard: React.FC<RoundCheckpointCardProps> = React.mem
                         className="w-9 h-9 rounded-lg overflow-hidden border-2 border-emerald-300 bg-slate-100 cursor-pointer hover:ring-2 hover:ring-emerald-400 transition-all block"
                         title={`Ver foto ${pIdx + 1}`}
                       >
-                        <MemoRoundPhotoImg src={pUrl} alt={`Foto ${pIdx + 1}`} className="w-full h-full object-cover" />
+                        <MemoRoundPhotoImg src={pUrl} clientPhotoId={chk.photoClientIds?.[pUrl]} alt={`Foto ${pIdx + 1}`} className="w-full h-full object-cover" />
                       </button>
                       <button
                         type="button"

@@ -203,7 +203,13 @@ export function isValidPhotoUrl(url: any): url is string {
     typeof url === 'string' &&
     url.trim().length >= 12 &&
     !url.includes('cached_in_db') &&
-    (url.startsWith('data:image/') || url.startsWith('idb-photo://') || url.startsWith('/api/files/') || url.startsWith('http://') || url.startsWith('https://'))
+    (url.startsWith('data:image/') ||
+      url.startsWith('blob:') ||
+      url.startsWith('idb-photo://') ||
+      url.startsWith('/api/files/') ||
+      url.startsWith('/api/archivos/') ||
+      url.startsWith('http://') ||
+      url.startsWith('https://'))
   );
 }
 
@@ -259,10 +265,19 @@ export function isCheckpointPhotoRequired(
 }
 
 /**
- * Checks if a checkpoint has at least one valid captured/uploaded photo.
+ * Checks if a checkpoint has at least one valid captured/uploaded photo
+ * (either server-synced or persisted locally in IndexedDB).
  */
 export function hasCheckpointRequiredPhoto(chk?: Partial<RoundCheckpoint> | null): boolean {
-  return getCheckpointAllPhotos(chk).length > 0;
+  if (getCheckpointAllPhotos(chk).length > 0) return true;
+  if (chk?.photoClientIds && Object.keys(chk.photoClientIds).length > 0) return true;
+  if (
+    Array.isArray(chk?.measurementFields) &&
+    chk.measurementFields.some((f) => f?.photoClientIds && Object.keys(f.photoClientIds).length > 0)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**

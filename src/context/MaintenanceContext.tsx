@@ -137,8 +137,10 @@ import {
   getAllPendingRoundDrafts,
   deleteRoundDraftRecord,
   getPendingPhotosForRound,
+  getAllPhotosForRound,
   markPendingPhotoStatus,
   deletePendingRoundPhoto,
+  deletePhotosForRound,
   getTotalPendingOfflineCount,
   revokeCachedPhotoBlobUrl,
   revokeRoundPhotoBlobUrls
@@ -3836,7 +3838,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const restorePendingIdbPhotosIntoRound = useCallback(async (round: DailyRound): Promise<DailyRound> => {
     if (!round || !round.id) return round;
     try {
-      const pending = await getPendingPhotosForRound(round.id);
+      const pending = await getAllPhotosForRound(round.id);
       if (!Array.isArray(pending) || pending.length === 0) return round;
 
       const removedKeys = removedRoundPhotoKeysRef.current.get(round.id);
@@ -3933,124 +3935,139 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   }, []);
 
   const photoUploadInFlightRef = useRef<Set<string>>(new Set());
-  const syncPendingRoundPhotos = useCallback(async (targetRoundId?: string) => {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      await refreshPendingSyncCount();
-      return;
-    }
-    try {
-      const pending = await getPendingPhotosForRound(targetRoundId);
-      const deletedIds = getDeletedRoundIds();
-      const eligible = pending.filter((p) => {
-        if (!p || !p.client_photo_id || !p.round_id || p.round_id === 'pending-round') return false;
-        if (deletedIds.has(p.round_id) || isRecentlyLocallyDeleted(p.round_id)) {
-          void deletePendingRoundPhoto(p.client_photo_id);
-          return false;
-        }
-        return !photoUploadInFlightRef.current.has(p.client_photo_id);
-      });
-
-      if (eligible.length === 0) {
+  const syncPendingRoundPhotosWithResult = useCallback(
+    async (targetRoundId?: string): Promise<{ uploaded: number; failed: number; remaining: number }> => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        const remainingOffline = (await getPendingPhotosForRound(targetRoundId)).length;
         await refreshPendingSyncCount();
-        return;
+        return { uploaded: 0, failed: remainingOffline, remaining: remainingOffline };
       }
+      let uploaded = 0;
+      let failed = 0;
+      try {
+        const pending = await getPendingPhotosForRound(targetRoundId);
+        const deletedIds = getDeletedRoundIds();
+        const eligible = pending.filter((p) => {
+          if (!p || !p.client_photo_id || !p.round_id || p.round_id === 'pending-round') return false;
+          if (deletedIds.has(p.round_id) || isRecentlyLocallyDeleted(p.round_id)) {
+            void deletePendingRoundPhoto(p.client_photo_id);
+            return false;
+          }
+          return !photoUploadInFlightRef.current.has(p.client_photo_id);
+        });
 
-      const effectiveType = (typeof navigator !== 'undefined' && (navigator as any).connection?.effectiveType) || '';
-      const concurrency = (effectiveType === 'slow-2g' || effectiveType === '2g' || effectiveType === '3g') ? 1 : 2;
+        if (eligible.length === 0) {
+          const remainingNow = (await getPendingPhotosForRound(targetRoundId)).length;
+          await refreshPendingSyncCount();
+          return { uploaded: 0, failed: 0, remaining: remainingNow };
+        }
 
-      for (let i = 0; i < eligible.length; i += concurrency) {
-        const batch = eligible.slice(i, i + concurrency);
-        await Promise.all(
-          batch.map(async (photo) => {
-            photoUploadInFlightRef.current.add(photo.client_photo_id);
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 20000);
-            try {
-              const ext = photo.mime_type?.includes('webp') ? 'webp' : 'jpg';
-              const form = new FormData();
-              form.append('file', photo.blob, `${photo.client_photo_id}.${ext}`);
-              form.append('client_photo_id', photo.client_photo_id);
-              form.append('source_type', photo.source_type || 'checkpoint');
-              if (photo.point_id) form.append('checkpoint_id', photo.point_id);
-              if (photo.field_index !== undefined && photo.field_index !== null) {
-                form.append('field_index', String(photo.field_index));
-              }
+        const effectiveType = (typeof navigator !== 'undefined' && (navigator as any).connection?.effectiveType) || '';
+        const concurrency = (effectiveType === 'slow-2g' || effectiveType === '2g' || effectiveType === '3g') ? 1 : 2;
 
-              const res = await fetch(`/api/rounds/${encodeURIComponent(photo.round_id)}/photos/upload`, {
-                method: 'POST',
-                headers: {
-                  'X-Client-Id': clientSessionId.current
-                },
-                body: form,
-                signal: controller.signal
-              });
-              clearTimeout(timeoutId);
-
-              if (res.status === 410) {
-                await deletePendingRoundPhoto(photo.client_photo_id);
-                return;
-              }
-              if (!res.ok) {
-                await markPendingPhotoStatus(photo.client_photo_id, 'error', undefined, `HTTP ${res.status}`);
-                return;
-              }
-              const payload = await res.json().catch(() => null);
-              const remoteUrl = payload?.photoUrl || payload?.url;
-              if ((payload?.success || payload?.ok || payload?.saved) && typeof remoteUrl === 'string' && remoteUrl.length > 0) {
-                await markPendingPhotoStatus(photo.client_photo_id, 'synced', remoteUrl);
-
-                if (activeRoundRef.current && activeRoundRef.current.id === photo.round_id) {
-                  const patchedActive = replaceIdbPhotoInRoundObject(activeRoundRef.current, photo.client_photo_id, remoteUrl);
-                  if (patchedActive !== activeRoundRef.current) {
-                    activeRoundRef.current = patchedActive;
-                    setActiveRound(patchedActive);
-                    try {
-                      const lite = stripIdbPhotoRefsForJsonPayload(patchedActive);
-                      safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(lite));
-                      idbSet(STORAGE_KEYS.ACTIVE_ROUND, patchedActive).catch(() => {});
-                      void saveRoundDraftRecord({
-                        id: patchedActive.id,
-                        updated_at: patchedActive.lastUpdated || new Date().toISOString(),
-                        client_mutation_id: patchedActive.clientMutationId || generateClientPhotoId(),
-                        sync_status: patchedActive.status === 'completada' ? 'pending_completion' : 'draft',
-                        round: patchedActive
-                      });
-                    } catch {}
-                  }
+        for (let i = 0; i < eligible.length; i += concurrency) {
+          const batch = eligible.slice(i, i + concurrency);
+          await Promise.all(
+            batch.map(async (photo) => {
+              photoUploadInFlightRef.current.add(photo.client_photo_id);
+              const controller = new AbortController();
+              const timeoutId = setTimeout(() => controller.abort(), 20000);
+              try {
+                const ext = photo.mime_type?.includes('webp') ? 'webp' : 'jpg';
+                const form = new FormData();
+                form.append('file', photo.blob, `${photo.client_photo_id}.${ext}`);
+                form.append('client_photo_id', photo.client_photo_id);
+                form.append('source_type', photo.source_type || 'checkpoint');
+                if (photo.point_id) form.append('checkpoint_id', photo.point_id);
+                if (photo.field_index !== undefined && photo.field_index !== null) {
+                  form.append('field_index', String(photo.field_index));
                 }
 
-                const existingRounds = roundsRef.current || [];
-                let anyRoundPatched = false;
-                const patchedRounds = existingRounds.map((r) => {
-                  if (!r || r.id !== photo.round_id) return r;
-                  const nextR = replaceIdbPhotoInRoundObject(r, photo.client_photo_id, remoteUrl);
-                  if (nextR !== r) anyRoundPatched = true;
-                  return nextR;
+                const res = await fetch(`/api/rounds/${encodeURIComponent(photo.round_id)}/photos/upload`, {
+                  method: 'POST',
+                  headers: {
+                    'X-Client-Id': clientSessionId.current
+                  },
+                  body: form,
+                  signal: controller.signal
                 });
-                if (anyRoundPatched) {
-                  roundsRef.current = patchedRounds;
-                  setRounds(patchedRounds);
-                  safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(patchedRounds));
-                  idbSet(STORAGE_KEYS.ROUNDS, patchedRounds).catch(() => {});
-                }
+                clearTimeout(timeoutId);
 
-                setTimeout(() => {
-                  revokeCachedPhotoBlobUrl(photo.client_photo_id);
-                }, 2500);
+                if (res.status === 410) {
+                  await deletePendingRoundPhoto(photo.client_photo_id);
+                  return;
+                }
+                if (!res.ok) {
+                  failed += 1;
+                  await markPendingPhotoStatus(photo.client_photo_id, 'error', undefined, `HTTP ${res.status}`);
+                  return;
+                }
+                const payload = await res.json().catch(() => null);
+                const remoteUrl = payload?.photoUrl || payload?.url;
+                if ((payload?.success || payload?.ok || payload?.saved) && typeof remoteUrl === 'string' && remoteUrl.length > 0) {
+                  uploaded += 1;
+                  await markPendingPhotoStatus(photo.client_photo_id, 'synced', remoteUrl);
+
+                  if (activeRoundRef.current && activeRoundRef.current.id === photo.round_id) {
+                    const patchedActive = replaceIdbPhotoInRoundObject(activeRoundRef.current, photo.client_photo_id, remoteUrl);
+                    if (patchedActive !== activeRoundRef.current) {
+                      activeRoundRef.current = patchedActive;
+                      setActiveRound(patchedActive);
+                      try {
+                        idbSet(STORAGE_KEYS.ACTIVE_ROUND, patchedActive).catch(() => {});
+                        void saveRoundDraftRecord({
+                          id: patchedActive.id,
+                          updated_at: patchedActive.lastUpdated || new Date().toISOString(),
+                          client_mutation_id: patchedActive.clientMutationId || generateClientPhotoId(),
+                          sync_status: patchedActive.status === 'completada' ? 'pending_completion' : 'draft',
+                          round: patchedActive
+                        });
+                      } catch {}
+                    }
+                  }
+
+                  const existingRounds = roundsRef.current || [];
+                  let anyRoundPatched = false;
+                  const patchedRounds = existingRounds.map((r) => {
+                    if (!r || r.id !== photo.round_id) return r;
+                    const nextR = replaceIdbPhotoInRoundObject(r, photo.client_photo_id, remoteUrl);
+                    if (nextR !== r) anyRoundPatched = true;
+                    return nextR;
+                  });
+                  if (anyRoundPatched) {
+                    roundsRef.current = patchedRounds;
+                    setRounds(patchedRounds);
+                    idbSet(STORAGE_KEYS.ROUNDS, patchedRounds).catch(() => {});
+                  }
+                } else {
+                  failed += 1;
+                  await markPendingPhotoStatus(photo.client_photo_id, 'error', undefined, 'Respuesta inválida del servidor');
+                }
+              } catch (err: any) {
+                clearTimeout(timeoutId);
+                failed += 1;
+                await markPendingPhotoStatus(photo.client_photo_id, 'pending', undefined, err?.message || 'network');
+              } finally {
+                photoUploadInFlightRef.current.delete(photo.client_photo_id);
               }
-            } catch (err: any) {
-              clearTimeout(timeoutId);
-              await markPendingPhotoStatus(photo.client_photo_id, 'pending', undefined, err?.message || 'network');
-            } finally {
-              photoUploadInFlightRef.current.delete(photo.client_photo_id);
-            }
-          })
-        );
+            })
+          );
+        }
+      } catch {} finally {
+        await refreshPendingSyncCount();
       }
-    } catch {} finally {
-      await refreshPendingSyncCount();
-    }
-  }, [refreshPendingSyncCount, replaceIdbPhotoInRoundObject]);
+      const remaining = (await getPendingPhotosForRound(targetRoundId)).length;
+      return { uploaded, failed, remaining };
+    },
+    [refreshPendingSyncCount, replaceIdbPhotoInRoundObject]
+  );
+
+  const syncPendingRoundPhotos = useCallback(
+    async (targetRoundId?: string): Promise<void> => {
+      await syncPendingRoundPhotosWithResult(targetRoundId);
+    },
+    [syncPendingRoundPhotosWithResult]
+  );
 
   const flushPendingOfflineRounds = useCallback(async () => {
     try {
@@ -12123,8 +12140,28 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
     beginDbSave();
     try {
-      await syncPendingRoundPhotos(optimisticCompleted.id).catch(() => {});
-      const roundAfterPhotoSync = (roundsRef.current || []).find((r) => r && r.id === optimisticCompleted.id) || optimisticCompleted;
+      // Subir cualquier foto pendiente en IndexedDB con reintento automático antes de cerrar la ronda
+      const photoRetryDelays = [1200, 2500];
+      let photoSyncRes = await syncPendingRoundPhotosWithResult(optimisticCompleted.id);
+      for (let pAttempt = 0; photoSyncRes.remaining > 0 && pAttempt < photoRetryDelays.length; pAttempt++) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) break;
+        await new Promise((r) => setTimeout(r, photoRetryDelays[pAttempt]));
+        photoSyncRes = await syncPendingRoundPhotosWithResult(optimisticCompleted.id);
+      }
+
+      if (photoSyncRes.remaining > 0) {
+        hasPendingLocalChanges.current = true;
+        queuePendingOfflineRound(optimisticCompleted);
+        endDbSave(false);
+        notify(
+          `📶 Aún hay ${photoSyncRes.remaining} foto${photoSyncRes.remaining > 1 ? 's' : ''} pendiente${photoSyncRes.remaining > 1 ? 's' : ''} de subir a PostgreSQL. Todo permanece guardado de forma segura en este dispositivo; intenta finalizar de nuevo al recuperar señal.`
+        );
+        throw new Error(`Faltan ${photoSyncRes.remaining} foto(s) por subir a PostgreSQL`);
+      }
+
+      const roundAfterPhotoSync = activeRoundRef.current?.id === optimisticCompleted.id
+        ? activeRoundRef.current
+        : ((roundsRef.current || []).find((r) => r && r.id === optimisticCompleted.id) || optimisticCompleted);
       const baseRoundForAtomic = mergeRoundLists([roundAfterPhotoSync], [optimisticCompleted], getDeletedRoundIds())[0] || optimisticCompleted;
 
       const compressedRound = await compressRoundPhotos(baseRoundForAtomic, {
@@ -12199,11 +12236,12 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         throw new Error('No se recibió confirmación HTTP 200 OK de PostgreSQL');
       }
 
-      // 3. Confirmado HTTP 200 OK por PostgreSQL: ahora sí cerrar ronda y limpiar borrador de IndexedDB
+      // 3. Confirmado HTTP 200 OK por PostgreSQL y 0 fotos pendientes: ahora sí cerrar ronda y limpiar IndexedDB
       completedRoundIdsRef.current.add(authoritativeRound.id);
       removedRoundPhotoKeysRef.current.delete(authoritativeRound.id);
       removePendingOfflineRound(authoritativeRound.id);
       await deleteRoundDraftRecord(authoritativeRound.id);
+      await deletePhotosForRound(authoritativeRound.id);
       markRoundSynced(authoritativeRound.id);
       endDbSave(true);
 
@@ -12236,9 +12274,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           photos: anomaly.photos
         });
       });
-
-      void syncPendingRoundPhotos(authoritativeRound.id);
-      setTimeout(() => revokeRoundPhotoBlobUrls(authoritativeRound.id), 4000);
 
       if (wasReopened) {
         notify('Ronda actualizada');

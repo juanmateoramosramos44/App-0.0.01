@@ -238,10 +238,10 @@ export async function ensurePhotoBlobObjectUrl(clientPhotoId: string): Promise<s
   const p = (async () => {
     const rec = await getPendingRoundPhoto(clientPhotoId);
     if (!rec) return null;
-    if (rec.remote_url && rec.sync_status === 'synced') return rec.remote_url;
     if (rec.blob instanceof Blob) {
       return registerPhotoBlobObjectUrl(rec.client_photo_id, rec.round_id, rec.blob);
     }
+    if (rec.remote_url) return rec.remote_url;
     return null;
   })().finally(() => {
     pendingObjectUrlLoads.delete(clientPhotoId);
@@ -251,7 +251,7 @@ export async function ensurePhotoBlobObjectUrl(clientPhotoId: string): Promise<s
   return p;
 }
 
-export async function getPendingPhotosForRound(roundId?: string): Promise<PendingRoundPhotoRecord[]> {
+export async function getAllPhotosForRound(roundId?: string): Promise<PendingRoundPhotoRecord[]> {
   try {
     const db = await openOfflineDb();
     return await new Promise((resolve) => {
@@ -260,13 +260,18 @@ export async function getPendingPhotosForRound(roundId?: string): Promise<Pendin
       const req = roundId ? store.index('round_id').getAll(roundId) : store.getAll();
       req.onsuccess = () => {
         const list = Array.isArray(req.result) ? req.result : [];
-        resolve(list.filter((p) => p && p.sync_status !== 'synced'));
+        resolve(list.filter((p): p is PendingRoundPhotoRecord => Boolean(p && p.client_photo_id)));
       };
       req.onerror = () => resolve([]);
     });
   } catch {
     return [];
   }
+}
+
+export async function getPendingPhotosForRound(roundId?: string): Promise<PendingRoundPhotoRecord[]> {
+  const all = await getAllPhotosForRound(roundId);
+  return all.filter((p) => p && p.sync_status !== 'synced');
 }
 
 export async function getPhotosForRoundPoint(roundId: string, pointId: string): Promise<PendingRoundPhotoRecord[]> {
@@ -309,16 +314,12 @@ export async function markPendingPhotoStatus(
           resolve();
           return;
         }
-        if (syncStatus === 'synced') {
-          store.delete(clientPhotoId);
-        } else {
-          store.put({
-            ...existing,
-            sync_status: syncStatus,
-            ...(remoteUrl ? { remote_url: remoteUrl } : {}),
-            ...(lastError !== undefined ? { last_error: lastError } : {})
-          });
-        }
+        store.put({
+          ...existing,
+          sync_status: syncStatus,
+          ...(remoteUrl ? { remote_url: remoteUrl } : {}),
+          ...(syncStatus === 'synced' ? { last_error: undefined } : lastError !== undefined ? { last_error: lastError } : {})
+        });
       };
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
@@ -334,6 +335,27 @@ export async function deletePendingRoundPhoto(clientPhotoId: string): Promise<vo
     await new Promise<void>((resolve) => {
       const tx = db.transaction(STORE_PENDING_PHOTOS, 'readwrite');
       tx.objectStore(STORE_PENDING_PHOTOS).delete(clientPhotoId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {}
+}
+
+export async function deletePhotosForRound(roundId: string): Promise<void> {
+  if (!roundId) return;
+  revokeRoundPhotoBlobUrls(roundId);
+  try {
+    const db = await openOfflineDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_PENDING_PHOTOS, 'readwrite');
+      const store = tx.objectStore(STORE_PENDING_PHOTOS);
+      const req = store.index('round_id').getAllKeys(roundId);
+      req.onsuccess = () => {
+        const keys = Array.isArray(req.result) ? req.result : [];
+        keys.forEach((k) => {
+          store.delete(k);
+        });
+      };
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     });

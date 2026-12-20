@@ -56,20 +56,42 @@ export function resolveRoundPhotoUrlSync(
 
 export function useResolvedRoundPhotoUrl(
   src?: string | null,
-  variant: ImageSizeVariant = 'original'
+  variant: ImageSizeVariant = 'original',
+  fallbackClientPhotoId?: string | null
 ): string {
-  const [resolved, setResolved] = useState<string>(() => resolveRoundPhotoUrlSync(src, variant));
+  const [resolved, setResolved] = useState<string>(() => {
+    const sync = resolveRoundPhotoUrlSync(src, variant);
+    if (sync) return sync;
+    if (fallbackClientPhotoId) return getCachedPhotoBlobUrl(fallbackClientPhotoId) || '';
+    return '';
+  });
 
   useEffect(() => {
     if (!src || typeof src !== 'string') {
+      if (fallbackClientPhotoId) {
+        const hit = getCachedPhotoBlobUrl(fallbackClientPhotoId);
+        if (hit) {
+          setResolved(hit);
+          return;
+        }
+        let cancelled = false;
+        void ensurePhotoBlobObjectUrl(fallbackClientPhotoId).then((url) => {
+          if (!cancelled && url) setResolved(url);
+        });
+        return () => {
+          cancelled = true;
+        };
+      }
       setResolved('');
       return;
     }
+
     if (!isIdbPhotoRef(src)) {
       setResolved(withImageSizeVariant(src, variant));
       return;
     }
-    const cid = extractIdbPhotoId(src);
+
+    const cid = extractIdbPhotoId(src) || fallbackClientPhotoId || '';
     if (!cid) {
       setResolved('');
       return;
@@ -88,7 +110,19 @@ export function useResolvedRoundPhotoUrl(
     return () => {
       cancelled = true;
     };
-  }, [src, variant]);
+  }, [src, variant, fallbackClientPhotoId]);
 
   return resolved;
 }
+
+export async function resolveLocalFallbackBlobUrl(
+  src?: string | null,
+  clientPhotoId?: string | null
+): Promise<string | null> {
+  const cid = clientPhotoId || extractIdbPhotoId(src) || '';
+  if (!cid) return null;
+  const cached = getCachedPhotoBlobUrl(cid);
+  if (cached) return cached;
+  return ensurePhotoBlobObjectUrl(cid);
+}
+

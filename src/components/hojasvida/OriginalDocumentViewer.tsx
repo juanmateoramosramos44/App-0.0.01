@@ -75,6 +75,7 @@ import {
   invalidateCachedDocumentBinary
 } from '../../utils/documentBinaryCache';
 import { PdfCanvasViewer } from './PdfCanvasViewer';
+import { OnlyOfficeExcelViewer } from './OnlyOfficeExcelViewer';
 import {
   WindowsViewMode,
   ExplorerSortField,
@@ -962,7 +963,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
 
   const currentOfficePreviewProbeKey = useMemo(() => {
     if (!currentDoc?.id) return '';
-    if (currentVisualType !== 'spreadsheet' && currentVisualType !== 'word') return '';
+    if (currentVisualType !== 'word') return '';
     return `${currentDoc.id}|${currentDocVersionKey || '0'}|${currentDoc.sizeBytes || 0}|${currentVisualType}`;
   }, [currentDoc?.id, currentDocVersionKey, currentDoc?.sizeBytes, currentVisualType]);
 
@@ -3374,78 +3375,19 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
 
             {/* Interactive Renderer by File Type (100% Inside the App, Zero Forced Downloads) */}
             {currentVisualType === 'spreadsheet' ? (
-              isOfficeProbing ? (
-                <div
-                  className={`w-full bg-slate-100 flex flex-col items-center justify-center gap-2.5 text-slate-600 text-xs font-semibold ${
-                    isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[74vh] min-h-[460px]'
-                  }`}
-                >
-                  <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
-                  <span>Preparando vista previa fiel de "{currentDoc.name}"...</span>
-                </div>
-              ) : isExcelLibreOfficePreview ? (
-                <PdfCanvasViewer
-                  key={`lo-pdf-${currentDoc.id}__${currentDocVersionKey || '0'}__${currentDoc.sizeBytes || 0}`}
-                  docId={currentDoc.id}
-                  storedFileId={currentDoc.storedFileId}
-                  updatedAt={currentDoc.updatedAt}
-                  sha256={currentDoc.sha256}
-                  version={currentDoc.version}
-                  viewUrl={`/api/files/${encodeURIComponent(currentDoc.id)}/preview${
-                    currentDocVersionKey ? `?v=${encodeURIComponent(currentDocVersionKey)}` : ''
-                  }`}
-                  fileName={currentDoc.name}
-                  isFullscreen={isFullscreen}
-                  isConvertedPreview={true}
-                  sheetNames={officePreviewMeta?.sheetNames}
-                  downloadLabel="Descargar Excel"
-                  onDownloadOriginal={() => handleOpenInComputerExcel(currentDoc)}
-                  onConversionUnavailable={() => {
-                    if (currentOfficePreviewProbeKey) {
-                      setOfficePreviewMeta({
-                        key: currentOfficePreviewProbeKey,
-                        status: 'fallback',
-                        sheetNames: officePreviewMeta?.sheetNames || []
-                      });
-                    }
-                  }}
-                />
-              ) : (
-                <div
-                  className={`w-full bg-slate-50 flex flex-col items-center justify-center p-8 text-center gap-3 ${
-                    isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[74vh] min-h-[460px]'
-                  }`}
-                >
-                  <div className="w-14 h-14 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-center">
-                    <FileSpreadsheet className="w-7 h-7 text-emerald-600" />
-                  </div>
-                  <div className="space-y-1 max-w-md">
-                    <h4 className="text-sm font-bold text-slate-900 break-words">{currentDoc.name}</h4>
-                    <p className="text-xs text-slate-600">
-                      La vista previa 1:1 en PDF requiere LibreOffice en el servidor de producción (Coolify/Docker). Puedes descargar el archivo exacto o actualizarlo desde tu computador.
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => handleOpenInComputerExcel(currentDoc)}
-                      className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold shadow-sm cursor-pointer"
-                    >
-                      <Download className="w-4 h-4" />
-                      <span>Descargar Excel</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isUpdatingExcelId === currentDoc.id}
-                      onClick={() => triggerReplaceExcelPicker(currentDoc)}
-                      className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold shadow-sm cursor-pointer"
-                    >
-                      <RefreshCw className="w-4 h-4" />
-                      <span>Actualizar</span>
-                    </button>
-                  </div>
-                </div>
-              )
+              <OnlyOfficeExcelViewer
+                key={`onlyoffice-${currentDoc.id}__${currentDocVersionKey || '0'}__${currentDoc.sizeBytes || 0}`}
+                fileId={currentDoc.id}
+                fileName={currentDoc.name}
+                versionKey={`${currentDocVersionKey || '0'}-${currentDoc.sizeBytes || 0}`}
+                downloadUrl={`/api/uploaded-documents/${encodeURIComponent(currentDoc.id)}/download`}
+                onDownloadOriginal={() => handleOpenInComputerExcel(currentDoc)}
+                onReplaceOriginal={() => triggerReplaceExcelPicker(currentDoc)}
+                isReplacing={isUpdatingExcelId === currentDoc.id}
+                isFullscreen={isFullscreen}
+                userName={currentUser?.name || currentUser?.email}
+                userId={currentUser?.id}
+              />
             ) : currentVisualType === 'pdf' ? (
               <PdfCanvasViewer
                 key={`${currentDoc.id}__${currentDocVersionKey || '0'}__${currentDoc.sizeBytes || 0}`}
