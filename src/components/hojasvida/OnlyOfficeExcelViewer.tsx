@@ -267,8 +267,10 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
       onDownloadOriginal();
       return;
     }
+    const separator = effectiveDownloadUrl.includes('?') ? '&' : '?';
+    const freshUrl = `${effectiveDownloadUrl}${separator}nocache=1&_t=${Date.now()}`;
     const a = document.createElement('a');
-    a.href = effectiveDownloadUrl;
+    a.href = freshUrl;
     a.download = fileName || 'documento.xlsx';
     document.body.appendChild(a);
     a.click();

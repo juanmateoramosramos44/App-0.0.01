@@ -404,6 +404,8 @@ async function initPostgresSchema() {
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS assigned_to_ids JSONB DEFAULT '[]'::jsonb;
           ALTER TABLE tasks ADD COLUMN IF NOT EXISTS assigned_to_names JSONB DEFAULT '[]'::jsonb;
           ALTER TABLE users ADD COLUMN IF NOT EXISTS notificaciones_activas BOOLEAN DEFAULT TRUE;
+          ALTER TABLE users ADD COLUMN IF NOT EXISTS is_online BOOLEAN NOT NULL DEFAULT FALSE;
+          ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
           UPDATE tasks
           SET assigned_to_ids = CASE
                 WHEN jsonb_typeof(data->'assignedToIds') = 'array' THEN data->'assignedToIds'
@@ -488,6 +490,8 @@ async function initPostgresSchema() {
           CREATE INDEX IF NOT EXISTS idx_meters_updated ON meters(updated_at DESC);
           CREATE INDEX IF NOT EXISTS idx_meter_readings_updated ON meter_readings_log(updated_at DESC);
           CREATE INDEX IF NOT EXISTS idx_users_updated ON users(updated_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_users_last_seen_at ON users(last_seen_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_users_presence ON users(is_online, last_seen_at DESC);
           CREATE INDEX IF NOT EXISTS idx_doc_folders_updated ON document_folders(updated_at DESC);
           CREATE INDEX IF NOT EXISTS idx_incidents_status_updated ON incidents(status, updated_at DESC);
           CREATE INDEX IF NOT EXISTS idx_requests_status_updated ON requests(status, updated_at DESC);
@@ -506,6 +510,8 @@ async function initPostgresSchema() {
           CREATE INDEX IF NOT EXISTS idx_task_audit_logs_task_id ON task_audit_logs(task_id, created_at DESC);
           CREATE INDEX IF NOT EXISTS idx_task_audit_logs_action_created ON task_audit_logs(action, created_at DESC);
           CREATE INDEX IF NOT EXISTS idx_notifications_user_read_created ON notifications(user_id, is_read, created_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON notifications(user_id);
+          CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON notifications(created_at DESC);
           CREATE INDEX IF NOT EXISTS idx_notifications_queue_created ON notifications_queue(created_at DESC);
           CREATE INDEX IF NOT EXISTS idx_bitacora_updated ON bitacora_tecnica(updated_at DESC);
           CREATE TABLE IF NOT EXISTS ordenes_proveedores_externos (
@@ -1079,14 +1085,14 @@ async function loadPostgresIntoMemory(client: any) {
                 : `SELECT id, data FROM ${t.name}`;
           return {
             t,
-            q: await client.query(sql)
+            q: await pgPool!.query(sql)
           };
         })
       ),
-      client.query('SELECT data FROM settings WHERE id = $1', ['app_settings']),
-      client.query('SELECT data FROM app_data WHERE id = $1', ['round_template']),
-      client.query('SELECT data FROM app_data WHERE id = $1', ['schedule_config']),
-      client.query('SELECT endpoint, subscription, user_data, updated_at FROM push_subscriptions').catch(() => ({ rows: [] }))
+      pgPool!.query('SELECT data FROM settings WHERE id = $1', ['app_settings']),
+      pgPool!.query('SELECT data FROM app_data WHERE id = $1', ['round_template']),
+      pgPool!.query('SELECT data FROM app_data WHERE id = $1', ['schedule_config']),
+      pgPool!.query('SELECT endpoint, subscription, user_data, updated_at FROM push_subscriptions').catch(() => ({ rows: [] }))
     ]);
 
     for (const { t, q } of tableResults) {
@@ -3509,26 +3515,7 @@ async function dispatchPushNotificationServer(params: {
     }
   }
 
-  if (!Array.isArray(subscriptions) || subscriptions.length === 0) {
-    return { sentCount: 0, total: 0, status: "queued_no_push_subscribers", notificationId: notifId };
-  }
-
-  const payload = JSON.stringify({
-    id: notifId,
-    timestamp: notifTimestamp,
-    title: notifItem.title,
-    body: notifItem.body,
-    icon: icon || '/pwa-192x192.png',
-    badge: badge || '/pwa-192x192.png',
-    tag: tag || `push-${notifTimestamp}`,
-    url: safeUrl,
-    data: enrichedData
-  });
-
   const normalizePushStr = (s?: string) => normalizeExactFullNameServer(s);
-  const deadEndpoints: string[] = [];
-  let sentCount = 0;
-
   const taskAssignedIds = new Set<string>([
     ...(Array.isArray(data?.assignedToIds) ? data.assignedToIds.map((x: any) => String(x || '').trim()).filter(Boolean) : []),
     ...(data?.assignedToId ? [String(data.assignedToId).trim()] : [])
@@ -3542,89 +3529,89 @@ async function dispatchPushNotificationServer(params: {
     ...(data?.assignedTo ? [normalizePushStr(data.assignedTo)] : [])
   ])).filter((n) => n && !isGeneralTeamLabelServer(n));
 
-  const pushPromises = subscriptions.map(async (sub: any) => {
-    if (!sub || !sub.endpoint || !sub.keys) return;
+  const isAdminAccount = (u: any): boolean => {
+    const uRole = normalizePushStr(u?.role);
+    const uEmail = String(u?.email || '').toLowerCase().trim();
+    const uId = String(u?.id || '');
+    return (
+      uRole === 'admin' ||
+      uRole === 'administrador' ||
+      uEmail === 'juanmateoramosramos44@gmail.com' ||
+      uEmail === 'mauricio.marin@wake.com.co' ||
+      uEmail === 'carlos.fernández@wake.com.co' ||
+      uId === 'usr-admin-master' ||
+      uId === 'usr-1789230683226' ||
+      uId === 'usr-1789488926722' ||
+      Boolean(u?.permissions?.canManageUsers || u?.permissions?.canEditSettings)
+    );
+  };
 
-    if (excludeEndpoint && sub.endpoint === excludeEndpoint) {
-      return;
+  const shouldUserReceiveNotification = (
+    liveUser: any,
+    fallbackUser: any = {},
+    ignoreExclude = false
+  ): boolean => {
+    const uId = String(liveUser?.id || fallbackUser?.id || '');
+    const uEmail = String(liveUser?.email || fallbackUser?.email || '').toLowerCase().trim();
+    const uRole = normalizePushStr(liveUser?.role || fallbackUser?.role);
+    const isAdminUser = isAdminAccount(liveUser) || isAdminAccount(fallbackUser);
+
+    // Mandatory rule: Admins ALWAYS receive round start & finish notifications even if disabled
+    if (category === 'rondas') {
+      return isAdminUser;
     }
 
-    const liveUser = (liveUsers || []).find((u: any) =>
-      (sub.user?.id && u.id === sub.user.id) ||
-      (sub.user?.email && u.email && u.email.toLowerCase().trim() === sub.user.email.toLowerCase().trim())
-    ) || sub.user || {};
-
-    // Global per-user master notification preference check from PostgreSQL
-    if (liveUser.notificaciones_activas === false || liveUser.permissions?.notificaciones_activas === false) {
-      return;
+    // Master per-user notification switch from PostgreSQL (non-round or non-admin alerts)
+    if (liveUser?.notificaciones_activas === false || liveUser?.permissions?.notificaciones_activas === false) {
+      return false;
     }
-
-    const uRole = normalizePushStr(liveUser.role || sub.user?.role);
-    const uEmail = (liveUser.email || sub.user?.email || '').toLowerCase().trim();
-    const uId = liveUser.id || sub.user?.id || '';
-    const isAdminUser = uRole === 'admin' || uRole === 'administrador' ||
-                        uEmail === 'juanmateoramosramos44@gmail.com' ||
-                        uEmail === 'mauricio.marin@wake.com.co' ||
-                        uEmail === 'carlos.fernández@wake.com.co' ||
-                        uId === 'usr-admin-master' ||
-                        uId === 'usr-1789230683226' ||
-                        uId === 'usr-1789488926722' ||
-                        Boolean(liveUser.permissions?.canManageUsers || liveUser.permissions?.canEditSettings);
 
     if (adminOnly && !isAdminUser) {
-      return;
+      return false;
     }
 
-    if (!excludeEndpoint && !adminOnly) {
-      const subUName = normalizePushStr(liveUser.displayName || sub.user?.displayName);
+    if (!ignoreExclude && !excludeEndpoint && !adminOnly) {
+      const subUName = normalizePushStr(liveUser?.displayName || fallbackUser?.displayName);
       const isExplicitTarget = Boolean(
-        (targetUserId && (sub.user?.id === targetUserId || liveUser.id === targetUserId)) ||
-        (sub.user?.id && taskAssignedIds.has(sub.user.id)) ||
-        (liveUser.id && taskAssignedIds.has(liveUser.id)) ||
+        (targetUserId && (fallbackUser?.id === targetUserId || uId === targetUserId)) ||
+        (fallbackUser?.id && taskAssignedIds.has(fallbackUser.id)) ||
+        (uId && taskAssignedIds.has(uId)) ||
         (subUName && taskAssignedNames.some((n) => n === subUName))
       );
 
       if (!isExplicitTarget) {
-        if (excludeUserId && (sub.user?.id === excludeUserId || liveUser.id === excludeUserId)) {
-          return;
+        if (excludeUserId && (fallbackUser?.id === excludeUserId || uId === excludeUserId)) {
+          return false;
         }
-        if (excludeEmail && (liveUser.email || sub.user?.email || '').toLowerCase().trim() === excludeEmail.toLowerCase().trim()) {
-          return;
+        if (excludeEmail && uEmail === excludeEmail.toLowerCase().trim()) {
+          return false;
         }
       }
     }
 
-    const notifyRounds = liveUser.permissions?.notifyRounds !== undefined
-      ? liveUser.permissions.notifyRounds
-      : (liveUser.notifyRounds !== undefined ? liveUser.notifyRounds : (sub.user?.notifyRounds !== undefined ? sub.user.notifyRounds : true));
-    const notifyIncidents = liveUser.permissions?.notifyIncidents !== undefined
+    const notifyIncidents = liveUser?.permissions?.notifyIncidents !== undefined
       ? liveUser.permissions.notifyIncidents
-      : (liveUser.notifyIncidents !== undefined ? liveUser.notifyIncidents : (sub.user?.notifyIncidents !== undefined ? sub.user.notifyIncidents : true));
-    const notifyRequests = liveUser.permissions?.notifyRequests !== undefined
+      : (liveUser?.notifyIncidents !== undefined ? liveUser.notifyIncidents : (fallbackUser?.notifyIncidents !== undefined ? fallbackUser.notifyIncidents : true));
+    const notifyRequests = liveUser?.permissions?.notifyRequests !== undefined
       ? liveUser.permissions.notifyRequests
-      : (liveUser.notifyRequests !== undefined ? liveUser.notifyRequests : (sub.user?.notifyRequests !== undefined ? sub.user.notifyRequests : true));
-    const notifyTasks = liveUser.permissions?.notifyTasks !== undefined
+      : (liveUser?.notifyRequests !== undefined ? liveUser.notifyRequests : (fallbackUser?.notifyRequests !== undefined ? fallbackUser.notifyRequests : true));
+    const notifyTasks = liveUser?.permissions?.notifyTasks !== undefined
       ? liveUser.permissions.notifyTasks
-      : (liveUser.notifyTasks !== undefined ? liveUser.notifyTasks : (sub.user?.notifyTasks !== undefined ? sub.user.notifyTasks : true));
+      : (liveUser?.notifyTasks !== undefined ? liveUser.notifyTasks : (fallbackUser?.notifyTasks !== undefined ? fallbackUser.notifyTasks : true));
 
-    if (category === 'rondas') {
-      if (notifyRounds === false) return;
-      if (!isAdminUser) return;
-    }
-
-    if (category === 'incidencias') {
-      if (notifyIncidents === false) return;
+    if (category === 'incidencias' && notifyIncidents === false) {
+      return false;
     }
 
     if (category === 'tareas_cierre') {
-      if (!isAdminUser && !isSupervisorUserServer(liveUser)) return;
-      if (notifyTasks === false) return;
+      if (!isAdminUser && !isSupervisorUserServer(liveUser)) return false;
+      if (notifyTasks === false) return false;
     }
 
     if (category === 'tareas') {
-      if (notifyTasks === false) return;
+      if (notifyTasks === false) return false;
 
-      const subName = normalizePushStr(liveUser.displayName || sub.user?.displayName);
+      const subName = normalizePushStr(liveUser?.displayName || fallbackUser?.displayName);
       const isSpecificAssignment = taskAssignedIds.size > 0 || taskAssignedNames.length > 0;
 
       if (isSpecificAssignment) {
@@ -3641,21 +3628,20 @@ async function dispatchPushNotificationServer(params: {
         );
 
         if (!isTargetUser && !isAdminUser && !isCreator) {
-          return;
+          return false;
         }
       }
     }
 
     if (category === 'solicitudes') {
-      if (notifyRequests === false) return;
+      if (notifyRequests === false) return false;
 
       const isReminder = Boolean(tag && tag.includes('req-remind'));
       const isStatusUpdate = data?.status === 'en_proceso' || data?.status === 'resuelto' ||
         (tag && (tag.includes('req-progress') || tag.includes('req-resolved')));
 
-      const subName = normalizePushStr(liveUser.displayName || sub.user?.displayName);
-      const subEmail = (liveUser.email || sub.user?.email || '').toLowerCase().trim();
-      const subDept = normalizePushStr(liveUser.department || sub.user?.department);
+      const subName = normalizePushStr(liveUser?.displayName || fallbackUser?.displayName);
+      const subDept = normalizePushStr(liveUser?.department || fallbackUser?.department);
       const assignName = normalizePushStr(data?.assignedTo);
 
       if (isReminder) {
@@ -3663,84 +3649,153 @@ async function dispatchPushNotificationServer(params: {
           (targetUserId && uId === targetUserId) ||
           (data?.assignedToId && uId === data.assignedToId) ||
           (assignName && subName && (assignName === subName || assignName.includes(subName) || subName.includes(assignName))) ||
-          (assignName && subEmail && (assignName === subEmail || assignName.includes(subEmail) || subEmail.includes(assignName))) ||
+          (assignName && uEmail && (assignName === uEmail || assignName.includes(uEmail) || uEmail.includes(assignName))) ||
           (assignName && subDept && (assignName.includes(subDept) || subDept.includes(assignName)))
         );
 
         const isCreator = Boolean(
           (data?.requestedById && uId === data.requestedById) ||
-          (data?.requestedByEmail && subEmail === data.requestedByEmail.toLowerCase().trim()) ||
+          (data?.requestedByEmail && uEmail === data.requestedByEmail.toLowerCase().trim()) ||
           (data?.requestedBy && subName && (normalizePushStr(data.requestedBy) === subName || subName.includes(normalizePushStr(data.requestedBy))))
         );
 
         if (!isExactAssignedUser || (isCreator && assignName && !assignName.includes(subName))) {
-          return;
+          return false;
         }
       } else if (isStatusUpdate) {
         let isRequester = false;
-        if (data?.requestedById && uId === data.requestedById) {
-          isRequester = true;
-        }
-        if (!isRequester && data?.requestedByEmail && subEmail) {
-          if (subEmail === data.requestedByEmail.toLowerCase().trim()) {
-            isRequester = true;
-          }
-        }
+        if (data?.requestedById && uId === data.requestedById) isRequester = true;
+        if (!isRequester && data?.requestedByEmail && uEmail && uEmail === data.requestedByEmail.toLowerCase().trim()) isRequester = true;
         if (!isRequester && data?.requestedBy) {
           const reqName = normalizePushStr(data.requestedBy);
           if (subName && (reqName === subName || reqName.includes(subName) || subName.includes(reqName))) {
             isRequester = true;
-          } else if (subEmail && (reqName === subEmail || reqName.includes(subEmail) || subEmail.includes(reqName))) {
+          } else if (uEmail && (reqName === uEmail || reqName.includes(uEmail) || uEmail.includes(reqName))) {
             isRequester = true;
           }
         }
         if (!isRequester && !isAdminUser) {
-          return;
+          return false;
         }
       } else {
         const isTargetUser = Boolean(
           (targetUserId && uId === targetUserId) ||
           (data?.assignedToId && uId === data.assignedToId) ||
           (assignName && subName && (assignName === subName || assignName.includes(subName) || subName.includes(assignName))) ||
-          (assignName && subEmail && (assignName === subEmail || assignName.includes(subEmail) || subEmail.includes(assignName))) ||
+          (assignName && uEmail && (assignName === uEmail || assignName.includes(uEmail) || uEmail.includes(assignName))) ||
           (assignName && subDept && (assignName.includes(subDept) || subDept.includes(assignName)))
         );
         const isTechStaff = uRole === 'tecnico' || uRole === 'técnico' || uRole === 'mantenimiento';
         if (!isTargetUser && !isAdminUser && !isTechStaff) {
-          return;
+          return false;
         }
       }
     }
 
+    return true;
+  };
+
+  // Persist notifications directly in PostgreSQL for ALL eligible users (offline or without push)
+  const recipientUserIds = Array.from(new Set(
+    (liveUsers || [])
+      .filter((u: any) => u && u.id && shouldUserReceiveNotification(u, u, false))
+      .map((u: any) => String(u.id))
+  ));
+
+  if (recipientUserIds.length > 0) {
     try {
-      await webpush.sendNotification({
-        endpoint: sub.endpoint,
-        keys: sub.keys
-      }, payload, {
-        TTL: 86400,
-        urgency: 'high'
+      await createNotificationsForUsersServer({
+        userIds: recipientUserIds,
+        type: String(category || 'sistema'),
+        title: notifItem.title,
+        message: notifItem.body,
+        referenceId: tag || notifId
       });
-      sentCount++;
-    } catch (err: any) {
-      if (err.statusCode === 404 || err.statusCode === 410) {
-        deadEndpoints.push(sub.endpoint);
-      } else {
-        console.warn('Push delivery warning:', err?.message || err);
-      }
-    }
-  });
-
-  await Promise.allSettled(pushPromises);
-
-  if (deadEndpoints.length > 0) {
-    store.pushSubscriptions = subscriptions.filter((s: any) => !deadEndpoints.includes(s.endpoint));
-    scheduleSaveToDisk();
-    if (pgPool) {
-      pgPool.query('DELETE FROM push_subscriptions WHERE endpoint = ANY($1::text[])', [deadEndpoints]).catch(() => {});
+    } catch (persistErr) {
+      console.warn('[Notifications] Error persisting recipient notifications:', (persistErr as any)?.message || persistErr);
     }
   }
 
-  return { sentCount, total: subscriptions.length, status: "success", notificationId: notifId };
+  if (!Array.isArray(subscriptions) || subscriptions.length === 0) {
+    return {
+      sentCount: 0,
+      total: 0,
+      persistedCount: recipientUserIds.length,
+      status: "persisted_no_push_subscribers",
+      notificationId: notifId
+    };
+  }
+
+  const payload = JSON.stringify({
+    id: notifId,
+    timestamp: notifTimestamp,
+    title: notifItem.title,
+    body: notifItem.body,
+    icon: icon || '/pwa-192x192.png',
+    badge: badge || '/pwa-192x192.png',
+    tag: tag || `push-${notifTimestamp}`,
+    url: safeUrl,
+    data: enrichedData
+  });
+
+  // Send Web Push asynchronously in background so API responses never block
+  const subsSnapshot = subscriptions.slice();
+  const usersSnapshot = liveUsers.slice();
+  void (async () => {
+    const deadEndpoints: string[] = [];
+    const pushPromises = subsSnapshot.map(async (sub: any) => {
+      if (!sub || !sub.endpoint || !sub.keys) return;
+      if (excludeEndpoint && sub.endpoint === excludeEndpoint) return;
+
+      const liveUser = usersSnapshot.find((u: any) =>
+        (sub.user?.id && u.id === sub.user.id) ||
+        (sub.user?.email && u.email && u.email.toLowerCase().trim() === sub.user.email.toLowerCase().trim())
+      ) || sub.user || {};
+
+      if (!shouldUserReceiveNotification(liveUser, sub.user || {}, false)) {
+        return;
+      }
+
+      try {
+        await webpush.sendNotification({
+          endpoint: sub.endpoint,
+          keys: sub.keys
+        }, payload, {
+          TTL: 86400,
+          urgency: 'high'
+        });
+      } catch (err: any) {
+        if (err?.statusCode === 404 || err?.statusCode === 410) {
+          deadEndpoints.push(sub.endpoint);
+        } else {
+          console.warn('Push delivery warning:', err?.message || err);
+        }
+      }
+    });
+
+    await Promise.allSettled(pushPromises);
+
+    if (deadEndpoints.length > 0) {
+      const deadSet = new Set(deadEndpoints);
+      const currentStore = getCachedData();
+      currentStore.pushSubscriptions = (currentStore.pushSubscriptions || []).filter((s: any) => s && !deadSet.has(s.endpoint));
+      scheduleSaveToDisk();
+      if (pgPool) {
+        pgPool.query('DELETE FROM push_subscriptions WHERE endpoint = ANY($1::text[])', [deadEndpoints]).catch(() => {});
+      }
+    }
+  })().catch((bgErr) => {
+    console.warn('[Push] Background dispatch warning:', (bgErr as any)?.message || bgErr);
+  });
+
+  return {
+    sentCount: 0,
+    queuedPushCount: subsSnapshot.length,
+    total: subsSnapshot.length,
+    persistedCount: recipientUserIds.length,
+    status: "queued_async",
+    notificationId: notifId
+  };
 }
 
 app.post("/api/push/subscribe", async (req, res) => {
@@ -4231,13 +4286,31 @@ async function createNotificationsForUsersServer(params: {
   const runner = params.dbClient || pgPool;
 
   for (const uId of uniqueUserIds) {
+    const refId = params.referenceId ? String(params.referenceId) : null;
+    if (refId) {
+      const existingInMem = store.notifications.some(
+        (n: any) => n && n.userId === uId && n.referenceId === refId
+      );
+      if (existingInMem) continue;
+      if (runner) {
+        try {
+          const dupQ = await runner.query(
+            `SELECT id FROM notifications WHERE user_id = $1 AND reference_id = $2 LIMIT 1`,
+            [uId, refId]
+          );
+          if (dupQ.rows && dupQ.rows.length > 0) continue;
+        } catch {}
+      }
+    }
+
     const notif = {
       id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       userId: uId,
       type: String(params.type || 'info'),
       title: String(params.title || 'Notificación'),
       message: String(params.message || ''),
-      referenceId: params.referenceId ? String(params.referenceId) : null,
+      body: String(params.message || ''),
+      referenceId: refId,
       isRead: false,
       createdAt: new Date().toISOString()
     };
@@ -4256,6 +4329,8 @@ async function createNotificationsForUsersServer(params: {
       }
     }
   }
+
+  if (createdList.length === 0) return [];
 
   if (store.notifications.length > 1000) {
     store.notifications = store.notifications.slice(0, 1000);
@@ -4381,6 +4456,32 @@ app.post("/api/notifications/read-all", async (req, res) => {
   scheduleSaveToDisk();
   broadcastSse({ type: 'notification_updated', userId: reqUserId, allRead: true, time: Date.now() });
   res.json({ status: 'ok', userId: reqUserId });
+});
+
+app.delete("/api/notifications/:id", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  const { id } = req.params;
+  const reqUserId = String(req.body?.userId || req.query.userId || req.headers['x-user-id'] || '').trim();
+  const store = getCachedData();
+  if (Array.isArray(store.notifications)) {
+    store.notifications = store.notifications.filter(
+      (n: any) => !(n && n.id === id && (!reqUserId || n.userId === reqUserId))
+    );
+  }
+  if (pgPool) {
+    try {
+      if (reqUserId) {
+        await pgPool.query(`DELETE FROM notifications WHERE id = $1 AND user_id = $2`, [id, reqUserId]);
+      } else {
+        await pgPool.query(`DELETE FROM notifications WHERE id = $1`, [id]);
+      }
+    } catch (err) {
+      console.warn('[PostgreSQL] Error deleting notification:', (err as any)?.message || err);
+    }
+  }
+  scheduleSaveToDisk();
+  broadcastSse({ type: 'notification_updated', notificationId: id, userId: reqUserId || null, deleted: true, time: Date.now() });
+  res.json({ status: 'ok', id });
 });
 
 app.post("/api/push/send", async (req, res) => {
@@ -7402,7 +7503,9 @@ async function streamBinaryResponse(
   } else if (disposition === 'inline') {
     res.setHeader("Cache-Control", "private, max-age=86400, must-revalidate");
   } else {
-    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
   }
 
   res.setHeader("ETag", etag);
@@ -7850,6 +7953,7 @@ function getOnlyOfficeEnv(req?: express.Request) {
   const onlyofficeUrl = normalizeBaseUrl(process.env.ONLYOFFICE_URL);
   const onlyofficeInternalUrl = normalizeBaseUrl(process.env.ONLYOFFICE_INTERNAL_URL);
   const jwtSecret = String(process.env.ONLYOFFICE_JWT_SECRET || '').trim();
+  const appInternalUrl = normalizeBaseUrl(process.env.APP_INTERNAL_URL);
   let appPublicUrl = normalizeBaseUrl(process.env.APP_PUBLIC_URL);
   if (!appPublicUrl && req) {
     const xfProtoRaw = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
@@ -7859,7 +7963,8 @@ function getOnlyOfficeEnv(req?: express.Request) {
       appPublicUrl = `${proto}://${xfHostRaw}`;
     }
   }
-  return { onlyofficeUrl, onlyofficeInternalUrl, jwtSecret, appPublicUrl };
+  const apiBaseUrl = appInternalUrl || appPublicUrl;
+  return { onlyofficeUrl, onlyofficeInternalUrl, jwtSecret, appInternalUrl, appPublicUrl, apiBaseUrl };
 }
 
 function sanitizeOnlyOfficeKey(fileId: string, stamp: string): string {
@@ -7978,11 +8083,11 @@ app.get("/api/onlyoffice/config/:fileId", async (req, res) => {
     return res.status(400).json({ ok: false, error: 'Identificador de archivo inválido.' });
   }
 
-  const { onlyofficeUrl, jwtSecret, appPublicUrl } = getOnlyOfficeEnv(req);
+  const { onlyofficeUrl, jwtSecret, apiBaseUrl } = getOnlyOfficeEnv(req);
   const missingVars: string[] = [];
   if (!onlyofficeUrl) missingVars.push('ONLYOFFICE_URL');
   if (!jwtSecret) missingVars.push('ONLYOFFICE_JWT_SECRET');
-  if (!appPublicUrl) missingVars.push('APP_PUBLIC_URL');
+  if (!apiBaseUrl) missingVars.push('APP_INTERNAL_URL o APP_PUBLIC_URL');
 
   if (missingVars.length > 0) {
     return res.status(503).json({
@@ -8018,8 +8123,8 @@ app.get("/api/onlyoffice/config/:fileId", async (req, res) => {
     { algorithm: 'HS256', expiresIn: '15m' }
   );
 
-  const documentUrl = `${appPublicUrl}/api/onlyoffice/file/${encodeURIComponent(fileId)}?token=${encodeURIComponent(fileToken)}`;
-  const callbackUrl = `${appPublicUrl}/api/onlyoffice/callback/${encodeURIComponent(fileId)}`;
+  const documentUrl = `${apiBaseUrl}/api/onlyoffice/file/${encodeURIComponent(fileId)}?token=${encodeURIComponent(fileToken)}`;
+  const callbackUrl = `${apiBaseUrl}/api/onlyoffice/callback/${encodeURIComponent(fileId)}`;
 
   const requestedUserName = String(req.query.userName || '').trim().slice(0, 80) || 'Usuario MantePro';
   const requestedUserId = String(req.query.userId || '').trim().slice(0, 80) || 'mantepro-user';
@@ -11737,20 +11842,149 @@ const handleUpdateScheduleRoute = async (req: express.Request, res: express.Resp
 app.put("/api/schedules/:id", handleUpdateScheduleRoute);
 app.patch("/api/schedules/:id", handleUpdateScheduleRoute);
 
-// 6. Users (Direct PostgreSQL queries with DATABASE_URL)
+// 6. Users & Real-Time Presence (Direct PostgreSQL queries with DATABASE_URL)
+const PRESENCE_ONLINE_THRESHOLD_MS = 45000;
+const presenceLastBroadcastMap = new Map<string, { isOnline: boolean; at: number }>();
+
+function computePresenceServer(isOnlineRaw: any, lastSeenAtRaw: any): { isOnline: boolean; lastSeenAt: string | null } {
+  const iso = lastSeenAtRaw
+    ? (() => {
+        const d = new Date(lastSeenAtRaw);
+        return Number.isNaN(d.getTime()) ? null : d.toISOString();
+      })()
+    : null;
+  if (!iso) return { isOnline: false, lastSeenAt: null };
+  const elapsedMs = Date.now() - new Date(iso).getTime();
+  const isOnline = Boolean(isOnlineRaw) && elapsedMs >= -5000 && elapsedMs <= PRESENCE_ONLINE_THRESHOLD_MS;
+  return { isOnline, lastSeenAt: iso };
+}
+
+function parsePresenceBodyServer(body: any): { userId: string } {
+  let parsed = body;
+  if (typeof body === 'string') {
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      return { userId: '' };
+    }
+  }
+  const userId = String(parsed?.userId || '').trim().slice(0, 255);
+  return { userId };
+}
+
+app.get("/api/users/presence", async (_req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  const nowIso = new Date().toISOString();
+  if (pgPool) {
+    try {
+      const q = await pgPool.query('SELECT id, is_online, last_seen_at FROM users');
+      const usersPresence = (q.rows || []).map((r: any) => {
+        const presence = computePresenceServer(r.is_online, r.last_seen_at);
+        return { id: String(r.id), isOnline: presence.isOnline, lastSeenAt: presence.lastSeenAt };
+      });
+      const onlineCount = usersPresence.filter((u: any) => u.isOnline).length;
+      return res.json({
+        ok: true,
+        serverTime: nowIso,
+        thresholdSeconds: PRESENCE_ONLINE_THRESHOLD_MS / 1000,
+        onlineCount,
+        users: usersPresence
+      });
+    } catch (e) {
+      console.warn("[PostgreSQL] Notice reading /api/users/presence:", (e as any)?.message || e);
+    }
+  }
+  const store = getCachedData();
+  const usersPresence = (store.users || []).map((u: any) => {
+    const presence = computePresenceServer(u?.isOnline, u?.lastSeenAt);
+    return { id: String(u.id), isOnline: presence.isOnline, lastSeenAt: presence.lastSeenAt };
+  });
+  return res.json({
+    ok: true,
+    serverTime: nowIso,
+    thresholdSeconds: PRESENCE_ONLINE_THRESHOLD_MS / 1000,
+    onlineCount: usersPresence.filter((u: any) => u.isOnline).length,
+    users: usersPresence
+  });
+});
+
+app.post("/api/users/heartbeat", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const { userId } = parsePresenceBodyServer(req.body);
+  if (!userId) return res.status(400).json({ ok: false, error: "userId required" });
+
+  const nowIso = new Date().toISOString();
+  const store = getCachedData();
+  const memIdx = (store.users || []).findIndex((u: any) => u && u.id === userId);
+  if (memIdx >= 0) {
+    store.users[memIdx] = { ...store.users[memIdx], isOnline: true, lastSeenAt: nowIso };
+  }
+
+  if (pgPool) {
+    try {
+      await pgPool.query(
+        `UPDATE users SET is_online = TRUE, last_seen_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [userId]
+      );
+    } catch (e) {
+      console.warn("[PostgreSQL] Notice updating user heartbeat:", (e as any)?.message || e);
+    }
+  }
+
+  const prev = presenceLastBroadcastMap.get(userId);
+  const nowMs = Date.now();
+  if (!prev || !prev.isOnline || nowMs - prev.at >= 45000) {
+    presenceLastBroadcastMap.set(userId, { isOnline: true, at: nowMs });
+    broadcastSse({ type: 'user_presence', userId, isOnline: true, lastSeenAt: nowIso, time: nowMs });
+  }
+  return res.json({ ok: true, userId, isOnline: true, lastSeenAt: nowIso });
+});
+
+app.post("/api/users/offline", express.text({ type: ['text/plain', 'text/*'], limit: '16kb' }), async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const { userId } = parsePresenceBodyServer(req.body);
+  if (!userId) return res.status(400).json({ ok: false, error: "userId required" });
+
+  const nowIso = new Date().toISOString();
+  const store = getCachedData();
+  const memIdx = (store.users || []).findIndex((u: any) => u && u.id === userId);
+  if (memIdx >= 0) {
+    store.users[memIdx] = { ...store.users[memIdx], isOnline: false, lastSeenAt: nowIso };
+  }
+
+  if (pgPool) {
+    try {
+      await pgPool.query(
+        `UPDATE users SET is_online = FALSE, last_seen_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [userId]
+      );
+    } catch (e) {
+      console.warn("[PostgreSQL] Notice marking user offline:", (e as any)?.message || e);
+    }
+  }
+
+  presenceLastBroadcastMap.set(userId, { isOnline: false, at: Date.now() });
+  broadcastSse({ type: 'user_presence', userId, isOnline: false, lastSeenAt: nowIso, time: Date.now() });
+  return res.json({ ok: true, userId, isOnline: false, lastSeenAt: nowIso });
+});
+
 app.get("/api/users", async (_req, res) => {
   const store = getCachedData();
   if (pgPool) {
     try {
-      const q = await pgPool.query('SELECT id, data, notificaciones_activas FROM users ORDER BY updated_at DESC');
+      const q = await pgPool.query('SELECT id, data, notificaciones_activas, is_online, last_seen_at FROM users ORDER BY updated_at DESC');
       const pgUsers = (q.rows || [])
-        .map((r: any) => (r && r.data && typeof r.data === 'object')
-          ? {
-              ...r.data,
-              id: r.data.id || r.id,
-              notificaciones_activas: r.notificaciones_activas !== undefined ? r.notificaciones_activas : (r.data.notificaciones_activas !== false)
-            }
-          : null)
+        .map((r: any) => {
+          if (!r || !r.data || typeof r.data !== 'object') return null;
+          const presence = computePresenceServer(r.is_online, r.last_seen_at ?? r.data.lastSeenAt);
+          return {
+            ...r.data,
+            id: r.data.id || r.id,
+            notificaciones_activas: r.notificaciones_activas !== undefined ? r.notificaciones_activas : (r.data.notificaciones_activas !== false),
+            isOnline: presence.isOnline,
+            lastSeenAt: presence.lastSeenAt || r.data.lastSeenAt
+          };
+        })
         .filter(Boolean);
       store.users = pgUsers;
       return res.json(pgUsers);
@@ -11774,17 +12008,20 @@ app.get("/api/auth/me", async (req, res) => {
   if (pgPool) {
     try {
       const q = await pgPool.query(
-        `SELECT data, notificaciones_activas FROM users WHERE id = $1 OR (email IS NOT NULL AND LOWER(email) = LOWER($2)) LIMIT 1`,
+        `SELECT data, notificaciones_activas, is_online, last_seen_at FROM users WHERE id = $1 OR (email IS NOT NULL AND LOWER(email) = LOWER($2)) LIMIT 1`,
         [idQuery || '', emailQuery || '']
       );
       if (q && q.rows && q.rows.length > 0 && q.rows[0].data) {
+        const presence = computePresenceServer(q.rows[0].is_online, q.rows[0].last_seen_at ?? q.rows[0].data.lastSeenAt);
         return res.json({
           status: "success",
           user: {
             ...q.rows[0].data,
             notificaciones_activas: q.rows[0].notificaciones_activas !== undefined
               ? q.rows[0].notificaciones_activas
-              : (q.rows[0].data.notificaciones_activas !== false)
+              : (q.rows[0].data.notificaciones_activas !== false),
+            isOnline: presence.isOnline,
+            lastSeenAt: presence.lastSeenAt || q.rows[0].data.lastSeenAt
           }
         });
       }
@@ -11811,15 +12048,18 @@ app.get("/api/users/:id", async (req, res) => {
 
   if (pgPool) {
     try {
-      const q = await pgPool.query('SELECT data, notificaciones_activas FROM users WHERE id = $1 LIMIT 1', [id]);
+      const q = await pgPool.query('SELECT data, notificaciones_activas, is_online, last_seen_at FROM users WHERE id = $1 LIMIT 1', [id]);
       if (q && q.rows && q.rows.length > 0 && q.rows[0].data) {
+        const presence = computePresenceServer(q.rows[0].is_online, q.rows[0].last_seen_at ?? q.rows[0].data.lastSeenAt);
         return res.json({
           status: "success",
           user: {
             ...q.rows[0].data,
             notificaciones_activas: q.rows[0].notificaciones_activas !== undefined
               ? q.rows[0].notificaciones_activas
-              : (q.rows[0].data.notificaciones_activas !== false)
+              : (q.rows[0].data.notificaciones_activas !== false),
+            isOnline: presence.isOnline,
+            lastSeenAt: presence.lastSeenAt || q.rows[0].data.lastSeenAt
           }
         });
       }
@@ -12275,27 +12515,52 @@ async function startServer() {
 
   const distPath = path.join(process.cwd(), 'dist');
 
-  // Vite middleware for development
+  // Vite middleware for development (bind port immediately so /api/health responds right away)
   if (process.env.NODE_ENV !== "production") {
-    const { createServer: createViteServer } = await import("vite");
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
+    let viteInstance: any = null;
+    let viteMiddleware: express.RequestHandler | null = null;
+    const viteInitPromise = (async () => {
+      try {
+        const { createServer: createViteServer } = await import("vite");
+        const vite = await createViteServer({
+          server: { middlewareMode: true },
+          appType: "spa",
+        });
+        viteInstance = vite;
+        viteMiddleware = vite.middlewares;
+      } catch (viteErr: any) {
+        console.error('[Server] Vite middleware initialization error:', viteErr?.message || viteErr);
+      }
+    })();
+
+    app.use(async (req, res, next) => {
+      if (req.url.startsWith('/api')) return next();
+      if (!viteMiddleware) {
+        await viteInitPromise;
+      }
+      if (viteMiddleware) {
+        return viteMiddleware(req, res, next);
+      }
+      return next();
     });
-    app.use(vite.middlewares);
 
     // Universal HTML handler in development using Vite HTML transformation
     app.get('*', async (req, res, next) => {
       if (req.url.startsWith('/api')) return next();
+      if (!viteInstance) {
+        await viteInitPromise;
+      }
       try {
         const rootIndex = path.join(process.cwd(), 'index.html');
         if (fs.existsSync(rootIndex)) {
           let template = fs.readFileSync(rootIndex, 'utf-8');
-          template = await vite.transformIndexHtml(req.originalUrl, template);
+          if (viteInstance) {
+            template = await viteInstance.transformIndexHtml(req.originalUrl, template);
+          }
           return res.status(200).set({ 'Content-Type': 'text/html' }).end(template);
         }
       } catch (e: any) {
-        vite.ssrFixStacktrace(e);
+        if (viteInstance) viteInstance.ssrFixStacktrace(e);
         return next(e);
       }
       next();

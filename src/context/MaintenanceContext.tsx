@@ -3232,6 +3232,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const dataSyncAbortRef = useRef<AbortController | null>(null);
 
   const setCurrentUser = (user: User | null) => {
+    const previousUserId = currentUserRef.current?.id;
     setCurrentUserState(user);
     currentUserRef.current = user;
     if (user) {
@@ -3281,13 +3282,94 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         })
         .catch(() => {});
       void refreshPersistentNotifications(user.id);
+      if (previousUserId && previousUserId !== user.id) {
+        fetch('/api/users/offline', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userId: previousUserId }),
+          keepalive: true
+        }).catch(() => {});
+      }
+      fetch('/api/users/heartbeat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: user.id }),
+        keepalive: true
+      }).catch(() => {});
     } else {
+      if (previousUserId) {
+        fetch('/api/users/offline', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userId: previousUserId }),
+          keepalive: true
+        }).catch(() => {});
+      }
       setPersistentNotifications([]);
       localStorage.setItem('hotel_maint_explicit_logout', 'true');
       localStorage.removeItem('hotel_maint_current_user');
       sessionStorage.removeItem('hotel_maint_current_user');
     }
   };
+
+  // Real-time user presence heartbeat (every 22s) + immediate offline beacon on close
+  useEffect(() => {
+    const activeUserId = currentUser?.id;
+    if (!activeUserId) return;
+
+    const sendHeartbeat = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      const nowIso = new Date().toISOString();
+      setUsers(prev => prev.map(u => (u && u.id === activeUserId ? { ...u, isOnline: true, lastSeenAt: nowIso } : u)));
+      fetch('/api/users/heartbeat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: activeUserId }),
+        cache: 'no-store',
+        keepalive: true
+      }).catch(() => {});
+    };
+
+    const sendOfflineBeacon = () => {
+      try {
+        const bodyJson = JSON.stringify({ userId: activeUserId });
+        if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+          const blob = new Blob([bodyJson], { type: 'application/json' });
+          const sent = navigator.sendBeacon('/api/users/offline', blob);
+          if (sent) return;
+        }
+        fetch('/api/users/offline', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: bodyJson,
+          keepalive: true
+        }).catch(() => {});
+      } catch {}
+    };
+
+    sendHeartbeat();
+    const intervalId = window.setInterval(sendHeartbeat, 22000);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        sendHeartbeat();
+      }
+    };
+    const handleOnline = () => sendHeartbeat();
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('pagehide', sendOfflineBeacon);
+    window.addEventListener('beforeunload', sendOfflineBeacon);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('pagehide', sendOfflineBeacon);
+      window.removeEventListener('beforeunload', sendOfflineBeacon);
+    };
+  }, [currentUser?.id]);
 
   const isSectionAllowed = useCallback((sectionId: string): boolean => {
     if (!currentUser) return false;
@@ -7146,7 +7228,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             if (activeMe && targetUserIds.includes(String(activeMe.id))) {
               void refreshPersistentNotifications(activeMe.id);
               if (!payload.clientId || payload.clientId !== clientSessionId.current) {
-                const nObj = payload.notification;
+                const nObj = payload.notification || payload;
                 if (nObj?.title) {
                   notify(`${nObj.title}${nObj.message ? ` — ${nObj.message}` : ''}`);
                   playAlertSound();
@@ -7158,6 +7240,23 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             if (activeMe && (!payload.userId || String(payload.userId) === String(activeMe.id))) {
               void refreshPersistentNotifications(activeMe.id);
             }
+          } else if (payload && payload.type === 'user_presence' && payload.userId) {
+            const targetId = String(payload.userId);
+            const nextOnline = Boolean(payload.isOnline);
+            const nextLastSeen = payload.lastSeenAt ? String(payload.lastSeenAt) : undefined;
+            setUsers(prev =>
+              prev.map(u => {
+                if (!u || u.id !== targetId) return u;
+                if (u.isOnline === nextOnline && (!nextLastSeen || u.lastSeenAt === nextLastSeen)) {
+                  return u;
+                }
+                return {
+                  ...u,
+                  isOnline: nextOnline,
+                  lastSeenAt: nextLastSeen || u.lastSeenAt
+                };
+              })
+            );
           } else if (payload && payload.type === 'task_closed_admin_alert' && payload.notification) {
             const activeMe = currentUserRef.current;
             if (!activeMe || !isAdminUserRecord(activeMe)) return;

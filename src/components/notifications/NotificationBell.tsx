@@ -40,13 +40,17 @@ export const NotificationBell: React.FC = () => {
     currentUser,
     setSelectedTab,
     isAdmin: ctxIsAdmin,
-    notify 
+    notify,
+    persistentNotifications,
+    refreshPersistentNotifications,
+    markNotificationRead,
+    markAllNotificationsRead
   } = useMaintenance();
   
   const [isOpen, setIsOpen] = useState(false);
   const [modalTab, setModalTab] = useState<'notificaciones' | 'pruebas'>('notificaciones');
   const [filterCategory, setFilterCategory] = useState<'todas' | 'tareas' | 'solicitudes' | 'rondas'>('todas');
-  const [notifications, setNotifications] = useState<AppNotification[]>(() => getQueuedNotifications());
+  const [localNotifications, setLocalNotifications] = useState<AppNotification[]>(() => getQueuedNotifications());
   const [isSubscribed, setIsSubscribed] = useState<boolean | null>(null);
   const [totalSubscribers, setTotalSubscribers] = useState<number>(0);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -66,18 +70,21 @@ export const NotificationBell: React.FC = () => {
     Boolean(currentUser?.permissions?.canEditSettings)
   );
 
-  // Escuchar actualizaciones del almacén persistente de notificaciones y eventos de red
+  // Escuchar actualizaciones del almacén local + PostgreSQL en tiempo real
   useEffect(() => {
     const handleUpdate = () => {
-      setNotifications(getQueuedNotifications());
+      setLocalNotifications(getQueuedNotifications());
     };
 
     window.addEventListener('in_app_notifications_updated', handleUpdate);
     window.addEventListener('storage', handleUpdate);
 
-    // Detección de reconexión a Internet (datos o Wi-Fi) estilo WhatsApp/Facebook
+    // Detección de reconexión a Internet (datos o Wi-Fi)
     const handleOnline = () => {
-      setNotifications(getQueuedNotifications());
+      setLocalNotifications(getQueuedNotifications());
+      if (currentUser?.id) {
+        void refreshPersistentNotifications(currentUser.id);
+      }
       notify?.('📶 Conexión restaurada: Se sincronizaron las novedades y alertas pendientes.');
     };
     window.addEventListener('online', handleOnline);
@@ -87,18 +94,71 @@ export const NotificationBell: React.FC = () => {
       window.removeEventListener('storage', handleUpdate);
       window.removeEventListener('online', handleOnline);
     };
-  }, [notify]);
+  }, [notify, currentUser?.id, refreshPersistentNotifications]);
 
-  // Filtrado de notificaciones por Usuario y Rol (Regla 2)
+  // Refrescar notificaciones reales de PostgreSQL al iniciar sesión o cambiar usuario
+  useEffect(() => {
+    if (currentUser?.id) {
+      void refreshPersistentNotifications(currentUser.id);
+    }
+  }, [currentUser?.id, refreshPersistentNotifications]);
+
+  const mapTypeToCategory = (rawType?: string): AppNotification['category'] => {
+    const t = String(rawType || '').toLowerCase();
+    if (t.includes('ronda')) return 'rondas';
+    if (t.includes('tarea')) return 'tareas';
+    if (t.includes('solicitud')) return 'solicitudes';
+    if (t.includes('incidencia')) return 'incidencias';
+    return 'sistema';
+  };
+
+  // Combinar notificaciones persistentes de PostgreSQL (fuente principal) con cola local offline sin duplicados
+  const notifications = useMemo<AppNotification[]>(() => {
+    const merged: AppNotification[] = [];
+    const seenIds = new Set<string>();
+    const seenRefs = new Set<string>();
+
+    for (const p of (persistentNotifications || [])) {
+      if (!p) continue;
+      const pId = String(p.id);
+      if (seenIds.has(pId)) continue;
+      seenIds.add(pId);
+      if (p.referenceId) seenRefs.add(String(p.referenceId));
+      merged.push({
+        id: pId,
+        title: String(p.title || 'Notificación'),
+        body: String(p.message || ''),
+        category: mapTypeToCategory(p.type),
+        timestamp: p.createdAt || new Date().toISOString(),
+        read: Boolean(p.isRead),
+        targetUserId: p.userId ? String(p.userId) : undefined,
+        relatedId: p.referenceId ? String(p.referenceId) : undefined,
+        priority: String(p.title || '').toLowerCase().includes('urgente') ? 'urgente' : 'normal'
+      });
+    }
+
+    for (const localItem of localNotifications) {
+      if (!localItem) continue;
+      if (seenIds.has(localItem.id)) continue;
+      if (localItem.relatedId && seenRefs.has(localItem.relatedId)) continue;
+      seenIds.add(localItem.id);
+      merged.push(localItem);
+    }
+
+    return merged.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+  }, [persistentNotifications, localNotifications]);
+
+  // Filtrado de notificaciones por Usuario y Rol
   const allowedNotifications = useMemo(() => {
+    const persistentIdSet = new Set((persistentNotifications || []).map(p => String(p.id)));
     return notifications.filter(n => {
-      if (isAdmin) return true; // Administrador ve todas las notificaciones
+      // Las filas leídas directamente de PostgreSQL ya están filtradas para este usuario
+      if (persistentIdSet.has(n.id)) return true;
+      if (isAdmin) return true;
       if (!currentUser) return true;
 
-      // Si la notificación va dirigida a un usuario específico
       if (n.targetUserId && n.targetUserId !== currentUser.id) return false;
 
-      // Si va dirigida a un nombre de técnico específico
       if (n.targetUserName) {
         const myName = (currentUser.displayName || currentUser.email || '').toLowerCase().trim();
         const targetName = n.targetUserName.toLowerCase().trim();
@@ -109,7 +169,7 @@ export const NotificationBell: React.FC = () => {
 
       return true;
     });
-  }, [notifications, isAdmin, currentUser]);
+  }, [notifications, persistentNotifications, isAdmin, currentUser]);
 
   const unreadCount = useMemo(() => {
     return allowedNotifications.filter(n => !n.read).length;
@@ -124,6 +184,9 @@ export const NotificationBell: React.FC = () => {
   const checkStatus = async () => {
     setIsSyncing(true);
     try {
+      if (currentUser?.id) {
+        await refreshPersistentNotifications(currentUser.id);
+      }
       if (isGranted) {
         await syncPushSubscriptionWithServer(currentUser);
       }
@@ -208,6 +271,7 @@ export const NotificationBell: React.FC = () => {
 
   const handleNotificationClick = (item: AppNotification) => {
     markNotificationAsRead(item.id);
+    void markNotificationRead(item.id);
     if (item.category === 'tareas') {
       setSelectedTab?.('tareas');
       setIsOpen(false);
@@ -221,6 +285,25 @@ export const NotificationBell: React.FC = () => {
       setSelectedTab?.('incidencias');
       setIsOpen(false);
     }
+  };
+
+  const handleMarkAllRead = () => {
+    markAllNotificationsAsRead();
+    void markAllNotificationsRead();
+  };
+
+  const handleDeleteNotification = async (id: string) => {
+    deleteQueuedNotification(id);
+    try {
+      await fetch(`/api/notifications/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: currentUser?.id })
+      });
+      if (currentUser?.id) {
+        await refreshPersistentNotifications(currentUser.id);
+      }
+    } catch {}
   };
 
   const formatRelativeTime = (isoString: string): string => {
@@ -320,7 +403,7 @@ export const NotificationBell: React.FC = () => {
                 {unreadCount > 0 && (
                   <button
                     type="button"
-                    onClick={() => markAllNotificationsAsRead()}
+                    onClick={handleMarkAllRead}
                     className="p-1.5 text-xs text-blue-400 hover:text-blue-300 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer flex items-center gap-1"
                     title="Marcar todas como leídas"
                   >
@@ -475,6 +558,7 @@ export const NotificationBell: React.FC = () => {
                             onClick={(e) => {
                               e.stopPropagation();
                               deleteQueuedNotification(item.id);
+                              void handleDeleteNotification(item.id);
                             }}
                             className="p-1 text-slate-500 hover:text-rose-400 rounded-lg hover:bg-slate-800 transition-colors"
                             title="Eliminar notificación"

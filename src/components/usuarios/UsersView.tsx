@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useMaintenance } from '../../context/MaintenanceContext';
 import { User, UserRole, UserPermissions } from '../../types';
 import { 
@@ -65,6 +65,41 @@ export const UsersView: React.FC = () => {
   const [userToDelete, setUserToDelete] = useState<User | null>(null);
   const [editingUser, setEditingUser] = useState<User | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const [presenceMap, setPresenceMap] = useState<Record<string, { isOnline: boolean; lastSeenAt: string | null }>>({});
+
+  useEffect(() => {
+    let active = true;
+    const fetchPresence = async () => {
+      try {
+        const res = await fetch(`/api/users/presence?_t=${Date.now()}`, { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!active || !Array.isArray(data?.users)) return;
+        const nextMap: Record<string, { isOnline: boolean; lastSeenAt: string | null }> = {};
+        for (const row of data.users) {
+          if (row && row.id) {
+            nextMap[String(row.id)] = {
+              isOnline: Boolean(row.isOnline),
+              lastSeenAt: row.lastSeenAt || null
+            };
+          }
+        }
+        setPresenceMap(nextMap);
+        setNowTick(Date.now());
+      } catch {}
+    };
+
+    void fetchPresence();
+    const presencePollId = window.setInterval(fetchPresence, 25000);
+    const tickIntervalId = window.setInterval(() => setNowTick(Date.now()), 60000);
+
+    return () => {
+      active = false;
+      window.clearInterval(presencePollId);
+      window.clearInterval(tickIntervalId);
+    };
+  }, []);
 
   // Form states
   const [formName, setFormName] = useState('');
@@ -411,37 +446,46 @@ export const UsersView: React.FC = () => {
     }
   };
 
-  // Helper para verificar el estado de conexión en vivo del usuario
+  // Helper para verificar el estado de conexión en vivo del usuario (umbral estricto de 45s)
   const checkIsUserOnline = (u: User): { isOnline: boolean; label: string; timeText: string } => {
     const isMe = currentUser && (u.id === currentUser.id || (safeLower(u.email) && safeLower(u.email) === safeLower(currentUser.email)));
     if (isMe) {
-      return { isOnline: true, label: 'En línea (Tu sesión actual)', timeText: 'Activo ahora' };
+      return { isOnline: true, label: 'Conectado (Tu sesión actual)', timeText: 'Activo ahora' };
     }
 
-    if (!u.lastSeenAt) {
+    const livePresence = presenceMap[u.id];
+    const effectiveLastSeen = livePresence?.lastSeenAt ?? u.lastSeenAt;
+    const effectiveOnlineFlag = livePresence !== undefined ? livePresence.isOnline : u.isOnline;
+
+    if (!effectiveLastSeen) {
       return { isOnline: false, label: 'Desconectado', timeText: 'Sin conexión reciente' };
     }
 
-    const lastTime = new Date(u.lastSeenAt).getTime();
+    const lastTime = new Date(effectiveLastSeen).getTime();
     if (isNaN(lastTime)) {
-      return { isOnline: false, label: 'Desconectado', timeText: 'Sin conexión' };
+      return { isOnline: false, label: 'Desconectado', timeText: 'Sin conexión reciente' };
     }
 
-    const diffMs = Date.now() - lastTime;
+    const diffMs = Math.max(0, nowTick - lastTime);
+    if (effectiveOnlineFlag === true && diffMs <= 45000) {
+      return { isOnline: true, label: 'Conectado', timeText: 'Activo ahora' };
+    }
+
     const diffMins = Math.floor(diffMs / 60000);
-
-    if (u.isOnline !== false && diffMs < 90000) { // Menos de 90 segundos
-      return { isOnline: true, label: 'En línea ahora', timeText: 'Conectado en la app' };
-    }
-
     if (diffMins < 1) {
-      return { isOnline: false, label: 'Desconectado', timeText: 'Hace 1 min' };
-    } else if (diffMins < 60) {
-      return { isOnline: false, label: 'Desconectado', timeText: `Hace ${diffMins} min` };
-    } else {
-      const hours = Math.floor(diffMins / 60);
-      return { isOnline: false, label: 'Desconectado', timeText: `Hace ${hours} h` };
+      return { isOnline: false, label: 'Desconectado', timeText: 'Desconectado hace menos de 1 min' };
     }
+    if (diffMins < 60) {
+      return { isOnline: false, label: 'Desconectado', timeText: `Desconectado hace ${diffMins} min` };
+    }
+    if (diffMins < 1440) {
+      const hours = Math.floor(diffMins / 60);
+      const mins = diffMins % 60;
+      const formatted = mins > 0 ? `Hace ${hours} h ${mins} min` : `Hace ${hours} h`;
+      return { isOnline: false, label: 'Desconectado', timeText: formatted };
+    }
+    const days = Math.floor(diffMins / 1440);
+    return { isOnline: false, label: 'Desconectado', timeText: days === 1 ? 'Hace 1 día' : `Hace ${days} días` };
   };
 
   const totalUsers = users.length;
@@ -697,13 +741,13 @@ export const UsersView: React.FC = () => {
                       {onlineInfo.isOnline && (
                         <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
                       )}
-                      <span className={`relative inline-flex rounded-full h-2.5 w-2.5 ${onlineInfo.isOnline ? 'bg-emerald-500' : 'bg-slate-400'}`}></span>
+                      <span className={`relative inline-flex rounded-full h-2.5 w-2.5 ${onlineInfo.isOnline ? 'bg-emerald-500' : 'bg-rose-400'}`}></span>
                     </span>
                     <span className={`text-xs font-black truncate ${onlineInfo.isOnline ? 'text-emerald-900' : 'text-slate-700'}`}>
-                      {onlineInfo.isOnline ? 'En línea en la app' : 'Desconectado'}
+                      {onlineInfo.isOnline ? 'Conectado' : 'Desconectado'}
                     </span>
                   </div>
-                  <span className={`text-[11px] font-bold shrink-0 ${onlineInfo.isOnline ? 'text-emerald-700' : 'text-slate-400'}`}>
+                  <span className={`text-[11px] font-bold shrink-0 ${onlineInfo.isOnline ? 'text-emerald-700' : 'text-slate-500'}`}>
                     {onlineInfo.timeText}
                   </span>
                 </div>

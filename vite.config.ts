@@ -20,12 +20,7 @@ export default defineConfig(() => {
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
       warmup: {
         clientFiles: [
-          './src/main.tsx',
-          './src/App.tsx',
-          './src/context/MaintenanceContext.tsx',
-          './src/components/dashboard/DashboardOverview.tsx',
-          './src/components/layout/Navbar.tsx',
-          './src/components/auth/LoginView.tsx'
+          './src/main.tsx'
         ]
       }
     },
