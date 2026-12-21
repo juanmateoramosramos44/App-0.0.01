@@ -1,6 +1,5 @@
-import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef, Suspense, lazy } from 'react';
 import { createPortal } from 'react-dom';
-import { renderAsync as renderDocxAsync } from 'docx-preview';
 import JSZip from 'jszip';
 import DOMPurify from 'dompurify';
 import { useMaintenance } from '../../context/MaintenanceContext';
@@ -54,10 +53,9 @@ import {
   RotateCw,
   Scan,
   Film,
-  Music
+  Music,
+  Search
 } from 'lucide-react';
-import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { UploadedDocument, DocumentFolder, UploadedDocumentSheet } from '../../types';
 import {
   openDocumentInComputerExcel,
@@ -74,9 +72,13 @@ import {
   loadDocumentBinaryDetailed,
   invalidateCachedDocumentBinary
 } from '../../utils/documentBinaryCache';
-import { PdfCanvasViewer } from './PdfCanvasViewer';
-import { OnlyOfficeExcelViewer } from './OnlyOfficeExcelViewer';
-import { UniversalPdfViewer } from '../common/UniversalPdfViewer';
+
+const OnlyOfficeExcelViewer = lazy(() =>
+  import('./OnlyOfficeExcelViewer').then((m) => ({ default: m.OnlyOfficeExcelViewer }))
+);
+const UniversalPdfViewer = lazy(() =>
+  import('../common/UniversalPdfViewer').then((m) => ({ default: m.UniversalPdfViewer }))
+);
 import {
   WindowsViewMode,
   ExplorerSortField,
@@ -183,6 +185,124 @@ const WIN_SORT_DIR_KEY = 'hdv_win_sort_dir';
 const WIN_GROUP_FIELD_KEY = 'hdv_win_group_field';
 const WIN_DETAILS_PANE_KEY = 'hdv_win_details_pane';
 const WIN_PREVIEW_PANE_KEY = 'hdv_win_preview_pane';
+const MODULE_PREF_KEY = 'equipment_docs';
+
+const VALID_VIEW_MODES: WindowsViewMode[] = [
+  'extra_large_icons',
+  'large_icons',
+  'medium_icons',
+  'small_icons',
+  'list',
+  'details',
+  'tiles',
+  'content'
+];
+const VALID_SORT_FIELDS: ExplorerSortField[] = [
+  'native',
+  'name',
+  'status',
+  'modifiedAt',
+  'type',
+  'size',
+  'createdAt',
+  'author',
+  'category',
+  'tags',
+  'title'
+];
+const VALID_GROUP_FIELDS: ExplorerGroupField[] = [
+  'none',
+  'category',
+  'type',
+  'status',
+  'author',
+  'modifiedAt'
+];
+
+interface UserExplorerPrefs {
+  sortBy: ExplorerSortField;
+  sortDir: ExplorerSortDirection;
+  viewMode: WindowsViewMode;
+  groupBy: ExplorerGroupField;
+  showDetailsPane: boolean;
+  showPreviewPane: boolean;
+}
+
+const DEFAULT_EXPLORER_PREFS: UserExplorerPrefs = {
+  sortBy: 'native',
+  sortDir: 'asc',
+  viewMode: 'medium_icons',
+  groupBy: 'none',
+  showDetailsPane: false,
+  showPreviewPane: false
+};
+
+const getUserPrefStorageKey = (userId?: string): string =>
+  `hdv_prefs_${userId && userId.trim() ? userId.trim() : 'anon'}::${MODULE_PREF_KEY}`;
+
+const sanitizeExplorerPrefs = (raw: Partial<Record<string, any>> | null | undefined): UserExplorerPrefs => {
+  const sortBy = raw && VALID_SORT_FIELDS.includes(raw.sortBy as ExplorerSortField)
+    ? (raw.sortBy as ExplorerSortField)
+    : DEFAULT_EXPLORER_PREFS.sortBy;
+  const sortDir: ExplorerSortDirection = raw && raw.sortDir === 'desc' ? 'desc' : 'asc';
+  const viewMode = raw && VALID_VIEW_MODES.includes(raw.viewMode as WindowsViewMode)
+    ? (raw.viewMode as WindowsViewMode)
+    : DEFAULT_EXPLORER_PREFS.viewMode;
+  const groupBy = raw && VALID_GROUP_FIELDS.includes(raw.groupBy as ExplorerGroupField)
+    ? (raw.groupBy as ExplorerGroupField)
+    : DEFAULT_EXPLORER_PREFS.groupBy;
+  return {
+    sortBy,
+    sortDir,
+    viewMode,
+    groupBy,
+    showDetailsPane: Boolean(raw?.showDetailsPane),
+    showPreviewPane: Boolean(raw?.showPreviewPane)
+  };
+};
+
+const readLocalExplorerPrefs = (userId?: string): { prefs: UserExplorerPrefs; fromUserScope: boolean } => {
+  try {
+    const scoped = localStorage.getItem(getUserPrefStorageKey(userId));
+    if (scoped) {
+      return { prefs: sanitizeExplorerPrefs(JSON.parse(scoped)), fromUserScope: true };
+    }
+    const hasLegacy =
+      localStorage.getItem(WIN_VIEW_MODE_KEY) !== null ||
+      localStorage.getItem(WIN_SORT_FIELD_KEY) !== null ||
+      localStorage.getItem(WIN_SORT_DIR_KEY) !== null ||
+      localStorage.getItem(WIN_GROUP_FIELD_KEY) !== null ||
+      localStorage.getItem(WIN_DETAILS_PANE_KEY) !== null ||
+      localStorage.getItem(WIN_PREVIEW_PANE_KEY) !== null;
+    if (hasLegacy) {
+      return {
+        prefs: sanitizeExplorerPrefs({
+          viewMode: localStorage.getItem(WIN_VIEW_MODE_KEY),
+          sortBy: localStorage.getItem(WIN_SORT_FIELD_KEY),
+          sortDir: localStorage.getItem(WIN_SORT_DIR_KEY),
+          groupBy: localStorage.getItem(WIN_GROUP_FIELD_KEY),
+          showDetailsPane: localStorage.getItem(WIN_DETAILS_PANE_KEY) === 'true',
+          showPreviewPane: localStorage.getItem(WIN_PREVIEW_PANE_KEY) === 'true'
+        }),
+        fromUserScope: false
+      };
+    }
+  } catch {}
+  return { prefs: { ...DEFAULT_EXPLORER_PREFS }, fromUserScope: false };
+};
+
+const writeLocalExplorerPrefs = (userId: string | undefined, prefs: UserExplorerPrefs): void => {
+  try {
+    localStorage.setItem(getUserPrefStorageKey(userId), JSON.stringify(prefs));
+  } catch {}
+};
+
+const normalizeSearchClient = (value: string): string =>
+  (value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
 
 type PrintPayload =
   | { kind: 'spreadsheet'; title: string; sheets: UploadedDocumentSheet[] }
@@ -498,59 +618,32 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   } | null>(null);
 
   // Windows Explorer state: 8 visual modes, Sort (10+ criteria + native insertion), Group By, Details & Preview panes
-  const [winViewMode, setWinViewMode] = useState<WindowsViewMode>(() => {
-    try {
-      const saved = localStorage.getItem(WIN_VIEW_MODE_KEY) as WindowsViewMode | null;
-      const valid: WindowsViewMode[] = [
-        'extra_large_icons',
-        'large_icons',
-        'medium_icons',
-        'small_icons',
-        'list',
-        'details',
-        'tiles',
-        'content'
-      ];
-      return saved && valid.includes(saved) ? saved : 'medium_icons';
-    } catch {
-      return 'medium_icons';
-    }
+  const initialLocalPrefs = useMemo(() => readLocalExplorerPrefs(currentUser?.id).prefs, []);
+  const [winViewMode, setWinViewMode] = useState<WindowsViewMode>(initialLocalPrefs.viewMode);
+  const [sortBy, setSortBy] = useState<ExplorerSortField>(initialLocalPrefs.sortBy);
+  const [sortDirection, setSortDirection] = useState<ExplorerSortDirection>(initialLocalPrefs.sortDir);
+  const [groupBy, setGroupBy] = useState<ExplorerGroupField>(initialLocalPrefs.groupBy);
+  const [showDetailsPane, setShowDetailsPane] = useState<boolean>(initialLocalPrefs.showDetailsPane);
+  const [showPreviewPane, setShowPreviewPane] = useState<boolean>(initialLocalPrefs.showPreviewPane);
+  const prefsRef = useRef<UserExplorerPrefs>(initialLocalPrefs);
+  const currentUserIdRef = useRef<string | undefined>(currentUser?.id);
+  currentUserIdRef.current = currentUser?.id;
+
+  // Recursive search bar state for Hojas de Vida de Equipos
+  const [searchInput, setSearchInput] = useState<string>('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState<string>('');
+  const [searchState, setSearchState] = useState<{
+    query: string;
+    folders: Array<DocumentFolder & { folderPath?: string }>;
+    documents: Array<UploadedDocument & { folderPath?: string }>;
+    loading: boolean;
+  }>({
+    query: '',
+    folders: [],
+    documents: [],
+    loading: false
   });
-  const [sortBy, setSortBy] = useState<ExplorerSortField>(() => {
-    try {
-      return (localStorage.getItem(WIN_SORT_FIELD_KEY) as ExplorerSortField) || 'native';
-    } catch {
-      return 'native';
-    }
-  });
-  const [sortDirection, setSortDirection] = useState<ExplorerSortDirection>(() => {
-    try {
-      return localStorage.getItem(WIN_SORT_DIR_KEY) === 'desc' ? 'desc' : 'asc';
-    } catch {
-      return 'asc';
-    }
-  });
-  const [groupBy, setGroupBy] = useState<ExplorerGroupField>(() => {
-    try {
-      return (localStorage.getItem(WIN_GROUP_FIELD_KEY) as ExplorerGroupField) || 'none';
-    } catch {
-      return 'none';
-    }
-  });
-  const [showDetailsPane, setShowDetailsPane] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(WIN_DETAILS_PANE_KEY) === 'true';
-    } catch {
-      return false;
-    }
-  });
-  const [showPreviewPane, setShowPreviewPane] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(WIN_PREVIEW_PANE_KEY) === 'true';
-    } catch {
-      return false;
-    }
-  });
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   const [isViewMenuOpen, setIsViewMenuOpen] = useState(false);
   const [isSortMenuOpen, setIsSortMenuOpen] = useState(false);
@@ -652,56 +745,148 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     };
   }, [isViewMenuOpen, isSortMenuOpen, computeExplorerMenuPlacement]);
 
+  const persistUserExplorerPrefs = useCallback((next: UserExplorerPrefs) => {
+    prefsRef.current = next;
+    const uid = currentUserIdRef.current;
+    writeLocalExplorerPrefs(uid, next);
+    if (!uid) return;
+    void fetch(`/api/user-module-preferences/${encodeURIComponent(MODULE_PREF_KEY)}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-User-Id': uid
+      },
+      credentials: 'same-origin',
+      body: JSON.stringify({
+        userId: uid,
+        sortBy: next.sortBy,
+        sortDir: next.sortDir,
+        viewMode: next.viewMode,
+        groupBy: next.groupBy,
+        showDetailsPane: next.showDetailsPane,
+        showPreviewPane: next.showPreviewPane
+      })
+    }).catch((err) => {
+      console.warn('[Hojas de Vida] No se pudo sincronizar preferencia de vista con PostgreSQL:', err);
+    });
+  }, []);
+
+  const applyExplorerPrefsState = useCallback((prefs: UserExplorerPrefs) => {
+    prefsRef.current = prefs;
+    setWinViewMode(prefs.viewMode);
+    setSortBy(prefs.sortBy);
+    setSortDirection(prefs.sortDir);
+    setGroupBy(prefs.groupBy);
+    setShowDetailsPane(prefs.showDetailsPane);
+    setShowPreviewPane(prefs.showPreviewPane);
+  }, []);
+
+  // Load permanent per-user explorer preferences from PostgreSQL (all roles: admin & technicians)
+  useEffect(() => {
+    const uid = currentUser?.id;
+    const local = readLocalExplorerPrefs(uid);
+    applyExplorerPrefsState(local.prefs);
+    if (!uid) return;
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch(`/api/user-module-preferences/${encodeURIComponent(MODULE_PREF_KEY)}`, {
+          headers: { 'X-User-Id': uid },
+          credentials: 'same-origin',
+          cache: 'no-store'
+        });
+        if (!res.ok || cancelled) return;
+        const json = await res.json().catch(() => null);
+        if (cancelled || !json?.ok) return;
+        if (json.found && json.preference) {
+          const remotePrefs = sanitizeExplorerPrefs(json.preference);
+          applyExplorerPrefsState(remotePrefs);
+          writeLocalExplorerPrefs(uid, remotePrefs);
+        } else if (
+          local.fromUserScope ||
+          local.prefs.sortBy !== 'native' ||
+          local.prefs.sortDir !== 'asc' ||
+          local.prefs.viewMode !== 'medium_icons' ||
+          local.prefs.groupBy !== 'none' ||
+          local.prefs.showDetailsPane ||
+          local.prefs.showPreviewPane
+        ) {
+          // Migrate user's local preference into PostgreSQL on first load
+          persistUserExplorerPrefs(local.prefs);
+        }
+      } catch {}
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.id, applyExplorerPrefsState, persistUserExplorerPrefs]);
+
   const handleSetWinViewMode = useCallback((mode: WindowsViewMode) => {
+    const next: UserExplorerPrefs = { ...prefsRef.current, viewMode: mode };
     setWinViewMode(mode);
     setIsViewMenuOpen(false);
-    try { localStorage.setItem(WIN_VIEW_MODE_KEY, mode); } catch {}
-  }, []);
+    persistUserExplorerPrefs(next);
+  }, [persistUserExplorerPrefs]);
 
   const handleSetSortBy = useCallback((field: ExplorerSortField) => {
-    setSortBy(prev => {
-      if (prev === field && field !== 'native') {
-        setSortDirection(d => {
-          const nextDir = d === 'asc' ? 'desc' : 'asc';
-          try { localStorage.setItem(WIN_SORT_DIR_KEY, nextDir); } catch {}
-          return nextDir;
-        });
-      }
-      try { localStorage.setItem(WIN_SORT_FIELD_KEY, field); } catch {}
-      return field;
-    });
+    const prev = prefsRef.current;
+    const nextDir: ExplorerSortDirection =
+      prev.sortBy === field && field !== 'native'
+        ? (prev.sortDir === 'asc' ? 'desc' : 'asc')
+        : prev.sortDir;
+    const next: UserExplorerPrefs = { ...prev, sortBy: field, sortDir: nextDir };
+    setSortBy(field);
+    setSortDirection(nextDir);
     setIsSortMenuOpen(false);
-  }, []);
+    persistUserExplorerPrefs(next);
+  }, [persistUserExplorerPrefs]);
 
   const handleSetSortDirection = useCallback((dir: ExplorerSortDirection) => {
+    const next: UserExplorerPrefs = { ...prefsRef.current, sortDir: dir };
     setSortDirection(dir);
     setIsSortMenuOpen(false);
-    try { localStorage.setItem(WIN_SORT_DIR_KEY, dir); } catch {}
-  }, []);
+    persistUserExplorerPrefs(next);
+  }, [persistUserExplorerPrefs]);
 
   const handleSetGroupBy = useCallback((grp: ExplorerGroupField) => {
+    const next: UserExplorerPrefs = { ...prefsRef.current, groupBy: grp };
     setGroupBy(grp);
     setIsSortMenuOpen(false);
-    try { localStorage.setItem(WIN_GROUP_FIELD_KEY, grp); } catch {}
-  }, []);
+    persistUserExplorerPrefs(next);
+  }, [persistUserExplorerPrefs]);
 
   const toggleDetailsPane = useCallback(() => {
-    setShowDetailsPane(prev => {
-      const next = !prev;
-      try { localStorage.setItem(WIN_DETAILS_PANE_KEY, String(next)); } catch {}
-      return next;
-    });
+    const nextDetails = !prefsRef.current.showDetailsPane;
+    const next: UserExplorerPrefs = { ...prefsRef.current, showDetailsPane: nextDetails };
+    setShowDetailsPane(nextDetails);
     setIsViewMenuOpen(false);
-  }, []);
+    persistUserExplorerPrefs(next);
+  }, [persistUserExplorerPrefs]);
 
   const togglePreviewPane = useCallback(() => {
-    setShowPreviewPane(prev => {
-      const next = !prev;
-      try { localStorage.setItem(WIN_PREVIEW_PANE_KEY, String(next)); } catch {}
-      return next;
-    });
+    const nextPreview = !prefsRef.current.showPreviewPane;
+    const next: UserExplorerPrefs = { ...prefsRef.current, showPreviewPane: nextPreview };
+    setShowPreviewPane(nextPreview);
     setIsViewMenuOpen(false);
-  }, []);
+    persistUserExplorerPrefs(next);
+  }, [persistUserExplorerPrefs]);
+
+  // Debounced recursive search (~250ms) across ALL folders & subfolders (metadata-only)
+  useEffect(() => {
+    const trimmed = searchInput.trim();
+    if (!trimmed) {
+      setDebouncedSearchQuery('');
+      setSearchState({ query: '', folders: [], documents: [], loading: false });
+      return;
+    }
+    setSearchState((prev) => ({ ...prev, loading: true }));
+    const t = window.setTimeout(() => {
+      setDebouncedSearchQuery(trimmed);
+    }, 250);
+    return () => window.clearTimeout(t);
+  }, [searchInput]);
 
   const latestDocRef = useRef<UploadedDocument | null>(null);
   const isMountedRef = useRef<boolean>(true);
@@ -818,9 +1003,123 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     return map;
   }, [documents]);
 
+  const folderPathMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const f of folders) {
+      if (!f?.id) continue;
+      const parts: string[] = [];
+      const visited = new Set<string>();
+      let curr: DocumentFolder | undefined = f;
+      while (curr && !visited.has(curr.id)) {
+        visited.add(curr.id);
+        parts.unshift(curr.name || 'Carpeta');
+        const pid = getEffectiveParentId(curr);
+        curr = pid ? folderMap.get(pid) : undefined;
+      }
+      map.set(f.id, parts.join(' / '));
+    }
+    return map;
+  }, [folders, folderMap, getEffectiveParentId]);
+
+  const isSearchActive = searchInput.trim().length > 0;
+
+  useEffect(() => {
+    const q = debouncedSearchQuery.trim();
+    if (!q) return;
+
+    const controller = new AbortController();
+    let cancelled = false;
+
+    const runLocalFallback = () => {
+      const norm = normalizeSearchClient(q);
+      const localFolders = folders
+        .filter((f) => {
+          if (!f) return false;
+          const hay = normalizeSearchClient(`${f.name || ''} ${f.description || ''} ${f.category || ''}`);
+          return hay.includes(norm);
+        })
+        .map((f) => {
+          const pid = getEffectiveParentId(f);
+          return {
+            ...f,
+            folderPath: pid ? (folderPathMap.get(pid) || 'Raíz') : 'Raíz'
+          };
+        });
+      const localDocs = documents
+        .filter((d) => {
+          if (!d) return false;
+          const hay = normalizeSearchClient(`${d.name || ''} ${d.title || ''} ${d.category || ''} ${d.notes || ''}`);
+          return hay.includes(norm);
+        })
+        .map((d) => ({
+          ...d,
+          folderPath: d.folderId ? (folderPathMap.get(d.folderId) || 'Raíz') : 'Raíz'
+        }));
+      if (!cancelled) {
+        setSearchState({ query: q, folders: localFolders, documents: localDocs, loading: false });
+      }
+    };
+
+    void (async () => {
+      try {
+        const res = await fetch(`/api/equipment-docs/search?q=${encodeURIComponent(q)}`, {
+          credentials: 'same-origin',
+          cache: 'no-store',
+          signal: controller.signal
+        });
+        if (!res.ok) {
+          runLocalFallback();
+          return;
+        }
+        const json = await res.json().catch(() => null);
+        if (cancelled) return;
+        if (json?.ok && Array.isArray(json.folders) && Array.isArray(json.documents)) {
+          setSearchState({
+            query: q,
+            folders: json.folders,
+            documents: json.documents,
+            loading: false
+          });
+        } else {
+          runLocalFallback();
+        }
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || cancelled) return;
+        runLocalFallback();
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [debouncedSearchQuery, folders, documents, folderPathMap, getEffectiveParentId]);
+
+  const entryFolderPathMap = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!isSearchActive) return map;
+    for (const f of searchState.folders) {
+      map.set(`folder:${f.id}`, f.folderPath || 'Raíz');
+    }
+    for (const d of searchState.documents) {
+      map.set(`file:${d.id}`, d.folderPath || 'Raíz');
+    }
+    return map;
+  }, [isSearchActive, searchState.folders, searchState.documents]);
+
+  const isWaitingSearchResults =
+    isSearchActive && (searchState.loading || searchState.query !== searchInput.trim());
+
+  const displayedFolders = isSearchActive
+    ? (isWaitingSearchResults ? [] : searchState.folders)
+    : childFolders;
+  const displayedDocuments = isSearchActive
+    ? (isWaitingSearchResults ? [] : searchState.documents)
+    : currentFolderDocuments;
+
   const unifiedExplorerEntries = useMemo(
-    () => buildUnifiedExplorerEntries(childFolders, currentFolderDocuments, foldersCountByParent, docsByFolderId),
-    [childFolders, currentFolderDocuments, foldersCountByParent, docsByFolderId]
+    () => buildUnifiedExplorerEntries(displayedFolders, displayedDocuments, foldersCountByParent, docsByFolderId),
+    [displayedFolders, displayedDocuments, foldersCountByParent, docsByFolderId]
   );
 
   const sortedExplorerEntries = useMemo(
@@ -853,13 +1152,19 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   }, [selectedExplorerEntry?.kind, selectedExplorerEntry?.id]);
 
   const storeDoc = useMemo(() => {
-    if (!currentFolderDocuments || currentFolderDocuments.length === 0) return null;
     if (activeDocId) {
-      const found = currentFolderDocuments.find(d => d.id === activeDocId);
-      if (found) return found;
+      const inCurrent = currentFolderDocuments.find(d => d.id === activeDocId);
+      if (inCurrent) return inCurrent;
+      if (isSearchActive) {
+        const inAll = documents.find(d => d.id === activeDocId);
+        if (inAll) return inAll;
+        const inSearch = searchState.documents.find(d => d.id === activeDocId);
+        if (inSearch) return inSearch;
+      }
     }
+    if (!currentFolderDocuments || currentFolderDocuments.length === 0) return null;
     return currentFolderDocuments[0];
-  }, [currentFolderDocuments, activeDocId]);
+  }, [currentFolderDocuments, activeDocId, isSearchActive, documents, searchState.documents]);
 
   const handleCloseViewerModal = useCallback(() => {
     setIsFullscreen(false);
@@ -873,6 +1178,30 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       isMountedRef.current = false;
     };
   }, []);
+
+  // Lock background scroll & support Escape close while any viewer modal is open
+  const hasViewerDoc = Boolean(draftDoc || storeDoc);
+  useEffect(() => {
+    if (!isViewerModalOpen || !hasViewerDoc) return;
+    const prevBodyOverflow = document.body.style.overflow;
+    const scrollContainer = document.getElementById('app-scroll-container');
+    const prevContainerOverflow = scrollContainer ? scrollContainer.style.overflow : '';
+    document.body.style.overflow = 'hidden';
+    if (scrollContainer) scrollContainer.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsFullscreen(false);
+        setIsViewerModalOpen(false);
+        setReparsedSheetsState(null);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.body.style.overflow = prevBodyOverflow;
+      if (scrollContainer) scrollContainer.style.overflow = prevContainerOverflow;
+    };
+  }, [isViewerModalOpen, hasViewerDoc]);
 
   // Synchronize storeDoc -> draftDoc (100% read-only for Excel; hydrates deferred sheets automatically)
   useEffect(() => {
@@ -1124,6 +1453,8 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
 
           if (docxBodyRef.current) {
             try {
+              const { renderAsync: renderDocxAsync } = await import('docx-preview');
+              if (cancelled || !docxBodyRef.current) return;
               await renderDocxAsync(buffer, docxBodyRef.current, docxStyleRef.current || undefined, {
                 className: 'docx',
                 inWrapper: true,
@@ -1590,7 +1921,11 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       try {
         const loaded = await loadDocumentBinary(currentDoc);
         if (!loaded) return;
-        pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+        const [pdfjsLib, pdfWorkerMod] = await Promise.all([
+          import('pdfjs-dist'),
+          import('pdfjs-dist/build/pdf.worker.min.mjs?url')
+        ]);
+        pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerMod.default;
         const loadingTask = pdfjsLib.getDocument({
           data: new Uint8Array(loaded.buffer.slice(0)),
           cMapUrl: '/pdfjs/cmaps/',
@@ -1868,18 +2203,60 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       {!isFullscreen && (
         <div className="bg-white rounded-2xl border border-slate-200 overflow-visible">
           {/* Explorer Command Bar */}
-          <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2.5 rounded-t-2xl">
+          <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 rounded-t-2xl">
             <div className="flex items-center gap-2 min-w-0">
               <FolderOpen className="w-4 h-4 text-amber-500 shrink-0" />
               <h4 className="text-sm font-bold text-slate-900 truncate">
-                {activeFolder ? activeFolder.name : 'Explorador de Archivos y Carpetas'}
+                {isSearchActive
+                  ? `Resultados de búsqueda`
+                  : (activeFolder ? activeFolder.name : 'Explorador de Archivos y Carpetas')}
               </h4>
               <span className="text-[11px] font-semibold text-slate-500 tabular-nums whitespace-nowrap">
-                ({childFolders.length} {childFolders.length === 1 ? 'carpeta' : 'carpetas'} • {currentFolderDocuments.length} {currentFolderDocuments.length === 1 ? 'archivo' : 'archivos'})
+                ({displayedFolders.length} {displayedFolders.length === 1 ? 'carpeta' : 'carpetas'} • {displayedDocuments.length} {displayedDocuments.length === 1 ? 'archivo' : 'archivos'})
               </span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 flex-1 lg:flex-initial lg:justify-end">
+              {/* Buscador recursivo en todas las carpetas y subcarpetas */}
+              <div className="relative flex-1 sm:flex-initial sm:w-64 md:w-72 min-w-[180px]">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  value={searchInput}
+                  onChange={(e) => setSearchInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape' && searchInput) {
+                      e.stopPropagation();
+                      setSearchInput('');
+                      setDebouncedSearchQuery('');
+                    }
+                  }}
+                  placeholder="Buscar carpetas o archivos..."
+                  aria-label="Buscar carpetas o archivos en Hojas de Vida de Equipos"
+                  className="w-full h-8 pl-8 pr-8 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15 transition-all"
+                />
+                {searchInput && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchInput('');
+                      setDebouncedSearchQuery('');
+                      searchInputRef.current?.focus();
+                    }}
+                    title="Limpiar búsqueda"
+                    aria-label="Limpiar búsqueda"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer transition-colors"
+                  >
+                    {isWaitingSearchResults ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+                    ) : (
+                      <X className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                )}
+              </div>
+
               {/* Menú Desplegable: ORDENAR */}
               <div ref={sortMenuRef} className="relative">
                 <button
@@ -2172,11 +2549,18 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
           {/* Unified Folders + Files Canvas + Optional Details / Preview Side Panes */}
           <div className={`p-4 flex flex-col ${showDetailsPane || showPreviewPane ? 'lg:flex-row gap-4' : ''}`}>
             <div className="flex-1 min-w-0 space-y-5">
-              {sortedExplorerEntries.length === 0 ? (
-                <div className="text-center py-8 text-slate-500 text-xs border border-dashed border-slate-200 rounded-xl bg-slate-50/50">
-                  {activeFolder
-                    ? `La carpeta "${activeFolder.name}" está vacía. Sube archivos o crea una subcarpeta.`
-                    : 'No hay carpetas ni archivos creados todavía. Crea una carpeta o sube un archivo para comenzar.'}
+              {isWaitingSearchResults ? (
+                <div className="flex items-center justify-center gap-2 py-10 text-slate-500 text-xs border border-dashed border-slate-200 rounded-xl bg-slate-50/50">
+                  <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
+                  <span>Buscando "{searchInput.trim()}" en todas las carpetas...</span>
+                </div>
+              ) : sortedExplorerEntries.length === 0 ? (
+                <div className="text-center py-8 px-4 text-slate-500 text-xs border border-dashed border-slate-200 rounded-xl bg-slate-50/50">
+                  {isSearchActive
+                    ? `No se encontraron carpetas ni archivos para "${searchInput.trim()}"`
+                    : (activeFolder
+                      ? `La carpeta "${activeFolder.name}" está vacía. Sube archivos o crea una subcarpeta.`
+                      : 'No hay carpetas ni archivos creados todavía. Crea una carpeta o sube un archivo para comenzar.')}
                 </div>
               ) : (
                 groupedExplorerEntries.map((group) => {
@@ -2184,6 +2568,10 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                     if (entry.kind === 'folder') {
                       if (renamingFolderId !== entry.id) {
                         onSelectFolder(entry.id);
+                        if (isSearchActive) {
+                          setSearchInput('');
+                          setDebouncedSearchQuery('');
+                        }
                       }
                     } else {
                       onSelectDocument(entry.id);
@@ -2497,11 +2885,18 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                                     <td className="px-3 py-2 font-bold text-slate-900 max-w-[260px]">
                                       <div className="flex items-center gap-2 min-w-0">
                                         {renderEntryGlyph(entry, 'xs')}
-                                        <div className="min-w-0 flex-1">
-                                          {renderInlineFolderRename(entry) || (
-                                            <span className="truncate block" title={entry.name}>{entry.name}</span>
-                                          )}
-                                        </div>
+                                          <div className="min-w-0 flex-1">
+                                            {renderInlineFolderRename(entry) || (
+                                              <>
+                                                <span className="truncate block" title={entry.name}>{entry.name}</span>
+                                                {isSearchActive && entryFolderPathMap.get(`${entry.kind}:${entry.id}`) && (
+                                                  <span className="text-[10px] font-medium text-emerald-700 truncate block" title={`Ubicación: ${entryFolderPathMap.get(`${entry.kind}:${entry.id}`)}`}>
+                                                    {entryFolderPathMap.get(`${entry.kind}:${entry.id}`)}
+                                                  </span>
+                                                )}
+                                              </>
+                                            )}
+                                          </div>
                                       </div>
                                     </td>
                                     <td className="px-3 py-2 whitespace-nowrap">
@@ -2555,6 +2950,11 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                                       </div>
                                     )}
                                     <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500 tabular-nums">
+                                      {isSearchActive && entryFolderPathMap.get(`${entry.kind}:${entry.id}`) && (
+                                        <span className="text-emerald-700 font-semibold">
+                                          Carpeta: {entryFolderPathMap.get(`${entry.kind}:${entry.id}`)}
+                                        </span>
+                                      )}
                                       <span>Tipo: <strong className="text-slate-700">{entry.typeLabel}</strong></span>
                                       <span>Tamaño: <strong className="text-slate-700">{entry.sizeDisplay}</strong></span>
                                       <span>Autor: <strong className="text-slate-700">{entry.author}</strong></span>
@@ -2589,9 +2989,16 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                                   {renderEntryGlyph(entry, 'xs')}
                                   <div className="min-w-0 flex-1">
                                     {renderInlineFolderRename(entry) || (
-                                      <span className="text-xs font-semibold text-slate-900 truncate block" title={entry.name}>
-                                        {entry.name}
-                                      </span>
+                                      <>
+                                        <span className="text-xs font-semibold text-slate-900 truncate block" title={entry.name}>
+                                          {entry.name}
+                                        </span>
+                                        {isSearchActive && entryFolderPathMap.get(`${entry.kind}:${entry.id}`) && (
+                                          <span className="text-[10px] font-medium text-emerald-700 truncate block" title={`Ubicación: ${entryFolderPathMap.get(`${entry.kind}:${entry.id}`)}`}>
+                                            {entryFolderPathMap.get(`${entry.kind}:${entry.id}`)}
+                                          </span>
+                                        )}
+                                      </>
                                     )}
                                   </div>
                                 </div>
@@ -2620,14 +3027,18 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                                 {renderEntryGlyph(entry, 'sm')}
                                 <div className="min-w-0 flex-1">
                                   {renderInlineFolderRename(entry) || (
-                                    <>
-                                      <p className="text-[11px] font-bold text-slate-900 truncate" title={entry.name}>
-                                        {entry.name}
-                                      </p>
-                                      <p className="text-[10px] text-slate-500 truncate">{entry.sizeDisplay}</p>
-                                    </>
-                                  )}
-                                </div>
+                                      <>
+                                        <p className="text-[11px] font-bold text-slate-900 truncate" title={entry.name}>
+                                          {entry.name}
+                                        </p>
+                                        <p className="text-[10px] text-slate-500 truncate">
+                                          {isSearchActive && entryFolderPathMap.get(`${entry.kind}:${entry.id}`)
+                                            ? entryFolderPathMap.get(`${entry.kind}:${entry.id}`)
+                                            : entry.sizeDisplay}
+                                        </p>
+                                      </>
+                                    )}
+                                  </div>
                               </div>
                             );
                           })}
@@ -2655,6 +3066,11 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                                     {renderInlineFolderRename(entry) || (
                                       <>
                                         <p className="text-xs font-bold text-slate-900 truncate" title={entry.name}>{entry.name}</p>
+                                        {isSearchActive && entryFolderPathMap.get(`${entry.kind}:${entry.id}`) && (
+                                          <p className="text-[10px] font-semibold text-emerald-700 truncate" title={`Ubicación: ${entryFolderPathMap.get(`${entry.kind}:${entry.id}`)}`}>
+                                            {entryFolderPathMap.get(`${entry.kind}:${entry.id}`)}
+                                          </p>
+                                        )}
                                         <p className="text-[11px] text-slate-500 truncate">{entry.typeLabel}</p>
                                         <p className="text-[11px] text-slate-500 tabular-nums truncate">
                                           {entry.sizeDisplay} • {entry.status}
@@ -2710,6 +3126,11 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                                         <p className="text-xs font-bold text-slate-900 truncate" title={entry.name}>
                                           {entry.name}
                                         </p>
+                                        {isSearchActive && entryFolderPathMap.get(`${entry.kind}:${entry.id}`) && (
+                                          <p className="text-[10px] font-semibold text-emerald-700 truncate mt-0.5" title={`Ubicación: ${entryFolderPathMap.get(`${entry.kind}:${entry.id}`)}`}>
+                                            {entryFolderPathMap.get(`${entry.kind}:${entry.id}`)}
+                                          </p>
+                                        )}
                                         <p className="text-[11px] text-slate-500 tabular-nums truncate mt-0.5">
                                           {entry.kind === 'folder'
                                             ? entry.sizeDisplay
@@ -3155,39 +3576,57 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         currentVisualType === 'word' ||
         /\.(xlsx|xls|xlsm|xlsb|ods|csv|docx|doc|odt|pptx|ppt|odp)$/i.test(currentDoc.name || '')
       ) && (
-        <OnlyOfficeExcelViewer
-          key={`onlyoffice-${currentDoc.id}__${currentDocVersionKey || '0'}__${currentDoc.sizeBytes || 0}`}
-          fileId={currentDoc.id}
-          fileName={currentDoc.name}
-          versionKey={`${currentDocVersionKey || '0'}-${currentDoc.sizeBytes || 0}`}
-          downloadUrl={`/api/uploaded-documents/${encodeURIComponent(currentDoc.id)}/download`}
-          onDownloadOriginal={() => handleOpenInComputerExcel(currentDoc)}
-          onClose={() => { void handleCloseViewerModal(); }}
-          initialMode="edit"
-          allowEdit={true}
-          userName={currentUser?.displayName || currentUser?.email}
-          userId={currentUser?.id}
-        />
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-[2300] bg-slate-100 flex flex-col items-center justify-center gap-2.5 text-slate-700 text-xs font-semibold">
+              <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
+              <span>Abriendo "{currentDoc.name}"...</span>
+            </div>
+          }
+        >
+          <OnlyOfficeExcelViewer
+            key={`onlyoffice-${currentDoc.id}__${currentDoc.sha256 || currentDoc.version || '0'}`}
+            fileId={currentDoc.id}
+            fileName={currentDoc.name}
+            versionKey={String(currentDoc.sha256 || currentDoc.version || '0')}
+            downloadUrl={`/api/uploaded-documents/${encodeURIComponent(currentDoc.id)}/download`}
+            onDownloadOriginal={() => handleOpenInComputerExcel(currentDoc)}
+            onClose={() => { void handleCloseViewerModal(); }}
+            initialMode="edit"
+            allowEdit={true}
+            userName={currentUser?.displayName || currentUser?.email}
+            userId={currentUser?.id}
+          />
+        </Suspense>
       )}
 
       {isViewerModalOpen && currentDoc && currentVisualType === 'pdf' && (
-        <UniversalPdfViewer
-          key={`pdf-${currentDoc.id}__${currentDocVersionKey || '0'}__${currentDoc.sizeBytes || 0}`}
-          docId={currentDoc.id}
-          storedFileId={currentDoc.storedFileId}
-          updatedAt={currentDoc.updatedAt}
-          sha256={currentDoc.sha256}
-          version={currentDoc.version}
-          rawBase64={currentDoc.rawBase64}
-          viewUrl={inlineDocumentViewUrl || undefined}
-          downloadUrl={`/api/uploaded-documents/${encodeURIComponent(currentDoc.id)}/download`}
-          fileName={currentDoc.name}
-          userName={currentUser?.displayName || currentUser?.email}
-          userId={currentUser?.id}
-          onDownloadOriginal={() => handleOpenInComputerExcel(currentDoc)}
-          onClose={() => { void handleCloseViewerModal(); }}
-          onReplaceMissingFile={handleReplaceMissingBinary}
-        />
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-[2300] bg-slate-900/95 flex flex-col items-center justify-center gap-2.5 text-slate-100 text-xs font-semibold">
+              <Loader2 className="w-7 h-7 animate-spin text-emerald-400" />
+              <span>Abriendo "{currentDoc.name}"...</span>
+            </div>
+          }
+        >
+          <UniversalPdfViewer
+            key={`pdf-${currentDoc.id}__${currentDoc.sha256 || currentDoc.version || '0'}`}
+            docId={currentDoc.id}
+            storedFileId={currentDoc.storedFileId}
+            updatedAt={currentDoc.updatedAt}
+            sha256={currentDoc.sha256}
+            version={currentDoc.version}
+            rawBase64={currentDoc.rawBase64}
+            viewUrl={inlineDocumentViewUrl || undefined}
+            downloadUrl={`/api/uploaded-documents/${encodeURIComponent(currentDoc.id)}/download`}
+            fileName={currentDoc.name}
+            userName={currentUser?.displayName || currentUser?.email}
+            userId={currentUser?.id}
+            onDownloadOriginal={() => handleOpenInComputerExcel(currentDoc)}
+            onClose={() => { void handleCloseViewerModal(); }}
+            onReplaceMissingFile={handleReplaceMissingBinary}
+          />
+        </Suspense>
       )}
 
       {/* Main High-Fidelity Universal Integrated Document Studio / Viewer Modal (Images, Video, Audio, Text, Other) */}
@@ -3199,18 +3638,18 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         !/\.(xlsx|xls|xlsm|xlsb|ods|csv|docx|doc|odt|pptx|ppt|odp)$/i.test(currentDoc.name || '') && (
         <div
           onClick={() => { void handleCloseViewerModal(); }}
-          className="fixed inset-0 z-[2150] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-1.5 sm:p-4"
+          className="fixed inset-0 z-[2150] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-1.5 sm:p-4 overflow-hidden"
         >
           <div
             onClick={(e) => e.stopPropagation()}
             className={`bg-white border border-slate-200 shadow-2xl overflow-hidden flex flex-col ${
               isFullscreen
-                ? 'w-full h-full rounded-none sm:rounded-2xl'
-                : 'w-full max-w-7xl max-h-[94vh] rounded-2xl'
+                ? 'w-full h-[100dvh] rounded-none sm:rounded-2xl'
+                : 'w-full max-w-7xl h-[94dvh] max-h-[94dvh] rounded-2xl'
             }`}
           >
-            {/* Fixed Sticky Viewer Header Bar */}
-            <div className="relative p-3 sm:p-4 border-b border-slate-200 bg-slate-50/95 backdrop-blur-sm flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5 shrink-0 sticky top-0 z-20">
+            {/* Fixed Viewer Header Bar */}
+            <div className="relative z-20 p-3 sm:p-4 border-b border-slate-200 bg-slate-50/95 backdrop-blur-sm flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5 shrink-0">
               <div className="min-w-0 flex items-start sm:items-center gap-2.5">
                 <button
                   type="button"
@@ -3351,11 +3790,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
 
             {/* Interactive Renderer for Images, Video, Audio, Text & Other */}
             {missingBinaryError ? (
-              <div
-                className={`w-full bg-slate-50 flex flex-col items-center justify-center p-6 text-center gap-3 ${
-                  isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[420px]'
-                }`}
-              >
+              <div className="w-full flex-1 min-h-0 overflow-auto overscroll-contain bg-slate-50 flex flex-col items-center justify-center p-6 text-center gap-3">
                 <div className="w-12 h-12 rounded-2xl bg-rose-50 border border-rose-200 flex items-center justify-center">
                   <AlertCircle className="w-6 h-6 text-rose-500" />
                 </div>
@@ -3408,9 +3843,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                 onTouchEnd={() => {
                   pinchStartDistRef.current = null;
                 }}
-                className={`w-full bg-slate-900/95 flex items-center justify-center p-4 overflow-auto overscroll-contain excel-precision-scroll ${
-                  isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[440px]'
-                }`}
+                className="w-full flex-1 min-h-0 bg-slate-900/95 flex items-center justify-center p-4 overflow-auto overscroll-contain excel-precision-scroll"
               >
                 {previewBlobUrl || inlineDocumentViewUrl ? (
                   <img
@@ -3430,11 +3863,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                 )}
               </div>
             ) : currentVisualType === 'svg' ? (
-              <div
-                className={`w-full bg-slate-100 flex items-center justify-center p-6 overflow-auto overscroll-contain excel-precision-scroll ${
-                  isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[440px]'
-                }`}
-              >
+              <div className="w-full flex-1 min-h-0 bg-slate-100 flex items-center justify-center p-6 overflow-auto overscroll-contain excel-precision-scroll">
                 {svgSanitizedHtml ? (
                   <div
                     style={{
@@ -3452,11 +3881,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                 )}
               </div>
             ) : currentVisualType === 'video' ? (
-              <div
-                className={`w-full bg-slate-950 flex flex-col items-center justify-center p-4 overflow-auto ${
-                  isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[440px]'
-                }`}
-              >
+              <div className="w-full flex-1 min-h-0 bg-slate-950 flex flex-col items-center justify-center p-4 overflow-auto overscroll-contain">
                 {previewBlobUrl || inlineDocumentViewUrl ? (
                   <video
                     key={currentDoc.id}
@@ -3476,7 +3901,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                 )}
               </div>
             ) : currentVisualType === 'audio' ? (
-              <div className="p-8 sm:p-12 bg-slate-50 flex flex-col items-center justify-center gap-5 min-h-[320px]">
+              <div className="w-full flex-1 min-h-0 overflow-auto overscroll-contain p-8 sm:p-12 bg-slate-50 flex flex-col items-center justify-center gap-5">
                 <div className="w-16 h-16 rounded-2xl bg-cyan-100 border border-cyan-200 text-cyan-700 flex items-center justify-center shadow-sm">
                   <Music className="w-8 h-8" />
                 </div>
@@ -3501,7 +3926,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                 )}
               </div>
             ) : currentVisualType === 'text' ? (
-              <div className={`w-full bg-slate-900 text-slate-100 overflow-auto overscroll-contain p-5 excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[460px]'}`}>
+              <div className="w-full flex-1 min-h-0 bg-slate-900 text-slate-100 overflow-auto overscroll-contain p-5 excel-precision-scroll">
                 {isHydratingDoc || isDecodingPreview ? (
                   <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-300">
                     <Loader2 className="w-5 h-5 animate-spin text-emerald-400" />
@@ -3517,7 +3942,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                 )}
               </div>
             ) : (
-              <div className={`w-full bg-slate-100 overflow-auto overscroll-contain p-4 sm:p-6 excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[440px]'}`}>
+              <div className="w-full flex-1 min-h-0 bg-slate-100 overflow-auto overscroll-contain p-4 sm:p-6 excel-precision-scroll">
                 {isHydratingDoc || isDecodingPreview ? (
                   <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
                     <Loader2 className="w-5 h-5 animate-spin text-emerald-600" />

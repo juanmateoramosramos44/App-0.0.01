@@ -94,11 +94,28 @@ app.use(compression({
     const urlPath = req.path || '';
     if (
       urlPath.startsWith('/api/files/') ||
+      urlPath.startsWith('/api/archivos/') ||
       urlPath.includes('/view') ||
+      urlPath.includes('/ver') ||
       urlPath.includes('/download') ||
+      urlPath.includes('/descargar') ||
       urlPath.includes('/content') ||
       urlPath.includes('/preview') ||
       urlPath === '/api/events'
+    ) {
+      return false;
+    }
+    const contentType = String(res.getHeader('Content-Type') || '').toLowerCase();
+    if (
+      contentType.includes('pdf') ||
+      contentType.startsWith('image/') ||
+      contentType.startsWith('video/') ||
+      contentType.startsWith('audio/') ||
+      contentType.includes('spreadsheetml') ||
+      contentType.includes('wordprocessingml') ||
+      contentType.includes('presentationml') ||
+      contentType.includes('zip') ||
+      contentType.includes('octet-stream')
     ) {
       return false;
     }
@@ -109,11 +126,16 @@ const uploadMemory = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 25 * 1024 * 1024 }
 });
+const MAX_DOCUMENT_UPLOAD_BYTES = 50 * 1024 * 1024;
+const uploadDocumentMemory = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_DOCUMENT_UPLOAD_BYTES, files: 1 }
+});
 
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
-app.use('/api/files', express.raw({ type: 'application/octet-stream', limit: '25mb' }));
-app.use('/api/uploaded-documents', express.raw({ type: 'application/octet-stream', limit: '25mb' }));
+app.use('/api/files', express.raw({ type: 'application/octet-stream', limit: '50mb' }));
+app.use('/api/uploaded-documents', express.raw({ type: 'application/octet-stream', limit: '50mb' }));
 
 // Enterprise Security Headers Middleware (Zero-Trust Hardening)
 app.use((req, res, next) => {
@@ -558,6 +580,24 @@ async function initPostgresSchema() {
           CREATE INDEX IF NOT EXISTS idx_tasks_review_status ON tasks(review_status);
           CREATE INDEX IF NOT EXISTS idx_uploaded_docs_updated ON uploaded_documents(updated_at DESC);
           CREATE INDEX IF NOT EXISTS idx_uploaded_docs_stored_file_id ON uploaded_documents(stored_file_id);
+          CREATE INDEX IF NOT EXISTS idx_uploaded_docs_folder_id ON uploaded_documents((data->>'folderId'));
+          CREATE INDEX IF NOT EXISTS idx_uploaded_docs_name_lower ON uploaded_documents(LOWER(COALESCE(data->>'name', '')));
+          CREATE INDEX IF NOT EXISTS idx_doc_folders_parent_id ON document_folders(parent_folder_id);
+          CREATE INDEX IF NOT EXISTS idx_doc_folders_name_lower ON document_folders(LOWER(COALESCE(data->>'name', '')));
+          CREATE INDEX IF NOT EXISTS idx_document_blobs_updated_at ON document_blobs(updated_at DESC);
+          CREATE TABLE IF NOT EXISTS user_module_preferences (
+            user_id VARCHAR(255) NOT NULL,
+            module_key VARCHAR(100) NOT NULL,
+            sort_by VARCHAR(64) NOT NULL DEFAULT 'native',
+            sort_dir VARCHAR(10) NOT NULL DEFAULT 'asc',
+            view_mode VARCHAR(64) NOT NULL DEFAULT 'medium_icons',
+            group_by VARCHAR(64) NOT NULL DEFAULT 'none',
+            show_details_pane BOOLEAN NOT NULL DEFAULT FALSE,
+            show_preview_pane BOOLEAN NOT NULL DEFAULT FALSE,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (user_id, module_key)
+          );
+          CREATE INDEX IF NOT EXISTS idx_user_module_prefs_user ON user_module_preferences(user_id);
           CREATE INDEX IF NOT EXISTS idx_round_photos_stored_file_id ON round_photos(stored_file_id);
           CREATE UNIQUE INDEX IF NOT EXISTS idx_round_photos_round_client_uniq ON round_photos(round_id, client_photo_id) WHERE client_photo_id IS NOT NULL;
           CREATE INDEX IF NOT EXISTS idx_stored_files_checksum ON stored_files(checksum);
@@ -1134,7 +1174,7 @@ async function loadPostgresIntoMemory(client: any) {
         tables.map(async (t) => {
           const sql =
             t.name === 'uploaded_documents'
-              ? `SELECT id, data FROM uploaded_documents ORDER BY COALESCE(NULLIF(data->>'uploadDate',''), updated_at::text) ASC, updated_at ASC`
+              ? `SELECT id, (data - 'rawBase64' - 'masterRawBase64') AS data FROM uploaded_documents ORDER BY COALESCE(NULLIF(data->>'uploadDate',''), updated_at::text) ASC, updated_at ASC`
               : t.name === 'document_folders'
                 ? `SELECT id, data FROM document_folders ORDER BY COALESCE(NULLIF(data->>'createdAt',''), updated_at::text) ASC, updated_at ASC`
                 : `SELECT id, data FROM ${t.name}`;
@@ -3158,7 +3198,7 @@ app.get("/api/data", async (req, res) => {
 
       const docsQueryPromise = isLite
         ? pgPool.query(PG_UPLOADED_DOCS_LITE_SQL).catch(() => null)
-        : pgPool.query(`SELECT id, data FROM uploaded_documents ORDER BY COALESCE(NULLIF(data->>'uploadDate',''), updated_at::text) ASC, updated_at ASC`).catch(() => null);
+        : pgPool.query(`SELECT id, (data - 'rawBase64' - 'masterRawBase64') AS data FROM uploaded_documents ORDER BY COALESCE(NULLIF(data->>'uploadDate',''), updated_at::text) ASC, updated_at ASC`).catch(() => null);
 
       const [
         qDeleted,
@@ -4521,15 +4561,20 @@ async function upsertStoredFileBinaryServer(
     );
     const row = q.rows?.[0];
     const byteSize = Number(row?.byte_size || 0);
-    if (!row || !Number.isFinite(byteSize) || byteSize <= 0) {
-      throw new Error('Verificación BYTEA falló en PostgreSQL (byte_size <= 0)');
+    if (!row || !Number.isFinite(byteSize) || byteSize <= 0 || byteSize !== fileSize) {
+      throw new Error(`Verificación BYTEA falló en PostgreSQL (esperado=${fileSize} bytes, confirmado=${byteSize} bytes)`);
     }
     verifiedByteSize = byteSize;
     verifiedUpdatedAt = row.updated_at ? new Date(row.updated_at).toISOString() : verifiedUpdatedAt;
     verifiedVersion = Number(row.version || 1);
 
-    // Sincronizar también en tablas dedicadas document_blobs + document_versions (sin afectar metadatos)
+    // Sincronizar también en tablas dedicadas document_blobs + document_versions usando SAVEPOINT
+    // para que cualquier advertencia secundaria NUNCA aborte la transacción principal (25P02).
+    const savepointName = 'sp_doc_blobs_sync';
+    let hasSavepoint = false;
     try {
+      await runner.query(`SAVEPOINT ${savepointName}`);
+      hasSavepoint = true;
       const blobQ = await runner.query(
         `INSERT INTO document_blobs (file_id, file_data, mime_type, size_bytes, sha256, original_filename, version, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
@@ -4541,21 +4586,37 @@ async function upsertStoredFileBinaryServer(
            original_filename = EXCLUDED.original_filename,
            version = GREATEST(COALESCE(document_blobs.version, 0) + 1, EXCLUDED.version),
            updated_at = CURRENT_TIMESTAMP
-         RETURNING version, updated_at`,
+         RETURNING version, updated_at, OCTET_LENGTH(file_data) AS byte_size`,
         [fileId, buffer, safeMime, fileSize, checksum, safeName, verifiedVersion]
       );
-      const blobVer = Number(blobQ.rows?.[0]?.version || verifiedVersion);
+      const blobRow = blobQ.rows?.[0];
+      const blobByteSize = Number(blobRow?.byte_size || 0);
+      if (blobByteSize > 0 && blobByteSize === fileSize) {
+        verifiedByteSize = blobByteSize;
+      }
+      const blobVer = Number(blobRow?.version || verifiedVersion);
       verifiedVersion = Math.max(verifiedVersion, blobVer);
-      if (blobQ.rows?.[0]?.updated_at) {
-        verifiedUpdatedAt = new Date(blobQ.rows[0].updated_at).toISOString();
+      if (blobRow?.updated_at) {
+        verifiedUpdatedAt = new Date(blobRow.updated_at).toISOString();
       }
       await runner.query(
         `INSERT INTO document_versions (file_id, version, file_data, mime_type, size_bytes, sha256, original_filename, source, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_TIMESTAMP)`,
         [fileId, verifiedVersion, buffer, safeMime, fileSize, checksum, safeName, entityType || 'upload']
       );
+      await runner.query(`RELEASE SAVEPOINT ${savepointName}`);
+      hasSavepoint = false;
     } catch (blobErr: any) {
-      console.warn('[PostgreSQL] Notice syncing document_blobs/document_versions:', blobErr?.message || blobErr);
+      if (hasSavepoint) {
+        try { await runner.query(`ROLLBACK TO SAVEPOINT ${savepointName}`); } catch {}
+        try { await runner.query(`RELEASE SAVEPOINT ${savepointName}`); } catch {}
+      }
+      console.error('[PostgreSQL] Error sincronizando document_blobs/document_versions:', {
+        fileId,
+        code: blobErr?.code,
+        detail: blobErr?.detail,
+        message: blobErr?.message || blobErr
+      });
     }
   };
 
@@ -7467,7 +7528,312 @@ const handleUpdateShiftSwapRoute = async (req: express.Request, res: express.Res
 app.put("/api/shift-swaps/:id", handleUpdateShiftSwapRoute);
 app.patch("/api/shift-swaps/:id", handleUpdateShiftSwapRoute);
 
-// Uploaded Documents
+// Accent-insensitive text normalization helper (zero dependency on PostgreSQL unaccent extension)
+const ACCENT_FROM_SQL = 'áéíóúàèìòùäëïöüâêîôûñçÁÉÍÓÚÀÈÌÒÙÄËÏÖÜÂÊÎÔÛÑÇ';
+const ACCENT_TO_SQL   = 'aeiouaeiouaeiouaeiouncaeiouaeiouaeiouaeiounc';
+function normalizeSearchTextServer(value: string): string {
+  return String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+function buildFolderPathMapServer(folders: Array<{ id: string; name: string; parentFolderId?: string | null }>): Map<string, string> {
+  const byId = new Map<string, { id: string; name: string; parentFolderId?: string | null }>();
+  for (const f of folders) {
+    if (f && f.id) byId.set(f.id, f);
+  }
+  const pathMap = new Map<string, string>();
+  const resolvePath = (folderId: string): string => {
+    if (pathMap.has(folderId)) return pathMap.get(folderId)!;
+    const parts: string[] = [];
+    const seen = new Set<string>();
+    let currId: string | null | undefined = folderId;
+    while (currId && !seen.has(currId)) {
+      const node = byId.get(currId);
+      if (!node) break;
+      seen.add(currId);
+      parts.unshift(node.name || 'Carpeta');
+      currId = node.parentFolderId && node.parentFolderId !== node.id && byId.has(node.parentFolderId)
+        ? node.parentFolderId
+        : null;
+    }
+    const joined = parts.join(' / ');
+    pathMap.set(folderId, joined);
+    return joined;
+  };
+  for (const f of folders) {
+    if (f?.id) resolvePath(f.id);
+  }
+  return pathMap;
+}
+
+// Recursive metadata-only search for Hojas de Vida de Equipos (zero BYTEA, zero Base64)
+const handleEquipmentDocsSearch = async (req: express.Request, res: express.Response) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  const rawQuery = String(req.query.q || '').trim();
+  if (!rawQuery) {
+    return res.json({ ok: true, query: '', folders: [], documents: [] });
+  }
+  const normQuery = normalizeSearchTextServer(rawQuery);
+  const likePattern = `%${normQuery.replace(/[%_\\]/g, '\\$&')}%`;
+  const store = getCachedData();
+
+  try {
+    if (pgPool) {
+      const [allFoldersQ, matchFoldersQ, matchDocsQ] = await Promise.all([
+        pgPool.query(`
+          SELECT id, COALESCE(data->>'name', '') AS name,
+                 COALESCE(NULLIF(parent_folder_id, ''), NULLIF(data->>'parentFolderId', '')) AS parent_folder_id
+          FROM document_folders
+        `),
+        pgPool.query(
+          `SELECT id,
+                  (data - 'rawBase64' - 'masterRawBase64') AS meta,
+                  COALESCE(NULLIF(parent_folder_id, ''), NULLIF(data->>'parentFolderId', '')) AS parent_folder_id,
+                  updated_at
+           FROM document_folders
+           WHERE LOWER(TRANSLATE(COALESCE(data->>'name', ''), $1, $2)) LIKE $3 ESCAPE '\\'
+              OR LOWER(TRANSLATE(COALESCE(data->>'description', ''), $1, $2)) LIKE $3 ESCAPE '\\'
+              OR LOWER(TRANSLATE(COALESCE(data->>'category', ''), $1, $2)) LIKE $3 ESCAPE '\\'
+           ORDER BY LOWER(COALESCE(data->>'name', '')) ASC
+           LIMIT 250`,
+          [ACCENT_FROM_SQL, ACCENT_TO_SQL, likePattern]
+        ),
+        pgPool.query(
+          `SELECT u.id,
+                  u.stored_file_id,
+                  COALESCE(u.sha256, u.data->>'sha256') AS sha256,
+                  COALESCE(u.version, 1) AS version,
+                  (u.data - 'rawBase64' - 'masterRawBase64' - 'sheets') AS meta,
+                  u.updated_at
+           FROM uploaded_documents u
+           WHERE LOWER(TRANSLATE(COALESCE(u.data->>'name', ''), $1, $2)) LIKE $3 ESCAPE '\\'
+              OR LOWER(TRANSLATE(COALESCE(u.data->>'title', ''), $1, $2)) LIKE $3 ESCAPE '\\'
+              OR LOWER(TRANSLATE(COALESCE(u.data->>'category', ''), $1, $2)) LIKE $3 ESCAPE '\\'
+              OR LOWER(TRANSLATE(COALESCE(u.data->>'notes', ''), $1, $2)) LIKE $3 ESCAPE '\\'
+           ORDER BY LOWER(COALESCE(u.data->>'name', '')) ASC
+           LIMIT 500`,
+          [ACCENT_FROM_SQL, ACCENT_TO_SQL, likePattern]
+        )
+      ]);
+
+      const folderListForPaths = (allFoldersQ.rows || []).map((r: any) => ({
+        id: String(r.id),
+        name: String(r.name || 'Carpeta'),
+        parentFolderId: r.parent_folder_id || null
+      }));
+      const pathMap = buildFolderPathMapServer(folderListForPaths);
+
+      const folders = (matchFoldersQ.rows || []).map((r: any) => {
+        const meta = r.meta && typeof r.meta === 'object' ? r.meta : {};
+        const parentId = r.parent_folder_id || meta.parentFolderId || null;
+        return {
+          ...meta,
+          id: meta.id || r.id,
+          parentFolderId: parentId || undefined,
+          folderPath: parentId ? (pathMap.get(parentId) || 'Raíz') : 'Raíz'
+        };
+      });
+
+      const documents = (matchDocsQ.rows || []).map((r: any) => {
+        const meta = r.meta && typeof r.meta === 'object' ? r.meta : {};
+        const folderId = meta.folderId || null;
+        return {
+          ...meta,
+          id: meta.id || r.id,
+          ...(r.stored_file_id ? { storedFileId: r.stored_file_id } : {}),
+          ...(r.sha256 ? { sha256: r.sha256 } : {}),
+          version: Number(r.version || meta.version || 1),
+          sheets: [],
+          hasRawBinary: true,
+          isDeferredPayload: true,
+          folderPath: folderId ? (pathMap.get(folderId) || 'Raíz') : 'Raíz'
+        };
+      });
+
+      return res.json({ ok: true, query: rawQuery, folders, documents });
+    }
+  } catch (err: any) {
+    console.error('[PostgreSQL] Error en búsqueda recursiva de Hojas de Vida:', {
+      query: rawQuery,
+      code: err?.code,
+      detail: err?.detail,
+      message: err?.message || err
+    });
+    return res.status(500).json({ ok: false, error: err?.message || 'Error consultando búsqueda en PostgreSQL' });
+  }
+
+  // Fallback in-memory search when PostgreSQL is unavailable (e.g., preview sandbox)
+  const memFolders = Array.isArray(store.documentFolders) ? store.documentFolders : [];
+  const memDocs = Array.isArray(store.uploadedDocuments) ? store.uploadedDocuments : [];
+  const pathMap = buildFolderPathMapServer(
+    memFolders.map((f: any) => ({ id: String(f.id), name: String(f.name || 'Carpeta'), parentFolderId: f.parentFolderId || null }))
+  );
+
+  const folders = memFolders
+    .filter((f: any) => {
+      if (!f) return false;
+      const hay = normalizeSearchTextServer(`${f.name || ''} ${f.description || ''} ${f.category || ''}`);
+      return hay.includes(normQuery);
+    })
+    .map((f: any) => ({
+      ...f,
+      folderPath: f.parentFolderId ? (pathMap.get(f.parentFolderId) || 'Raíz') : 'Raíz'
+    }));
+
+  const documents = memDocs
+    .filter((d: any) => {
+      if (!d) return false;
+      const hay = normalizeSearchTextServer(`${d.name || ''} ${d.title || ''} ${d.category || ''} ${d.notes || ''}`);
+      return hay.includes(normQuery);
+    })
+    .map((d: any) => {
+      const { rawBase64: _r, masterRawBase64: _m, sheets: _s, ...meta } = d;
+      return {
+        ...meta,
+        sheets: [],
+        folderPath: d.folderId ? (pathMap.get(d.folderId) || 'Raíz') : 'Raíz'
+      };
+    });
+
+  return res.json({ ok: true, query: rawQuery, folders, documents });
+};
+
+app.get("/api/equipment-docs/search", handleEquipmentDocsSearch);
+app.get("/api/uploaded-documents/search", handleEquipmentDocsSearch);
+
+// User module preferences (sort_by, sort_dir, view_mode, group_by, panes) persisted in PostgreSQL for ALL users
+const VALID_SORT_FIELDS = new Set(['native', 'name', 'status', 'modifiedAt', 'type', 'size', 'createdAt', 'author', 'category', 'tags', 'title']);
+const VALID_VIEW_MODES = new Set(['extra_large_icons', 'large_icons', 'medium_icons', 'small_icons', 'list', 'details', 'tiles', 'content']);
+const VALID_GROUP_FIELDS = new Set(['none', 'category', 'type', 'status', 'author', 'modifiedAt']);
+const memUserModulePrefs = new Map<string, any>();
+
+app.get("/api/user-module-preferences/:moduleKey", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  const moduleKey = String(req.params.moduleKey || '').trim().slice(0, 100);
+  const userId = String(req.headers['x-user-id'] || req.query.userId || '').trim().slice(0, 255);
+  if (!moduleKey || !userId) {
+    return res.status(400).json({ ok: false, error: 'userId y moduleKey son requeridos' });
+  }
+  try {
+    if (pgPool) {
+      const q = await pgPool.query(
+        `SELECT user_id, module_key, sort_by, sort_dir, view_mode, group_by, show_details_pane, show_preview_pane, updated_at
+         FROM user_module_preferences
+         WHERE user_id = $1 AND module_key = $2
+         LIMIT 1`,
+        [userId, moduleKey]
+      );
+      if (q.rows && q.rows[0]) {
+        const row = q.rows[0];
+        return res.json({
+          ok: true,
+          found: true,
+          preference: {
+            userId: row.user_id,
+            moduleKey: row.module_key,
+            sortBy: row.sort_by,
+            sortDir: row.sort_dir,
+            viewMode: row.view_mode,
+            groupBy: row.group_by,
+            showDetailsPane: Boolean(row.show_details_pane),
+            showPreviewPane: Boolean(row.show_preview_pane),
+            updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : undefined
+          }
+        });
+      }
+      return res.json({ ok: true, found: false, preference: null });
+    }
+    const mem = memUserModulePrefs.get(`${userId}::${moduleKey}`) || null;
+    return res.json({ ok: true, found: Boolean(mem), preference: mem });
+  } catch (err: any) {
+    console.error('[PostgreSQL] Error leyendo user_module_preferences:', {
+      userId,
+      moduleKey,
+      code: err?.code,
+      message: err?.message || err
+    });
+    return res.status(500).json({ ok: false, error: err?.message || 'Error consultando preferencias de usuario' });
+  }
+});
+
+app.put("/api/user-module-preferences/:moduleKey", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const moduleKey = String(req.params.moduleKey || '').trim().slice(0, 100);
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const userId = String(req.headers['x-user-id'] || body.userId || req.query.userId || '').trim().slice(0, 255);
+  if (!moduleKey || !userId) {
+    return res.status(400).json({ ok: false, error: 'userId y moduleKey son requeridos' });
+  }
+  const sortBy = VALID_SORT_FIELDS.has(String(body.sortBy)) ? String(body.sortBy) : 'native';
+  const sortDir = String(body.sortDir) === 'desc' ? 'desc' : 'asc';
+  const viewMode = VALID_VIEW_MODES.has(String(body.viewMode)) ? String(body.viewMode) : 'medium_icons';
+  const groupBy = VALID_GROUP_FIELDS.has(String(body.groupBy)) ? String(body.groupBy) : 'none';
+  const showDetailsPane = Boolean(body.showDetailsPane);
+  const showPreviewPane = Boolean(body.showPreviewPane);
+
+  try {
+    if (pgPool) {
+      const q = await pgPool.query(
+        `INSERT INTO user_module_preferences
+           (user_id, module_key, sort_by, sort_dir, view_mode, group_by, show_details_pane, show_preview_pane, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_TIMESTAMP)
+         ON CONFLICT (user_id, module_key) DO UPDATE SET
+           sort_by = EXCLUDED.sort_by,
+           sort_dir = EXCLUDED.sort_dir,
+           view_mode = EXCLUDED.view_mode,
+           group_by = EXCLUDED.group_by,
+           show_details_pane = EXCLUDED.show_details_pane,
+           show_preview_pane = EXCLUDED.show_preview_pane,
+           updated_at = CURRENT_TIMESTAMP
+         RETURNING user_id, module_key, sort_by, sort_dir, view_mode, group_by, show_details_pane, show_preview_pane, updated_at`,
+        [userId, moduleKey, sortBy, sortDir, viewMode, groupBy, showDetailsPane, showPreviewPane]
+      );
+      const row = q.rows?.[0];
+      return res.json({
+        ok: true,
+        saved: true,
+        preference: {
+          userId: row?.user_id || userId,
+          moduleKey: row?.module_key || moduleKey,
+          sortBy: row?.sort_by || sortBy,
+          sortDir: row?.sort_dir || sortDir,
+          viewMode: row?.view_mode || viewMode,
+          groupBy: row?.group_by || groupBy,
+          showDetailsPane: Boolean(row?.show_details_pane),
+          showPreviewPane: Boolean(row?.show_preview_pane),
+          updatedAt: row?.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString()
+        }
+      });
+    }
+    const pref = {
+      userId,
+      moduleKey,
+      sortBy,
+      sortDir,
+      viewMode,
+      groupBy,
+      showDetailsPane,
+      showPreviewPane,
+      updatedAt: new Date().toISOString()
+    };
+    memUserModulePrefs.set(`${userId}::${moduleKey}`, pref);
+    return res.json({ ok: true, saved: true, preference: pref });
+  } catch (err: any) {
+    console.error('[PostgreSQL] Error guardando user_module_preferences:', {
+      userId,
+      moduleKey,
+      code: err?.code,
+      detail: err?.detail,
+      message: err?.message || err
+    });
+    return res.status(500).json({ ok: false, saved: false, error: err?.message || 'Error guardando preferencias en PostgreSQL' });
+  }
+});
+
+// Uploaded Documents (always metadata-only, zero BYTEA or Base64 in listings)
 app.get("/api/uploaded-documents", async (req, res) => {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
   const isLite = req.query.lite === '1' || req.query.lite === 'true';
@@ -7479,7 +7845,7 @@ app.get("/api/uploaded-documents", async (req, res) => {
         const liteDocs = (qLite.rows || []).map(mapPgLiteDocRow).filter(Boolean);
         return res.json(liteDocs);
       }
-      const q = await pgPool.query(`SELECT id, data FROM uploaded_documents ORDER BY COALESCE(NULLIF(data->>'uploadDate',''), updated_at::text) ASC, updated_at ASC`);
+      const q = await pgPool.query(`SELECT id, (data - 'rawBase64' - 'masterRawBase64') AS data FROM uploaded_documents ORDER BY COALESCE(NULLIF(data->>'uploadDate',''), updated_at::text) ASC, updated_at ASC`);
       const pgDocs = (q.rows || []).map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null).filter(Boolean);
       store.uploadedDocuments = pgDocs;
       return res.json(pgDocs);
@@ -7487,7 +7853,11 @@ app.get("/api/uploaded-documents", async (req, res) => {
       console.warn("[PostgreSQL] Notice loading uploaded documents from DB:", (e as any)?.message || e);
     }
   }
-  const docs = store.uploadedDocuments || [];
+  const docs = (store.uploadedDocuments || []).map((d: any) => {
+    if (!d || typeof d !== 'object') return d;
+    const { rawBase64: _r, masterRawBase64: _m, ...meta } = d;
+    return meta;
+  });
   res.json(isLite ? docs.map(buildLiteUploadedDocServer) : docs);
 });
 app.get("/api/uploaded-documents/:id", async (req, res) => {
@@ -9345,11 +9715,11 @@ function extractIncomingBinaryServer(req: express.Request): {
   return null;
 }
 
-app.post("/api/files/upload", uploadMemory.single('file'), async (req, res) => {
+app.post("/api/files/upload", uploadDocumentMemory.single('file'), async (req, res) => {
   try {
     const incoming = extractIncomingBinaryServer(req);
     if (!incoming || !incoming.buffer || incoming.buffer.length <= 0) {
-      return res.status(400).json({ saved: false, error: "No se proporcionó archivo binario válido" });
+      return res.status(400).json({ saved: false, error: "No se proporcionó archivo binario válido (> 0 bytes)" });
     }
     const sfId = incoming.id
       ? incoming.id.slice(0, 200)
@@ -9361,8 +9731,18 @@ app.post("/api/files/upload", uploadMemory.single('file'), async (req, res) => {
       resolvedMeta.fileName,
       incoming.mimeType && incoming.mimeType !== 'application/octet-stream' ? incoming.mimeType : resolvedMeta.rawMime
     );
-    if (!saved || saved.byte_size <= 0) {
-      return res.status(500).json({ saved: false, error: "PostgreSQL no confirmó los bytes guardados" });
+    if (!saved || saved.byte_size <= 0 || saved.byte_size !== incoming.buffer.length) {
+      console.error('[PostgreSQL] Verificación de longitud fallida en POST /api/files/upload:', {
+        sfId,
+        expectedBytes: incoming.buffer.length,
+        confirmedBytes: saved?.byte_size || 0
+      });
+      return res.status(500).json({
+        saved: false,
+        error: `PostgreSQL no confirmó la longitud exacta del archivo (esperado: ${incoming.buffer.length} bytes, guardado: ${saved?.byte_size || 0} bytes)`,
+        expected_size: incoming.buffer.length,
+        byte_size: saved?.byte_size || 0
+      });
     }
     res.json({
       saved: true,
@@ -9372,14 +9752,25 @@ app.post("/api/files/upload", uploadMemory.single('file'), async (req, res) => {
       storedFileId: saved.id,
       url: `/api/files/${saved.id}/view`,
       checksum: saved.checksum,
-      sizeBytes: saved.fileSize,
+      sha256: saved.checksum,
+      version: saved.version,
+      sizeBytes: saved.byte_size,
       byte_size: saved.byte_size,
       updated_at: saved.updated_at,
       mimeType: saved.mimeType
     });
   } catch (err: any) {
-    console.error('[PostgreSQL] Error en POST /api/files/upload:', err?.message || err);
-    res.status(500).json({ saved: false, error: err?.message || "Error guardando archivo en PostgreSQL" });
+    console.error('[PostgreSQL] Error en POST /api/files/upload:', {
+      code: err?.code,
+      detail: err?.detail,
+      hint: err?.hint,
+      message: err?.message || err
+    });
+    res.status(500).json({
+      saved: false,
+      code: err?.code || 'PG_UPLOAD_ERROR',
+      error: err?.message || "Error guardando archivo en PostgreSQL"
+    });
   }
 });
 
@@ -9600,15 +9991,15 @@ async function executeAtomicReplaceFileOrDoc(
   }
 }
 
-app.put("/api/files/:id/replace", uploadMemory.single('file'), async (req, res) => {
+app.put("/api/files/:id/replace", uploadDocumentMemory.single('file'), async (req, res) => {
   return executeAtomicReplaceFileOrDoc(req, res, 'file_or_doc');
 });
 
-app.put("/api/uploaded-documents/:id/replace-binary", uploadMemory.single('file'), async (req, res) => {
+app.put("/api/uploaded-documents/:id/replace-binary", uploadDocumentMemory.single('file'), async (req, res) => {
   return executeAtomicReplaceFileOrDoc(req, res, 'doc_only');
 });
 
-app.post("/api/uploaded-documents/:id/binary", uploadMemory.single('file'), async (req, res) => {
+app.post("/api/uploaded-documents/:id/binary", uploadDocumentMemory.single('file'), async (req, res) => {
   const { id } = req.params;
   if (!id) return res.status(400).json({ saved: false, error: "Document ID requerido" });
 
@@ -9652,9 +10043,13 @@ app.post("/api/uploaded-documents/:id/binary", uploadMemory.single('file'), asyn
       mimeType,
       client || undefined
     );
+    if (!savedBin || savedBin.byte_size <= 0 || savedBin.byte_size !== incoming.buffer.length) {
+      throw new Error(`Longitud confirmada en PostgreSQL (${savedBin?.byte_size || 0} bytes) no coincide con el archivo enviado (${incoming.buffer.length} bytes)`);
+    }
 
     const isMasterInit = String(req.query.master || req.body?.master || '') === '1' || String(req.query.master || req.body?.master || '') === 'true';
-    if (isMasterInit) {
+    const isSpreadsheetDoc = resolvedMeta.ext === 'xlsx' || resolvedMeta.ext === 'xlsm' || resolvedMeta.ext === 'xls' || resolvedMeta.ext === 'csv' || existingDoc?.type === 'excel' || existingDoc?.type === 'csv';
+    if (isMasterInit && isSpreadsheetDoc) {
       await upsertStoredFileBinaryServer(
         `sf-master-${id}`,
         incoming.buffer,
@@ -9671,6 +10066,8 @@ app.post("/api/uploaded-documents/:id/binary", uploadMemory.single('file'), asyn
       mimeType: savedBin.mimeType,
       sizeBytes: savedBin.byte_size,
       storedFileId: targetSfId,
+      sha256: savedBin.checksum,
+      version: savedBin.version || 1,
       hasRawBinary: true,
       sheetsModifiedAfterRaw: false,
       updatedAt: savedBin.updated_at || monotonicUpdatedAt(existingDoc)
@@ -9679,16 +10076,20 @@ app.post("/api/uploaded-documents/:id/binary", uploadMemory.single('file'), asyn
     delete updatedDoc.masterRawBase64;
 
     if (client) {
-      const isSpreadsheetMaster = isMasterInit && (resolvedMeta.ext === 'xlsx' || resolvedMeta.ext === 'xlsm' || resolvedMeta.ext === 'xls' || resolvedMeta.ext === 'csv' || existingDoc?.type === 'excel' || existingDoc?.type === 'csv');
+      const isSpreadsheetMaster = isMasterInit && isSpreadsheetDoc;
       await client.query(
-        `INSERT INTO uploaded_documents (id, data, stored_file_id, original_xlsx_buffer, updated_at)
-         VALUES ($1, $2::jsonb, $3, $4, CURRENT_TIMESTAMP)
+        `INSERT INTO uploaded_documents (id, data, stored_file_id, original_xlsx_buffer, sha256, version, last_saved_at, last_save_error, updated_at)
+         VALUES ($1, $2::jsonb, $3, $4, $5, $6, CURRENT_TIMESTAMP, NULL, CURRENT_TIMESTAMP)
          ON CONFLICT (id) DO UPDATE SET
            data = uploaded_documents.data || $2::jsonb,
            stored_file_id = EXCLUDED.stored_file_id,
            original_xlsx_buffer = COALESCE(EXCLUDED.original_xlsx_buffer, uploaded_documents.original_xlsx_buffer),
+           sha256 = EXCLUDED.sha256,
+           version = GREATEST(COALESCE(uploaded_documents.version, 1), EXCLUDED.version),
+           last_saved_at = CURRENT_TIMESTAMP,
+           last_save_error = NULL,
            updated_at = CURRENT_TIMESTAMP`,
-        [id, JSON.stringify(updatedDoc), targetSfId, isSpreadsheetMaster ? incoming.buffer : null]
+        [id, JSON.stringify(updatedDoc), targetSfId, isSpreadsheetMaster ? incoming.buffer : null, savedBin.checksum, savedBin.version || 1]
       );
       await client.query('COMMIT');
     }
@@ -9707,16 +10108,32 @@ app.post("/api/uploaded-documents/:id/binary", uploadMemory.single('file'), asyn
       status: 'success',
       id,
       storedFileId: targetSfId,
+      sha256: savedBin.checksum,
+      version: savedBin.version || 1,
       byte_size: savedBin.byte_size,
+      sizeBytes: savedBin.byte_size,
+      expected_size: incoming.buffer.length,
       updated_at: savedBin.updated_at,
+      mimeType: savedBin.mimeType,
       document: updatedDoc
     });
   } catch (err: any) {
     if (client) {
       try { await client.query('ROLLBACK'); } catch {}
     }
-    console.error(`[PostgreSQL] Error en POST /api/uploaded-documents/${id}/binary:`, err?.message || err);
-    return res.status(500).json({ saved: false, error: err?.message || "Error persistiendo binario en PostgreSQL" });
+    console.error(`[PostgreSQL] Error en POST /api/uploaded-documents/${id}/binary:`, {
+      id,
+      code: err?.code,
+      detail: err?.detail,
+      hint: err?.hint,
+      message: err?.message || err
+    });
+    const statusCode = err?.code === 'LIMIT_FILE_SIZE' ? 413 : 500;
+    return res.status(statusCode).json({
+      saved: false,
+      code: err?.code || 'PG_BINARY_SAVE_ERROR',
+      error: err?.message || "Error persistiendo binario en PostgreSQL"
+    });
   } finally {
     if (client) client.release();
   }
@@ -13579,12 +13996,42 @@ async function startServer() {
     res.status(404).send('Not Found');
   });
 
-  // Global Express error handler to prevent 502/500 proxy crash
+  // Global Express error handler: report real HTTP status & reason (e.g., 413 for Multer LIMIT_FILE_SIZE)
   app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
-    console.error('[Server Internal Error]:', err?.message || err);
-    if (!res.headersSent) {
-      res.status(500).json({ error: 'Server Error', message: 'Solicitud procesada con advertencia interna' });
+    console.error('[Server Internal Error]:', {
+      method: req.method,
+      path: req.originalUrl,
+      code: err?.code,
+      status: err?.status || err?.statusCode,
+      message: err?.message || err
+    });
+    if (res.headersSent) return next(err);
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({
+          saved: false,
+          code: err.code,
+          error: 'El archivo supera el límite máximo permitido de 50 MB.'
+        });
+      }
+      return res.status(400).json({
+        saved: false,
+        code: err.code,
+        error: `Error en la carga del archivo (${err.code}): ${err.message}`
+      });
     }
+    if (err?.type === 'entity.too.large' || err?.status === 413) {
+      return res.status(413).json({
+        saved: false,
+        code: 'PAYLOAD_TOO_LARGE',
+        error: 'El tamaño de la solicitud supera el límite permitido del servidor.'
+      });
+    }
+    res.status(err?.status || 500).json({
+      saved: false,
+      code: err?.code || 'INTERNAL_SERVER_ERROR',
+      error: err?.message || 'Error interno en el servidor'
+    });
   });
 
   const httpServer = app.listen(PORT, "0.0.0.0", () => {

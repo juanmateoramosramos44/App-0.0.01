@@ -90,6 +90,7 @@ export const EquipmentResumeView: React.FC = () => {
   // Excel Import & Document Extraction State
   const [excelFileName, setExcelFileName] = useState<string>('');
   const [parsedUploadedDocs, setParsedUploadedDocs] = useState<Omit<UploadedDocument, 'id'>[]>([]);
+  const [selectedRawFiles, setSelectedRawFiles] = useState<File[]>([]);
   const [previewSheetIdx, setPreviewSheetIdx] = useState<number>(0);
   const [uploadTargetFolderId, setUploadTargetFolderId] = useState<string>('');
   const [isParsingExcel, setIsParsingExcel] = useState(false);
@@ -103,7 +104,7 @@ export const EquipmentResumeView: React.FC = () => {
   const [newExcelFolderId, setNewExcelFolderId] = useState<string>('');
   const [isCreatingExcelDoc, setIsCreatingExcelDoc] = useState(false);
 
-  // Parse one or multiple files concurrently (Excel with exact ExcelJS fidelity + universal binary formats accept=*/*)
+  // Parse one or multiple files concurrently (binary files upload directly as FormData without Base64 conversion)
   const processSelectedExcelFiles = async (files: File[]) => {
     if (!files || files.length === 0) return;
     setImportError(null);
@@ -114,9 +115,10 @@ export const EquipmentResumeView: React.FC = () => {
       const uploader = currentUser?.displayName || (isAdmin ? 'Administrador' : 'Equipo Mantenimiento');
       const targetFolder = uploadTargetFolderId || activeFolderId || undefined;
       const parsedList = await Promise.all(
-        files.map((file) => parseUniversalFileToUploadedDocument(file, uploader, targetFolder))
+        files.map((file) => parseUniversalFileToUploadedDocument(file, uploader, targetFolder, { skipBase64: true }))
       );
 
+      setSelectedRawFiles(files);
       setParsedUploadedDocs(parsedList);
       setPreviewSheetIdx(0);
     } catch (err: any) {
@@ -141,10 +143,12 @@ export const EquipmentResumeView: React.FC = () => {
     const targetFolder = activeFolderId || undefined;
     try {
       const parsedList = await Promise.all(
-        files.map((file) => parseUniversalFileToUploadedDocument(file, uploader, targetFolder))
+        files.map((file) => parseUniversalFileToUploadedDocument(file, uploader, targetFolder, { skipBase64: true }))
       );
       const savedDocs = await Promise.all(
-        parsedList.map((parsed) => addUploadedDocument(parsed, { silent: true }))
+        parsedList.map((parsed, idx) =>
+          addUploadedDocument(parsed, { silent: true, rawFile: files[idx] })
+        )
       );
       if (savedDocs[0]?.id) {
         setActiveDocId(savedDocs[0].id);
@@ -169,14 +173,15 @@ export const EquipmentResumeView: React.FC = () => {
     try {
       const targetFolderId = uploadTargetFolderId || undefined;
       const docsSnapshot = [...parsedUploadedDocs];
+      const filesSnapshot = [...selectedRawFiles];
       const savedDocs = await Promise.all(
-        docsSnapshot.map((docItem) =>
+        docsSnapshot.map((docItem, idx) =>
           addUploadedDocument(
             {
               ...docItem,
               folderId: targetFolderId
             },
-            { silent: true }
+            { silent: true, rawFile: filesSnapshot[idx] }
           )
         )
       );
@@ -190,6 +195,7 @@ export const EquipmentResumeView: React.FC = () => {
 
       setIsExcelModalOpen(false);
       setParsedUploadedDocs([]);
+      setSelectedRawFiles([]);
       setExcelFileName('');
       notify(`✅ ${savedDocs.length === 1 ? 'Archivo guardado en PostgreSQL' : `${savedDocs.length} archivos guardados en PostgreSQL`}`);
     } catch (e: any) {
@@ -353,6 +359,7 @@ export const EquipmentResumeView: React.FC = () => {
                 onClick={() => {
                   setIsExcelModalOpen(false);
                   setParsedUploadedDocs([]);
+                  setSelectedRawFiles([]);
                   setExcelFileName('');
                 }}
                 className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-200/60 cursor-pointer"
@@ -580,6 +587,7 @@ export const EquipmentResumeView: React.FC = () => {
                 onClick={() => {
                   setIsExcelModalOpen(false);
                   setParsedUploadedDocs([]);
+                  setSelectedRawFiles([]);
                   setExcelFileName('');
                 }}
                 className="px-4 py-2 text-xs font-semibold text-slate-600 hover:text-slate-800 cursor-pointer"

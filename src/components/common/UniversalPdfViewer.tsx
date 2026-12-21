@@ -1,8 +1,13 @@
-import React, { useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Download, ExternalLink, Eye, FileText, X } from 'lucide-react';
-import { PdfCanvasViewer } from '../hojasvida/PdfCanvasViewer';
-import { OnlyOfficeExcelViewer } from '../hojasvida/OnlyOfficeExcelViewer';
+import { Download, ExternalLink, Eye, FileText, Loader2, X } from 'lucide-react';
+
+const PdfCanvasViewer = lazy(() =>
+  import('../hojasvida/PdfCanvasViewer').then((m) => ({ default: m.PdfCanvasViewer }))
+);
+const OnlyOfficeExcelViewer = lazy(() =>
+  import('../hojasvida/OnlyOfficeExcelViewer').then((m) => ({ default: m.OnlyOfficeExcelViewer }))
+);
 
 export interface UniversalPdfViewerProps {
   docId?: string;
@@ -38,6 +43,7 @@ export const UniversalPdfViewer: React.FC<UniversalPdfViewerProps> = ({
   onReplaceMissingFile
 }) => {
   const [viewerMode, setViewerMode] = useState<'native' | 'onlyoffice' | 'pdfjs'>('native');
+  const [iframeReady, setIframeReady] = useState<boolean>(false);
 
   const resolvedFileId = storedFileId || docId || '';
   const versionStamp = sha256 || version || updatedAt || '';
@@ -55,6 +61,32 @@ export const UniversalPdfViewer: React.FC<UniversalPdfViewerProps> = ({
     return `/api/uploaded-documents/${encodeURIComponent(resolvedFileId)}/download`;
   }, [downloadUrl, resolvedFileId, inlineUrl]);
 
+  useEffect(() => {
+    setIframeReady(false);
+  }, [inlineUrl, viewerMode]);
+
+  // Lock background scroll of both document.body and inner app scroll container while viewer is open
+  useEffect(() => {
+    const prevBodyOverflow = document.body.style.overflow;
+    const scrollContainer = document.getElementById('app-scroll-container');
+    const prevContainerOverflow = scrollContainer ? scrollContainer.style.overflow : '';
+    document.body.style.overflow = 'hidden';
+    if (scrollContainer) scrollContainer.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevBodyOverflow;
+      if (scrollContainer) scrollContainer.style.overflow = prevContainerOverflow;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!onClose) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
   const handleDownload = () => {
     if (onDownloadOriginal) {
       onDownloadOriginal();
@@ -70,20 +102,29 @@ export const UniversalPdfViewer: React.FC<UniversalPdfViewerProps> = ({
     a.remove();
   };
 
+  const fallbackLoader = (
+    <div className="fixed inset-0 z-[2300] flex flex-col items-center justify-center gap-2.5 bg-slate-100 text-slate-700 text-xs font-semibold">
+      <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
+      <span>Abriendo "{fileName}"...</span>
+    </div>
+  );
+
   if (viewerMode === 'onlyoffice' && resolvedFileId) {
     return (
-      <OnlyOfficeExcelViewer
-        fileId={resolvedFileId}
-        fileName={fileName}
-        versionKey={versionStamp}
-        downloadUrl={resolvedDownloadUrl}
-        onDownloadOriginal={handleDownload}
-        initialMode="view"
-        allowEdit={false}
-        userName={userName}
-        userId={userId}
-        onClose={() => setViewerMode('native')}
-      />
+      <Suspense fallback={fallbackLoader}>
+        <OnlyOfficeExcelViewer
+          fileId={resolvedFileId}
+          fileName={fileName}
+          versionKey={versionStamp}
+          downloadUrl={resolvedDownloadUrl}
+          onDownloadOriginal={handleDownload}
+          initialMode="view"
+          allowEdit={false}
+          userName={userName}
+          userId={userId}
+          onClose={() => setViewerMode('native')}
+        />
+      </Suspense>
     );
   }
 
@@ -93,8 +134,8 @@ export const UniversalPdfViewer: React.FC<UniversalPdfViewerProps> = ({
       style={{ width: '100vw', height: '100dvh' }}
     >
       <div
-        className="flex items-center justify-between gap-2 px-3 bg-white border-b border-slate-200 box-border shrink-0"
-        style={{ height: '44px', flex: '0 0 auto' }}
+        className="relative z-20 flex items-center justify-between gap-2 px-3 bg-white border-b border-slate-200 box-border shrink-0 shadow-xs"
+        style={{ height: '48px', flex: '0 0 auto' }}
       >
         <div className="min-w-0 flex items-center gap-2">
           <FileText className="w-4 h-4 text-rose-600 shrink-0" />
@@ -108,7 +149,7 @@ export const UniversalPdfViewer: React.FC<UniversalPdfViewerProps> = ({
             <button
               type="button"
               onClick={() => setViewerMode('onlyoffice')}
-              className="inline-flex items-center gap-1 px-2.5 h-7 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors"
+              className="inline-flex items-center gap-1 px-2.5 h-8 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors"
               title="Ver PDF con ONLYOFFICE en modo solo lectura"
             >
               <Eye className="w-3.5 h-3.5 text-emerald-600" />
@@ -119,7 +160,7 @@ export const UniversalPdfViewer: React.FC<UniversalPdfViewerProps> = ({
           <button
             type="button"
             onClick={() => setViewerMode(viewerMode === 'pdfjs' ? 'native' : 'pdfjs')}
-            className={`inline-flex items-center gap-1 px-2.5 h-7 rounded-md border text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+            className={`inline-flex items-center gap-1 px-2.5 h-8 rounded-md border text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors ${
               viewerMode === 'pdfjs'
                 ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
                 : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
@@ -134,7 +175,7 @@ export const UniversalPdfViewer: React.FC<UniversalPdfViewerProps> = ({
               href={inlineUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 px-2.5 h-7 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap transition-colors"
+              className="inline-flex items-center gap-1 px-2.5 h-8 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap transition-colors"
               title="Abrir en nueva pestaña"
             >
               <ExternalLink className="w-3.5 h-3.5" />
@@ -145,7 +186,7 @@ export const UniversalPdfViewer: React.FC<UniversalPdfViewerProps> = ({
           <button
             type="button"
             onClick={handleDownload}
-            className="inline-flex items-center gap-1 px-2.5 h-7 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors"
+            className="inline-flex items-center gap-1 px-2.5 h-8 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors"
           >
             <Download className="w-3.5 h-3.5" />
             <span>Descargar</span>
@@ -157,7 +198,7 @@ export const UniversalPdfViewer: React.FC<UniversalPdfViewerProps> = ({
               onClick={onClose}
               title="Cerrar"
               aria-label="Cerrar"
-              className="inline-flex items-center justify-center gap-1 px-2 h-7 rounded-md border border-slate-200 bg-white hover:bg-rose-50 hover:border-rose-200 hover:text-rose-700 text-slate-700 text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors"
+              className="inline-flex items-center justify-center gap-1 px-2.5 h-8 rounded-md border border-slate-200 bg-white hover:bg-rose-50 hover:border-rose-200 hover:text-rose-700 text-slate-700 text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors shrink-0"
             >
               <X className="w-4 h-4" />
               <span className="hidden sm:inline">Cerrar</span>
@@ -166,27 +207,46 @@ export const UniversalPdfViewer: React.FC<UniversalPdfViewerProps> = ({
         </div>
       </div>
 
-      <div className="relative w-full h-full overflow-hidden bg-slate-200" style={{ flex: '1 1 0%', minHeight: 0 }}>
+      {/* Strict flex-1 min-h-0 overflow-hidden box: only PDF reader's own scrollbar appears inside */}
+      <div className="relative z-0 flex-1 min-h-0 w-full overflow-hidden bg-slate-200 flex flex-col">
         {viewerMode === 'native' && inlineUrl ? (
-          <iframe
-            src={inlineUrl}
-            title={fileName}
-            className="w-full h-full border-0 block bg-white"
-          />
+          <>
+            {!iframeReady && (
+              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2.5 bg-slate-100/95 text-slate-700 text-xs font-semibold pointer-events-none">
+                <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
+                <span>Cargando "{fileName}"...</span>
+              </div>
+            )}
+            <iframe
+              src={inlineUrl}
+              title={fileName}
+              onLoad={() => setIframeReady(true)}
+              className="w-full h-full border-0 block bg-white"
+            />
+          </>
         ) : (
-          <PdfCanvasViewer
-            docId={docId}
-            storedFileId={storedFileId}
-            updatedAt={updatedAt}
-            sha256={sha256}
-            version={version}
-            rawBase64={rawBase64}
-            viewUrl={inlineUrl || undefined}
-            fileName={fileName}
-            isFullscreen
-            onDownloadOriginal={handleDownload}
-            onReplaceMissingFile={onReplaceMissingFile}
-          />
+          <Suspense
+            fallback={
+              <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-2.5 bg-slate-100 text-slate-700 text-xs font-semibold">
+                <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
+                <span>Preparando lector alternativo de PDF...</span>
+              </div>
+            }
+          >
+            <PdfCanvasViewer
+              docId={docId}
+              storedFileId={storedFileId}
+              updatedAt={updatedAt}
+              sha256={sha256}
+              version={version}
+              rawBase64={rawBase64}
+              viewUrl={inlineUrl || undefined}
+              fileName={fileName}
+              isFullscreen
+              onDownloadOriginal={handleDownload}
+              onReplaceMissingFile={onReplaceMissingFile}
+            />
+          </Suspense>
         )}
       </div>
     </div>

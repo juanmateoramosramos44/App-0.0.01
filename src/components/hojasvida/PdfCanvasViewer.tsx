@@ -487,8 +487,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
 
   return (
     <div
-      className={`w-full flex flex-col bg-slate-200/80 ${
-        isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[74vh] min-h-[460px]'
+      className={`w-full flex flex-col overflow-hidden bg-slate-200/80 ${
+        isFullscreen ? 'h-full flex-1 min-h-0' : 'h-[74dvh] min-h-[420px] max-h-full'
       }`}
     >
       <div className="px-3 py-2 bg-slate-800 text-white flex flex-wrap items-center justify-between gap-2 border-b border-slate-700 shrink-0">
@@ -598,7 +598,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
 
       <div
         ref={scrollContainerRef}
-        className="flex-1 overflow-auto overscroll-contain p-3 sm:p-5 space-y-4 excel-precision-scroll"
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-auto overscroll-contain p-3 sm:p-5 space-y-4 excel-precision-scroll"
       >
         {isLoading && !pdfDoc ? (
           <div className="h-full min-h-[300px] flex flex-col items-center justify-center gap-2.5 text-slate-700 text-xs font-semibold">

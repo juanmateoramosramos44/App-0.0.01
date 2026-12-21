@@ -285,9 +285,13 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
   // Lock background scroll while fullscreen viewer is mounted
   useEffect(() => {
     const prevOverflow = document.body.style.overflow;
+    const scrollContainer = document.getElementById('app-scroll-container');
+    const prevContainerOverflow = scrollContainer ? scrollContainer.style.overflow : '';
     document.body.style.overflow = 'hidden';
+    if (scrollContainer) scrollContainer.style.overflow = 'hidden';
     return () => {
       document.body.style.overflow = prevOverflow;
+      if (scrollContainer) scrollContainer.style.overflow = prevContainerOverflow;
     };
   }, []);
 
@@ -493,7 +497,7 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
     >
       {/* Clean compact ~44px header: filename | DB save status | Guardar ahora | Descargar | Cerrar */}
       <div
-        className="flex items-center justify-between gap-2 px-3 bg-white border-b border-slate-200 box-border shrink-0"
+        className="relative z-20 flex items-center justify-between gap-2 px-3 bg-white border-b border-slate-200 box-border shrink-0"
         style={{ height: '44px', flex: '0 0 auto' }}
       >
         <div className="min-w-0 flex items-center gap-3">

@@ -222,21 +222,33 @@ export function sortExplorerEntries(
       case 'name':
         cmp = collator.compare(a.name, b.name);
         break;
-      case 'status':
-        cmp = collator.compare(a.status, b.status);
+      case 'status': {
+        const hasA = Boolean(a.status && a.status.trim());
+        const hasB = Boolean(b.status && b.status.trim());
+        if (hasA !== hasB) return hasA ? -1 : 1;
+        cmp = collator.compare(a.status || '', b.status || '');
         break;
-      case 'modifiedAt':
+      }
+      case 'modifiedAt': {
+        const hasA = a.modifiedAt > 0;
+        const hasB = b.modifiedAt > 0;
+        if (hasA !== hasB) return hasA ? -1 : 1;
         cmp = a.modifiedAt - b.modifiedAt;
         break;
+      }
       case 'type':
         cmp = collator.compare(a.typeLabel, b.typeLabel);
         break;
       case 'size':
         cmp = a.sizeBytes - b.sizeBytes;
         break;
-      case 'createdAt':
+      case 'createdAt': {
+        const hasA = a.createdAt > 0;
+        const hasB = b.createdAt > 0;
+        if (hasA !== hasB) return hasA ? -1 : 1;
         cmp = a.createdAt - b.createdAt;
         break;
+      }
       case 'author':
         cmp = collator.compare(a.author, b.author);
         break;

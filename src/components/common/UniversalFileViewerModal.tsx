@@ -1,6 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { renderAsync as renderDocxAsync } from 'docx-preview';
 import {
   X,
   Download,
@@ -11,18 +10,19 @@ import {
   ChevronRight,
   Loader2,
   AlertCircle,
-  FileText,
   FileSpreadsheet,
   Image as ImageIcon,
   Film,
   Music,
   File as FileIcon
 } from 'lucide-react';
-import { PdfCanvasViewer } from '../hojasvida/PdfCanvasViewer';
-import { OnlyOfficeExcelViewer } from '../hojasvida/OnlyOfficeExcelViewer';
 import { UniversalPdfViewer } from './UniversalPdfViewer';
 import { loadDocumentBinaryDetailed } from '../../utils/documentBinaryCache';
 import { useResolvedRoundPhotoUrl, withImageSizeVariant } from '../../utils/useResolvedRoundPhotoUrl';
+
+const OnlyOfficeExcelViewer = lazy(() =>
+  import('../hojasvida/OnlyOfficeExcelViewer').then((m) => ({ default: m.OnlyOfficeExcelViewer }))
+);
 
 export interface UniversalViewerFile {
   id?: string;
@@ -164,6 +164,20 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
     setTextContent('');
   }, [file?.id, file?.url, file?.name]);
 
+  // Lock background scroll while any viewer modal is open
+  useEffect(() => {
+    if (!isOpen) return;
+    const prevBodyOverflow = document.body.style.overflow;
+    const scrollContainer = document.getElementById('app-scroll-container');
+    const prevContainerOverflow = scrollContainer ? scrollContainer.style.overflow : '';
+    document.body.style.overflow = 'hidden';
+    if (scrollContainer) scrollContainer.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevBodyOverflow;
+      if (scrollContainer) scrollContainer.style.overflow = prevContainerOverflow;
+    };
+  }, [isOpen]);
+
   // Keyboard shortcuts
   useEffect(() => {
     if (!isOpen) return;
@@ -222,6 +236,8 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
           requestAnimationFrame(async () => {
             if (cancelled || !docxHostRef.current) return;
             try {
+              const { renderAsync: renderDocxAsync } = await import('docx-preview');
+              if (cancelled || !docxHostRef.current) return;
               docxHostRef.current.innerHTML = '';
               await renderDocxAsync(buffer.slice(0), docxHostRef.current, undefined, {
                 className: 'docx-viewer-doc',
@@ -255,17 +271,28 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
 
   const downloadHref = buildDownloadHref(file);
 
-  // Abrir directamente en pantalla completa sin modal pequeño anidado
+  // Abrir directamente en pantalla completa sin modal pequeño anidado (sesión estable por archivo + versión real)
   if (category === 'excel' && (file.id || file.storedFileId)) {
+    const stableFileId = file.id || file.storedFileId || '';
+    const stableVersion = file.sha256 || file.version || '0';
     return (
-      <OnlyOfficeExcelViewer
-        key={`onlyoffice-universal-${file.id || file.storedFileId || file.name}-${file.updatedAt || file.sha256 || file.version || '0'}`}
-        fileId={file.id || file.storedFileId || ''}
-        fileName={file.name}
-        versionKey={file.sha256 || file.version || file.updatedAt || '0'}
-        downloadUrl={downloadHref || undefined}
-        onClose={onClose}
-      />
+      <Suspense
+        fallback={
+          <div className="fixed inset-0 z-[2300] flex flex-col items-center justify-center gap-2.5 bg-slate-100 text-slate-700 text-xs font-semibold">
+            <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
+            <span>Cargando "{file.name}"...</span>
+          </div>
+        }
+      >
+        <OnlyOfficeExcelViewer
+          key={`onlyoffice-universal-${stableFileId}-${stableVersion}`}
+          fileId={stableFileId}
+          fileName={file.name}
+          versionKey={stableVersion}
+          downloadUrl={downloadHref || undefined}
+          onClose={onClose}
+        />
+      </Suspense>
     );
   }
 
@@ -298,15 +325,15 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[120] bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4"
+      className="fixed inset-0 z-[2250] bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 overflow-hidden"
       onClick={onClose}
     >
       <div
-        className="bg-white rounded-2xl shadow-2xl w-full max-w-6xl h-[92vh] max-h-[92vh] flex flex-col overflow-hidden border border-slate-700/60"
+        className="bg-white rounded-2xl shadow-2xl w-full max-w-6xl h-[95dvh] max-h-[95dvh] flex flex-col overflow-hidden border border-slate-700/60"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top bar */}
-        <div className="px-4 py-3 bg-slate-900 text-white flex items-center justify-between gap-3 shrink-0 border-b border-slate-800">
+        <div className="relative z-20 px-4 py-3 bg-slate-900 text-white flex items-center justify-between gap-3 shrink-0 border-b border-slate-800">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-center shrink-0">
               <CategoryIcon className="w-4 h-4 text-emerald-400" />
@@ -400,7 +427,7 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
         {/* Viewer Body */}
         <div className="flex-1 min-h-0 flex flex-col bg-slate-100 overflow-hidden relative">
           {category === 'image' && (
-            <div className="flex-1 bg-slate-950 flex items-center justify-center overflow-auto p-4 relative select-none">
+            <div className="flex-1 min-h-0 bg-slate-950 flex items-center justify-center overflow-auto overscroll-contain p-4 relative select-none">
               {/* Instant cached thumb base layer so there is never a black flash */}
               {resolvedThumbUrl && !fullImageLoaded && (
                 <img
@@ -438,20 +465,29 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
           )}
 
           {category === 'excel' && (
-            <div className="flex-1 overflow-auto bg-slate-100">
-              <OnlyOfficeExcelViewer
-                key={`onlyoffice-universal-${file.id || file.storedFileId || file.name}-${file.updatedAt || file.sha256 || file.version || '0'}`}
-                fileId={file.id || file.storedFileId || ''}
-                fileName={file.name}
-                versionKey={file.sha256 || file.version || file.updatedAt || '0'}
-                downloadUrl={downloadHref || undefined}
-                isFullscreen
-              />
+            <div className="flex-1 min-h-0 overflow-hidden bg-slate-100 flex flex-col">
+              <Suspense
+                fallback={
+                  <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-2.5 text-slate-700 text-xs font-semibold">
+                    <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
+                    <span>Cargando "{file.name}"...</span>
+                  </div>
+                }
+              >
+                <OnlyOfficeExcelViewer
+                  key={`onlyoffice-universal-${file.id || file.storedFileId || file.name}-${file.sha256 || file.version || '0'}`}
+                  fileId={file.id || file.storedFileId || ''}
+                  fileName={file.name}
+                  versionKey={file.sha256 || file.version || '0'}
+                  downloadUrl={downloadHref || undefined}
+                  isFullscreen
+                />
+              </Suspense>
             </div>
           )}
 
           {category === 'docx' && (
-            <div className="flex-1 overflow-auto p-4 sm:p-6 bg-slate-200">
+            <div className="flex-1 min-h-0 overflow-y-auto overflow-x-auto overscroll-contain p-4 sm:p-6 bg-slate-200">
               {binaryLoading ? (
                 <div className="h-full flex flex-col items-center justify-center gap-2 text-slate-700 text-xs font-semibold">
                   <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />

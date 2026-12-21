@@ -2899,16 +2899,22 @@ export function inferMimeFromFile(fileName: string, providedMime?: string): stri
 export async function parseUniversalFileToUploadedDocument(
   file: File,
   uploadedBy: string,
-  folderId?: string
+  folderId?: string,
+  options?: { skipBase64?: boolean }
 ): Promise<Omit<UploadedDocument, 'id'>> {
   const ext = (file.name.split('.').pop() || '').toLowerCase();
   if (ext === 'xlsx' || ext === 'xlsm' || ext === 'xls' || ext === 'csv') {
     return parseExcelFileToUploadedDocument(file, uploadedBy, folderId);
   }
 
-  const buffer = await file.arrayBuffer();
   const safeMime = inferMimeFromFile(file.name, file.type);
-  const rawBase64 = arrayBufferToBase64DataUrl(buffer, safeMime);
+  let rawBase64: string | undefined;
+  let sizeBytes = file.size;
+  if (!options?.skipBase64) {
+    const buffer = await file.arrayBuffer();
+    sizeBytes = file.size || buffer.byteLength;
+    rawBase64 = arrayBufferToBase64DataUrl(buffer, safeMime);
+  }
   const nowIso = new Date().toISOString();
 
   let docType: UploadedDocument['type'] = 'otro';
@@ -2926,14 +2932,14 @@ export async function parseUniversalFileToUploadedDocument(
     uploadDate: nowIso,
     updatedAt: nowIso,
     uploadedBy,
-    sizeBytes: file.size || buffer.byteLength,
+    sizeBytes,
     type: docType,
     mimeType: safeMime,
     originalExtension: ext || undefined,
     sheets: [],
     totalRows: 0,
     totalColumns: 0,
-    rawBase64,
+    ...(rawBase64 ? { rawBase64 } : {}),
     folderId: folderId || undefined
   };
 }

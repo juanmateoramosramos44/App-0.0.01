@@ -346,7 +346,7 @@ interface MaintenanceContextType {
 
   // Uploaded Documents
   uploadedDocuments: UploadedDocument[];
-  addUploadedDocument: (doc: Omit<UploadedDocument, 'id'>, options?: { silent?: boolean; onOptimistic?: (doc: UploadedDocument) => void }) => Promise<UploadedDocument>;
+  addUploadedDocument: (doc: Omit<UploadedDocument, 'id'>, options?: { silent?: boolean; onOptimistic?: (doc: UploadedDocument) => void; rawFile?: File | Blob }) => Promise<UploadedDocument>;
   updateUploadedDocument: (doc: UploadedDocument, options?: { silent?: boolean; omitRawBase64?: boolean; skipGlobalSyncBadge?: boolean }) => Promise<boolean>;
   flushUploadedDocumentKeepalive: (doc: UploadedDocument, options?: { omitRawBase64?: boolean }) => void;
   ensureUploadedDocumentLoaded: (docId: string) => Promise<UploadedDocument | null>;
@@ -10303,7 +10303,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
   const addUploadedDocument = async (
     docData: Omit<UploadedDocument, 'id'>,
-    options?: { silent?: boolean; onOptimistic?: (doc: UploadedDocument) => void }
+    options?: { silent?: boolean; onOptimistic?: (doc: UploadedDocument) => void; rawFile?: File | Blob }
   ): Promise<UploadedDocument> => {
     markCollectionMutation('uploadedDocuments');
     const nowIso = new Date().toISOString();
@@ -10343,7 +10343,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     };
 
     try {
-      const hasInlineBinary = Boolean(newDoc.rawBase64 || newDoc.masterRawBase64);
+      const hasRawFile = Boolean(options?.rawFile);
+      const hasInlineBinary = hasRawFile || Boolean(newDoc.rawBase64 || newDoc.masterRawBase64);
       const { rawBase64: _stripRaw, masterRawBase64: _stripMaster, ...slimNewDoc } = newDoc;
 
       const metaRes = await fetchWithTimeout('/api/uploaded-documents', {
@@ -10353,10 +10354,12 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           'X-Client-Id': clientSessionId.current
         },
         body: JSON.stringify(hasInlineBinary ? slimNewDoc : newDoc)
-      }, 25000);
+      }, 30000);
       const metaJson = await metaRes.json().catch(() => null);
       if (!metaRes.ok || metaJson?.saved !== true) {
-        throw new Error(metaJson?.error || 'PostgreSQL no confirmó el registro del documento');
+        const reason = metaJson?.error || metaJson?.message || `HTTP ${metaRes.status}`;
+        console.error('[Upload] Error registrando metadatos en PostgreSQL:', { status: metaRes.status, body: metaJson });
+        throw new Error(`No se pudo registrar el documento (${metaRes.status}): ${reason}`);
       }
 
       let confirmedDoc: UploadedDocument = {
@@ -10367,15 +10370,25 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       };
 
       const rawSource = newDoc.rawBase64 || newDoc.masterRawBase64;
-      if (rawSource) {
-        const bytes = base64ToUint8Array(rawSource);
-        if (bytes.byteLength <= 0) {
-          throw new Error('El archivo binario seleccionado tiene 0 bytes');
+      if (options?.rawFile || rawSource) {
+        const mime = newDoc.mimeType || (options?.rawFile && options.rawFile.type) || inferMimeFromFile(newDoc.name) || 'application/octet-stream';
+        let uploadBlob: Blob;
+        if (options?.rawFile) {
+          uploadBlob = options.rawFile;
+        } else {
+          const bytes = base64ToUint8Array(rawSource!);
+          uploadBlob = new Blob([bytes], { type: mime });
         }
-        const mime = newDoc.mimeType || inferMimeFromFile(newDoc.name) || 'application/octet-stream';
-        const blob = new Blob([bytes], { type: mime });
+        const expectedBytes = uploadBlob.size;
+        if (expectedBytes <= 0) {
+          throw new Error('El archivo seleccionado está vacío (0 bytes).');
+        }
+        if (expectedBytes > 50 * 1024 * 1024) {
+          throw new Error('El archivo supera el límite máximo permitido de 50 MB.');
+        }
+
         const formData = new FormData();
-        formData.append('file', blob, newDoc.name);
+        formData.append('file', uploadBlob, newDoc.name);
         formData.append('name', newDoc.name);
         formData.append('mimeType', mime);
         if (newDoc.originalExtension) {
@@ -10391,18 +10404,42 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             },
             body: formData
           },
-          60000
+          120000
         );
-        const binJson = await binRes.json().catch(() => null);
-        if (!binRes.ok || binJson?.saved !== true || !(Number(binJson?.byte_size) > 0)) {
-          throw new Error(binJson?.error || 'PostgreSQL no confirmó los bytes del archivo');
+        const binText = await binRes.text().catch(() => '');
+        let binJson: any = null;
+        try {
+          binJson = binText ? JSON.parse(binText) : null;
+        } catch {
+          binJson = null;
+        }
+        const confirmedBytes = Number(binJson?.byte_size ?? binJson?.sizeBytes ?? 0);
+        if (!binRes.ok || binJson?.saved !== true || !(confirmedBytes > 0) || confirmedBytes !== expectedBytes) {
+          const backendReason =
+            binJson?.error ||
+            binJson?.message ||
+            (binText && binText.length < 300 ? binText.trim() : '') ||
+            `HTTP ${binRes.status} (${binRes.statusText || 'sin detalle'})`;
+          console.error('[Upload] Error subiendo binario a PostgreSQL:', {
+            docId: newDoc.id,
+            status: binRes.status,
+            expectedBytes,
+            confirmedBytes,
+            response: binJson || binText
+          });
+          if (!binRes.ok || binJson?.saved !== true) {
+            throw new Error(`Error al subir archivo (HTTP ${binRes.status}): ${backendReason}`);
+          }
+          throw new Error(`PostgreSQL confirmó ${confirmedBytes} bytes, pero se enviaron ${expectedBytes} bytes.`);
         }
 
         confirmedDoc = {
           ...confirmedDoc,
           ...(binJson?.document || {}),
           storedFileId: binJson.storedFileId || confirmedDoc.storedFileId,
-          sizeBytes: Number(binJson.byte_size),
+          sha256: binJson.sha256 || confirmedDoc.sha256,
+          version: Number(binJson.version || confirmedDoc.version || 1),
+          sizeBytes: confirmedBytes,
           hasRawBinary: true,
           updatedAt: binJson.updated_at || confirmedDoc.updatedAt
         };
