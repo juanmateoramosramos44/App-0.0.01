@@ -123,7 +123,7 @@ import {
   DEFAULT_CAPTURE_QUALITY,
   DEFAULT_MAX_PHOTO_BYTES
 } from '../utils/imageCompression';
-import { sendSystemNotification, playAlertSound, requestNotificationPermission, isNotificationSupported, syncPushSubscriptionWithServer, broadcastServerPushNotification, getActivePushEndpoint, getDeliveredNotificationIds, markNotificationDelivered, getQueuedNotifications } from '../lib/notifications';
+import { sendSystemNotification, playAlertSound, requestNotificationPermission, isNotificationSupported, syncPushSubscriptionWithServer, unsubscribeCurrentDeviceFromPush, syncPendingPushNotificationsForUser, broadcastServerPushNotification, getActivePushEndpoint, getDeliveredNotificationIds, markNotificationDelivered, getQueuedNotifications } from '../lib/notifications';
 import { getLocalDateTimeString, getLocalDateString, getHotelCurrentDateIso, getHotelCurrentTimeStr, getBogotaShiftRoundDateIso } from '../utils/dateUtils';
 import { performStateAudit, StateAuditResult, CANONICAL_INCIDENT_MAP, correctionsToAuditLogEntries, getInitialAuditLogs } from '../utils/stateAudit';
 import { AuditLogEntry } from '../types';
@@ -3298,6 +3298,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }).catch(() => {});
     } else {
       if (previousUserId) {
+        void unsubscribeCurrentDeviceFromPush({ id: previousUserId });
         fetch('/api/users/offline', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -5023,11 +5024,48 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     return false;
   }, [notify]);
 
-  // Sync background Web Push subscription automatically whenever currentUser or permission updates
+  // Sync background Web Push subscription + pending notifications on login, focus recovery, online recovery & SW rotation
   useEffect(() => {
-    if (currentUser && notificationPermission === 'granted') {
-      syncPushSubscriptionWithServer(currentUser);
+    if (!currentUser) return;
+    if (notificationPermission === 'granted') {
+      void syncPushSubscriptionWithServer(currentUser);
     }
+    void syncPendingPushNotificationsForUser(currentUser);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && currentUserRef.current) {
+        if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          void syncPushSubscriptionWithServer(currentUserRef.current);
+        }
+        void syncPendingPushNotificationsForUser(currentUserRef.current);
+      }
+    };
+    const handleOnline = () => {
+      if (currentUserRef.current) {
+        if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          void syncPushSubscriptionWithServer(currentUserRef.current);
+        }
+        void syncPendingPushNotificationsForUser(currentUserRef.current);
+      }
+    };
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event?.data?.type === 'PUSH_SUBSCRIPTION_CHANGED' && currentUserRef.current) {
+        void syncPushSubscriptionWithServer(currentUserRef.current);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('online', handleOnline);
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    }
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('online', handleOnline);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
+    };
   }, [currentUser, notificationPermission]);
 
   const [pmsData, setPmsData] = useState<any>({

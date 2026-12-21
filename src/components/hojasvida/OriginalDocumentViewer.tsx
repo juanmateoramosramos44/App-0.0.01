@@ -76,6 +76,7 @@ import {
 } from '../../utils/documentBinaryCache';
 import { PdfCanvasViewer } from './PdfCanvasViewer';
 import { OnlyOfficeExcelViewer } from './OnlyOfficeExcelViewer';
+import { UniversalPdfViewer } from '../common/UniversalPdfViewer';
 import {
   WindowsViewMode,
   ExplorerSortField,
@@ -3148,8 +3149,54 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
         </div>
       )}
 
-      {/* Main High-Fidelity Universal Integrated Document Studio / Viewer Modal */}
+      {/* Direct Fullscreen ONLYOFFICE (Office) & Universal PDF Viewers (no small centered modal, no maximize button) */}
       {isViewerModalOpen && currentDoc && (
+        currentVisualType === 'spreadsheet' ||
+        currentVisualType === 'word' ||
+        /\.(xlsx|xls|xlsm|xlsb|ods|csv|docx|doc|odt|pptx|ppt|odp)$/i.test(currentDoc.name || '')
+      ) && (
+        <OnlyOfficeExcelViewer
+          key={`onlyoffice-${currentDoc.id}__${currentDocVersionKey || '0'}__${currentDoc.sizeBytes || 0}`}
+          fileId={currentDoc.id}
+          fileName={currentDoc.name}
+          versionKey={`${currentDocVersionKey || '0'}-${currentDoc.sizeBytes || 0}`}
+          downloadUrl={`/api/uploaded-documents/${encodeURIComponent(currentDoc.id)}/download`}
+          onDownloadOriginal={() => handleOpenInComputerExcel(currentDoc)}
+          onClose={() => { void handleCloseViewerModal(); }}
+          initialMode="edit"
+          allowEdit={true}
+          userName={currentUser?.displayName || currentUser?.email}
+          userId={currentUser?.id}
+        />
+      )}
+
+      {isViewerModalOpen && currentDoc && currentVisualType === 'pdf' && (
+        <UniversalPdfViewer
+          key={`pdf-${currentDoc.id}__${currentDocVersionKey || '0'}__${currentDoc.sizeBytes || 0}`}
+          docId={currentDoc.id}
+          storedFileId={currentDoc.storedFileId}
+          updatedAt={currentDoc.updatedAt}
+          sha256={currentDoc.sha256}
+          version={currentDoc.version}
+          rawBase64={currentDoc.rawBase64}
+          viewUrl={inlineDocumentViewUrl || undefined}
+          downloadUrl={`/api/uploaded-documents/${encodeURIComponent(currentDoc.id)}/download`}
+          fileName={currentDoc.name}
+          userName={currentUser?.displayName || currentUser?.email}
+          userId={currentUser?.id}
+          onDownloadOriginal={() => handleOpenInComputerExcel(currentDoc)}
+          onClose={() => { void handleCloseViewerModal(); }}
+          onReplaceMissingFile={handleReplaceMissingBinary}
+        />
+      )}
+
+      {/* Main High-Fidelity Universal Integrated Document Studio / Viewer Modal (Images, Video, Audio, Text, Other) */}
+      {isViewerModalOpen &&
+        currentDoc &&
+        currentVisualType !== 'spreadsheet' &&
+        currentVisualType !== 'word' &&
+        currentVisualType !== 'pdf' &&
+        !/\.(xlsx|xls|xlsm|xlsb|ods|csv|docx|doc|odt|pptx|ppt|odp)$/i.test(currentDoc.name || '') && (
         <div
           onClick={() => { void handleCloseViewerModal(); }}
           className="fixed inset-0 z-[2150] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-1.5 sm:p-4"
@@ -3165,17 +3212,15 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
             {/* Fixed Sticky Viewer Header Bar */}
             <div className="relative p-3 sm:p-4 border-b border-slate-200 bg-slate-50/95 backdrop-blur-sm flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5 shrink-0 sticky top-0 z-20">
               <div className="min-w-0 flex items-start sm:items-center gap-2.5">
-                {currentVisualType !== 'spreadsheet' && (
-                  <button
-                    type="button"
-                    onClick={handleCloseViewerModal}
-                    title="Volver a la carpeta sin perder la posición"
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 text-xs font-bold cursor-pointer shrink-0 transition-colors"
-                  >
-                    <ArrowLeft className="w-3.5 h-3.5" />
-                    <span>Volver</span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={handleCloseViewerModal}
+                  title="Volver a la carpeta sin perder la posición"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 text-xs font-bold cursor-pointer shrink-0 transition-colors"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Volver</span>
+                </button>
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <h4 className="text-sm font-bold text-slate-900 truncate max-w-[60vw] sm:max-w-md">{currentDoc.name}</h4>
@@ -3191,83 +3236,17 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                       <span>Por <strong>{currentDoc.uploadedBy}</strong></span>
                     </span>
                     <span>•</span>
-                    {currentVisualType === 'spreadsheet' ? (
-                      <>
-                        <span>{currentDoc.sheets?.length || 1} {(currentDoc.sheets?.length || 1) === 1 ? 'Hoja' : 'Hojas'}</span>
-                        <span>•</span>
-                        <span>{currentDoc.totalRows || 0} Filas</span>
-                        <span>•</span>
-                        <span>Solo lectura</span>
-                      </>
-                    ) : (
-                      <>
-                        <span>{(currentDoc.originalExtension || currentDoc.type || 'Archivo').toUpperCase()}</span>
-                        <span>•</span>
-                        <span>{formatFileSize(currentDoc.sizeBytes)}</span>
-                      </>
-                    )}
+                    <span>{(currentDoc.originalExtension || currentDoc.type || 'Archivo').toUpperCase()}</span>
+                    <span>•</span>
+                    <span>{formatFileSize(currentDoc.sizeBytes)}</span>
                   </div>
                 </div>
               </div>
 
-              {/* Minimalist 5-Control Header Bar for Excel vs Universal Controls for Other File Types */}
+              {/* Controls for Image / Video / Audio / Text / Other */}
               <div className="flex items-center lg:justify-end gap-1.5 sm:gap-2 flex-wrap no-print">
-                {currentVisualType === 'spreadsheet' ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setIsFullscreen(!isFullscreen)}
-                      title={isFullscreen ? 'Salir de pantalla completa' : 'Ampliar a pantalla completa'}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-                      <span className="hidden sm:inline">{isFullscreen ? 'Reducir' : 'Ampliar'}</span>
-                    </button>
-
-                    {/* 3. Descargar */}
-                    <button
-                      type="button"
-                      onClick={() => handleOpenInComputerExcel(currentDoc)}
-                      title="Descargar archivo Excel"
-                      aria-label="Descargar"
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-slate-700 hover:text-emerald-800 hover:bg-emerald-50 border border-slate-200 hover:border-emerald-300 bg-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>Descargar</span>
-                    </button>
-
-                    {/* 4. Actualizar (justo al lado de Descargar) */}
-                    <button
-                      type="button"
-                      disabled={isUpdatingExcelId === currentDoc.id}
-                      onClick={() => triggerReplaceExcelPicker(currentDoc)}
-                      title="Actualizar reemplazando este archivo Excel desde tu computador"
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white border border-emerald-600 text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      {isUpdatingExcelId === currentDoc.id ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <RefreshCw className="w-3.5 h-3.5" />
-                      )}
-                      <span>{isUpdatingExcelId === currentDoc.id ? 'Actualizando...' : 'Actualizar'}</span>
-                    </button>
-
-                    {/* 5. Cerrar */}
-                    <button
-                      type="button"
-                      onClick={handleCloseViewerModal}
-                      title="Cerrar visor"
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-slate-700 hover:text-rose-700 hover:bg-rose-50 border border-slate-200 hover:border-rose-200 bg-white text-xs font-bold cursor-pointer transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <X className="w-4 h-4" />
-                      <span>Cerrar</span>
-                    </button>
-                  </>
-                ) : (
-                  <>
                     {(currentVisualType === 'image' ||
                       currentVisualType === 'svg' ||
-                      currentVisualType === 'word' ||
                       currentVisualType === 'text') && (
                       <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white overflow-hidden shrink-0">
                         <button
@@ -3327,8 +3306,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
 
                     {currentVisualType !== 'other' &&
                       currentVisualType !== 'video' &&
-                      currentVisualType !== 'audio' &&
-                      currentVisualType !== 'pdf' && (
+                      currentVisualType !== 'audio' && (
                       <button
                         type="button"
                         onClick={handlePrintDocument}
@@ -3368,78 +3346,11 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                       <X className="w-4 h-4" />
                       <span className="hidden sm:inline">Cerrar</span>
                     </button>
-                  </>
-                )}
               </div>
             </div>
 
-            {/* Interactive Renderer by File Type (100% Inside the App, Zero Forced Downloads) */}
-            {currentVisualType === 'spreadsheet' ? (
-              <OnlyOfficeExcelViewer
-                key={`onlyoffice-${currentDoc.id}__${currentDocVersionKey || '0'}__${currentDoc.sizeBytes || 0}`}
-                fileId={currentDoc.id}
-                fileName={currentDoc.name}
-                versionKey={`${currentDocVersionKey || '0'}-${currentDoc.sizeBytes || 0}`}
-                downloadUrl={`/api/uploaded-documents/${encodeURIComponent(currentDoc.id)}/download`}
-                onDownloadOriginal={() => handleOpenInComputerExcel(currentDoc)}
-                onReplaceOriginal={() => triggerReplaceExcelPicker(currentDoc)}
-                isReplacing={isUpdatingExcelId === currentDoc.id}
-                isFullscreen={isFullscreen}
-                userName={currentUser?.name || currentUser?.email}
-                userId={currentUser?.id}
-              />
-            ) : currentVisualType === 'pdf' ? (
-              <PdfCanvasViewer
-                key={`${currentDoc.id}__${currentDocVersionKey || '0'}__${currentDoc.sizeBytes || 0}`}
-                docId={currentDoc.id}
-                storedFileId={currentDoc.storedFileId}
-                updatedAt={currentDoc.updatedAt}
-                sha256={currentDoc.sha256}
-                version={currentDoc.version}
-                rawBase64={currentDoc.rawBase64}
-                viewUrl={inlineDocumentViewUrl || undefined}
-                fileName={currentDoc.name}
-                isFullscreen={isFullscreen}
-                onReplaceMissingFile={handleReplaceMissingBinary}
-              />
-            ) : currentVisualType === 'word' && (isOfficeProbing || isWordLibreOfficePreview) ? (
-              isOfficeProbing ? (
-                <div
-                  className={`w-full bg-slate-100 flex flex-col items-center justify-center gap-2.5 text-slate-600 text-xs font-semibold ${
-                    isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[74vh] min-h-[460px]'
-                  }`}
-                >
-                  <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
-                  <span>Preparando vista previa fiel de "{currentDoc.name}"...</span>
-                </div>
-              ) : (
-                <PdfCanvasViewer
-                  key={`lo-word-${currentDoc.id}__${currentDocVersionKey || '0'}__${currentDoc.sizeBytes || 0}`}
-                  docId={currentDoc.id}
-                  storedFileId={currentDoc.storedFileId}
-                  updatedAt={currentDoc.updatedAt}
-                  sha256={currentDoc.sha256}
-                  version={currentDoc.version}
-                  viewUrl={`/api/files/${encodeURIComponent(currentDoc.id)}/preview${
-                    currentDocVersionKey ? `?v=${encodeURIComponent(currentDocVersionKey)}` : ''
-                  }`}
-                  fileName={currentDoc.name}
-                  isFullscreen={isFullscreen}
-                  isConvertedPreview={true}
-                  downloadLabel="Descargar Word"
-                  onDownloadOriginal={() => handleOpenInComputerExcel(currentDoc)}
-                  onConversionUnavailable={() => {
-                    if (currentOfficePreviewProbeKey) {
-                      setOfficePreviewMeta({
-                        key: currentOfficePreviewProbeKey,
-                        status: 'fallback',
-                        sheetNames: []
-                      });
-                    }
-                  }}
-                />
-              )
-            ) : missingBinaryError ? (
+            {/* Interactive Renderer for Images, Video, Audio, Text & Other */}
+            {missingBinaryError ? (
               <div
                 className={`w-full bg-slate-50 flex flex-col items-center justify-center p-6 text-center gap-3 ${
                   isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[420px]'
@@ -3587,42 +3498,6 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                   </audio>
                 ) : (
                   <Loader2 className="w-6 h-6 animate-spin text-emerald-600" />
-                )}
-              </div>
-            ) : currentVisualType === 'word' ? (
-              <div className={`w-full bg-slate-100 overflow-auto overscroll-contain p-3 sm:p-6 excel-precision-scroll ${isFullscreen ? 'flex-1 min-h-[75vh]' : 'h-[72vh] min-h-[460px]'}`}>
-                <div ref={docxStyleRef} className="hidden" />
-                {(isHydratingDoc || isDecodingPreview) && !docxRenderedOk && !docxHtml && structuredPreviewSections.length === 0 && (
-                  <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
-                    <Loader2 className="w-5 h-5 animate-spin text-emerald-600" />
-                    <span>Renderizando documento Word desde PostgreSQL...</span>
-                  </div>
-                )}
-                <div
-                  ref={docxBodyRef}
-                  style={{
-                    transform: mediaZoom !== 1 ? `scale(${mediaZoom})` : undefined,
-                    transformOrigin: 'top center'
-                  }}
-                  className={`docx-preview-host ${docxRenderedOk ? 'block' : 'hidden'}`}
-                />
-                {!docxRenderedOk && docxHtml && (
-                  <div
-                    style={{ fontSize: `${Math.round(14 * mediaZoom)}px` }}
-                    className="max-w-4xl mx-auto bg-white rounded-xl border border-slate-200 shadow-sm p-6 sm:p-10 text-slate-800 leading-relaxed space-y-3 [&_h1]:text-xl [&_h1]:font-bold [&_h2]:text-lg [&_h2]:font-bold [&_h3]:text-base [&_h3]:font-semibold [&_table]:w-full [&_table]:border-collapse [&_td]:border [&_td]:border-slate-300 [&_td]:p-2 [&_th]:border [&_th]:border-slate-300 [&_th]:bg-slate-100 [&_th]:p-2 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5"
-                  >
-                    <div dangerouslySetInnerHTML={{ __html: docxHtml }} />
-                  </div>
-                )}
-                {!docxRenderedOk && !docxHtml && structuredPreviewSections.length > 0 && (
-                  <div className="max-w-4xl mx-auto space-y-3">
-                    {structuredPreviewSections.map((sec, idx) => (
-                      <div key={idx} className="bg-white rounded-xl border border-slate-200 shadow-xs p-4 sm:p-5">
-                        <div className="text-[11px] font-bold uppercase tracking-wider text-blue-700 mb-1">{sec.title}</div>
-                        <p className="text-xs sm:text-sm text-slate-800 whitespace-pre-wrap leading-relaxed">{sec.body}</p>
-                      </div>
-                    ))}
-                  </div>
                 )}
               </div>
             ) : currentVisualType === 'text' ? (

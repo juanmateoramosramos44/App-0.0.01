@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { PdfCanvasViewer } from '../hojasvida/PdfCanvasViewer';
 import { OnlyOfficeExcelViewer } from '../hojasvida/OnlyOfficeExcelViewer';
+import { UniversalPdfViewer } from './UniversalPdfViewer';
 import { loadDocumentBinaryDetailed } from '../../utils/documentBinaryCache';
 import { useResolvedRoundPhotoUrl, withImageSizeVariant } from '../../utils/useResolvedRoundPhotoUrl';
 
@@ -54,21 +55,22 @@ function detectFileCategory(file: UniversalViewerFile | null): ViewerCategory {
   if (mimeLower.includes('pdf') || nameLower.endsWith('.pdf')) return 'pdf';
   if (
     mimeLower.startsWith('image/') ||
-    /\.(png|jpe?g|webp|gif|bmp|svg|heic|heif|avif)$/i.test(nameLower)
+    /\.(png|jpe?g|webp|gif|bmp|svg|heic|heif|avif|tiff?)$/i.test(nameLower)
   ) {
     return 'image';
   }
   if (
-    mimeLower.includes('wordprocessingml') ||
-    nameLower.endsWith('.docx')
-  ) {
-    return 'docx';
-  }
-  if (
     mimeLower.includes('spreadsheetml') ||
     mimeLower.includes('ms-excel') ||
+    mimeLower.includes('opendocument.spreadsheet') ||
+    mimeLower.includes('wordprocessingml') ||
+    mimeLower.includes('msword') ||
+    mimeLower.includes('opendocument.text') ||
+    mimeLower.includes('presentationml') ||
+    mimeLower.includes('ms-powerpoint') ||
+    mimeLower.includes('opendocument.presentation') ||
     mimeLower === 'text/csv' ||
-    /\.(xlsx|xls|xlsm|csv)$/i.test(nameLower)
+    /\.(xlsx|xls|xlsm|xlsb|ods|csv|docx|doc|odt|pptx|ppt|odp)$/i.test(nameLower)
   ) {
     return 'excel';
   }
@@ -253,10 +255,38 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
 
   const downloadHref = buildDownloadHref(file);
 
+  // Abrir directamente en pantalla completa sin modal pequeño anidado
+  if (category === 'excel' && (file.id || file.storedFileId)) {
+    return (
+      <OnlyOfficeExcelViewer
+        key={`onlyoffice-universal-${file.id || file.storedFileId || file.name}-${file.updatedAt || file.sha256 || file.version || '0'}`}
+        fileId={file.id || file.storedFileId || ''}
+        fileName={file.name}
+        versionKey={file.sha256 || file.version || file.updatedAt || '0'}
+        downloadUrl={downloadHref || undefined}
+        onClose={onClose}
+      />
+    );
+  }
+
+  if (category === 'pdf') {
+    return (
+      <UniversalPdfViewer
+        docId={file.id || file.storedFileId}
+        storedFileId={file.storedFileId || file.id}
+        viewUrl={file.url}
+        downloadUrl={downloadHref || undefined}
+        fileName={file.name}
+        updatedAt={file.updatedAt}
+        sha256={file.sha256}
+        version={file.version}
+        onClose={onClose}
+      />
+    );
+  }
+
   const CategoryIcon =
-    category === 'pdf'
-      ? FileText
-      : category === 'excel'
+    category === 'excel'
       ? FileSpreadsheet
       : category === 'image'
       ? ImageIcon
@@ -369,19 +399,6 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
 
         {/* Viewer Body */}
         <div className="flex-1 min-h-0 flex flex-col bg-slate-100 overflow-hidden relative">
-          {category === 'pdf' && (
-            <PdfCanvasViewer
-              docId={file.id || file.storedFileId}
-              storedFileId={file.storedFileId || file.id}
-              viewUrl={file.url}
-              fileName={file.name}
-              updatedAt={file.updatedAt}
-              sha256={file.sha256}
-              version={file.version}
-              isFullscreen
-            />
-          )}
-
           {category === 'image' && (
             <div className="flex-1 bg-slate-950 flex items-center justify-center overflow-auto p-4 relative select-none">
               {/* Instant cached thumb base layer so there is never a black flash */}
@@ -497,7 +514,11 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
               <div className="w-14 h-14 rounded-2xl bg-slate-200 flex items-center justify-center">
                 <FileIcon className="w-7 h-7 text-slate-600" />
               </div>
-              <p className="text-sm font-bold text-slate-800">{file.name}</p>
+              <p className="text-sm font-bold text-slate-800 break-words max-w-md">{file.name}</p>
+              <p className="text-xs text-slate-500">
+                {(file.mimeType || 'Archivo binario')}
+                {file.sizeBytes ? ` • ${(file.sizeBytes / 1024).toFixed(1)} KB` : ''}
+              </p>
               <p className="text-xs text-slate-500 max-w-sm">
                 Este formato no dispone de vista previa directa en pantalla. Puedes descargarlo para abrirlo en tu computador.
               </p>

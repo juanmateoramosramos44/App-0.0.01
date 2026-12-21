@@ -118,7 +118,7 @@ self.addEventListener('fetch', (event) => {
   );
 });
 
-const MAX_PUSH_AGE_MS = 5 * 60 * 1000;
+const MAX_PUSH_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 días para notificaciones recuperadas tras pérdida de señal
 const DELIVERED_NOTIF_CACHE = 'delivered-notif-ids-v1';
 
 async function isPushAlreadyDelivered(dedupeKey) {
@@ -129,7 +129,7 @@ async function isPushAlreadyDelivered(dedupeKey) {
     const hit = await cache.match(reqUrl);
     if (hit) {
       const tsHeader = Number(hit.headers.get('x-delivered-ts') || 0);
-      if (!tsHeader || (Date.now() - tsHeader) < 24 * 60 * 60 * 1000) {
+      if (!tsHeader || (Date.now() - tsHeader) < 7 * 24 * 60 * 60 * 1000) {
         return true;
       }
     }
@@ -163,31 +163,65 @@ self.addEventListener('push', (event) => {
       }
     }
 
+    const notifId = data.id || (data.data && data.data.notificationId) || ('push-' + Date.now());
     const dedupeKey = data.id || (data.data && data.data.notificationId) || data.tag;
     if (dedupeKey && await isPushAlreadyDelivered(dedupeKey)) {
       return;
     }
 
     const title = data.title || 'Wake Maintenance';
+    const targetUrl = data.url || (data.data && data.data.url) || '/';
     const options = {
       body: data.body || 'Nueva actualización del sistema',
       icon: data.icon || '/pwa-192x192.png',
       badge: data.badge || '/pwa-192x192.png',
       image: data.image || undefined,
       vibrate: [400, 120, 400, 120, 400],
-      tag: data.tag || data.id || ('maint-push-' + Date.now()),
-      data: data,
+      tag: 'notif-' + String(notifId).replace(/^notif-/, ''),
+      data: {
+        ...data,
+        id: notifId,
+        url: targetUrl
+      },
       renotify: true,
       requireInteraction: true,
       silent: false,
       dir: 'auto',
       lang: 'es',
       actions: [
-        { action: 'open', title: '👀 Ver en la App' }
+        { action: 'open', title: 'Ver en la App' }
       ]
     };
 
     await self.registration.showNotification(title, options);
+  })());
+});
+
+// Renovación automática de suscripción push cuando el navegador rota las llaves
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil((async () => {
+    try {
+      const keyRes = await fetch('/api/push/vapid-public-key', { cache: 'no-store' });
+      if (!keyRes.ok) return;
+      const keyData = await keyRes.json();
+      if (!keyData || !keyData.publicKey) return;
+
+      const padding = '='.repeat((4 - (keyData.publicKey.length % 4)) % 4);
+      const base64 = (keyData.publicKey + padding).replace(/-/g, '+').replace(/_/g, '/');
+      const rawData = atob(base64);
+      const appServerKey = new Uint8Array(rawData.length);
+      for (let i = 0; i < rawData.length; i++) appServerKey[i] = rawData.charCodeAt(i);
+
+      const newSub = await self.registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: appServerKey
+      });
+      // Avisar a pestañas abiertas para re-asociar la nueva suscripción al usuario autenticado
+      const clientList = await clients.matchAll({ type: 'window', includeUncontrolled: true });
+      for (const c of clientList) {
+        c.postMessage({ type: 'PUSH_SUBSCRIPTION_CHANGED', subscription: newSub.toJSON() });
+      }
+    } catch (e) {}
   })());
 });
 

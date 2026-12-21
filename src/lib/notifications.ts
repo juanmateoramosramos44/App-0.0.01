@@ -68,6 +68,22 @@ function urlBase64ToUint8Array(base64String: string) {
   return outputArray;
 }
 
+function getDeviceLabelForPush(): string {
+  if (typeof navigator === 'undefined') return 'Dispositivo';
+  const ua = navigator.userAgent || '';
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+  const browser = /Edg/i.test(ua)
+    ? 'Edge'
+    : /Chrome/i.test(ua)
+    ? 'Chrome'
+    : /Firefox/i.test(ua)
+    ? 'Firefox'
+    : /Safari/i.test(ua)
+    ? 'Safari'
+    : 'Navegador';
+  return `${isMobile ? 'Móvil' : 'Computador'} • ${browser}`;
+}
+
 /**
  * Registra o actualiza la suscripción Web Push en el servidor para que el dispositivo
  * reciba notificaciones push reales del sistema operativo aun con la app cerrada o pantalla apagada.
@@ -77,32 +93,26 @@ export async function syncPushSubscriptionWithServer(user: any, forceRenew: bool
     return false;
   }
 
-  if (Notification.permission !== 'granted') {
+  if (!user?.id || Notification.permission !== 'granted') {
     return false;
   }
 
   try {
-    // 1. Asegurar registro del Service Worker y esperar que esté activo
     await navigator.serviceWorker.register('/sw.js', { scope: '/' });
     const registration = await navigator.serviceWorker.ready;
 
     if (!registration || !registration.pushManager) {
-      console.warn('PushManager unavailable on active service worker');
       return false;
     }
 
-    // 2. Obtener la clave pública VAPID fija del servidor
-    const keyRes = await fetch('/api/push/public-key');
+    const keyRes = await fetch('/api/push/vapid-public-key', { cache: 'no-store' });
     if (!keyRes.ok) return false;
     const { publicKey } = await keyRes.json();
     if (!publicKey) return false;
 
     const convertedKey = urlBase64ToUint8Array(publicKey);
-
-    // 3. Obtener o renovar la suscripción en el navegador
     let subscription = await registration.pushManager.getSubscription();
 
-    // Validar si la suscripción existente corresponde a la clave actual o si se fuerza renovación
     if (subscription) {
       try {
         const subKey = subscription.options?.applicationServerKey;
@@ -121,13 +131,10 @@ export async function syncPushSubscriptionWithServer(user: any, forceRenew: bool
           }
         }
         if (!isKeyValid || forceRenew) {
-          console.log('🔄 Renovando suscripción Push para garantizar entrega en este dispositivo...');
           await subscription.unsubscribe();
           subscription = null;
         }
-      } catch (errKey) {
-        console.warn('Advertencia al verificar clave de suscripción:', errKey);
-      }
+      } catch {}
     }
 
     if (!subscription) {
@@ -138,20 +145,24 @@ export async function syncPushSubscriptionWithServer(user: any, forceRenew: bool
     }
 
     if (subscription) {
-      // 4. Guardar suscripción en el servidor para alertas cuando la app esté cerrada
       const res = await fetch('/api/push/subscribe', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-user-id': String(user.id)
+        },
         body: JSON.stringify({
           subscription: subscription.toJSON(),
-          user: user ? {
+          userAgent: navigator.userAgent || '',
+          deviceLabel: getDeviceLabelForPush(),
+          user: {
             id: user.id,
             email: user.email,
             displayName: user.displayName,
             role: user.role,
             department: user.department,
-            notifyRoundInProgress: user.permissions?.notifyRoundInProgress !== undefined 
-              ? !!user.permissions.notifyRoundInProgress 
+            notifyRoundInProgress: user.permissions?.notifyRoundInProgress !== undefined
+              ? !!user.permissions.notifyRoundInProgress
               : (user.notifyRoundInProgress !== undefined ? !!user.notifyRoundInProgress : true),
             notifyRounds: user.permissions?.notifyRounds !== undefined
               ? !!user.permissions.notifyRounds
@@ -169,7 +180,7 @@ export async function syncPushSubscriptionWithServer(user: any, forceRenew: bool
               ? !!user.notificaciones_activas
               : (user.permissions?.notificaciones_activas !== undefined ? !!user.permissions.notificaciones_activas : true),
             permissions: user.permissions
-          } : null
+          }
         })
       });
       return res.ok;
@@ -182,9 +193,88 @@ export async function syncPushSubscriptionWithServer(user: any, forceRenew: bool
 }
 
 /**
+ * Desvincula únicamente el endpoint de este dispositivo al cerrar sesión (sin borrar otros dispositivos del usuario).
+ */
+export async function unsubscribeCurrentDeviceFromPush(user?: any): Promise<boolean> {
+  if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return false;
+  try {
+    const endpoint = await getActivePushEndpoint();
+    if (!endpoint) return false;
+    const res = await fetch('/api/push/unsubscribe', {
+      method: 'DELETE',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(user?.id ? { 'x-user-id': String(user.id) } : {})
+      },
+      body: JSON.stringify({ endpoint }),
+      keepalive: true
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Al iniciar sesión, volver a foco o recuperar señal, consulta las notificaciones pendientes
+ * del usuario autenticado (filtradas por sus permisos actuales en PostgreSQL) y confirma su entrega.
+ */
+export async function syncPendingPushNotificationsForUser(user: any): Promise<number> {
+  if (typeof window === 'undefined' || !user?.id) return 0;
+  try {
+    const res = await fetch('/api/push/pending', {
+      method: 'GET',
+      cache: 'no-store',
+      headers: { 'x-user-id': String(user.id) }
+    });
+    if (!res.ok) return 0;
+    const data = await res.json();
+    const list = Array.isArray(data?.notifications) ? data.notifications : [];
+    if (list.length === 0) return 0;
+
+    const deliveredIds = getDeliveredNotificationIds();
+    const ackIds: string[] = [];
+    const reg = ('serviceWorker' in navigator) ? await navigator.serviceWorker.getRegistration() : undefined;
+
+    for (const item of list) {
+      const id = String(item?.id || '').trim();
+      if (!id) continue;
+      ackIds.push(id);
+      if (deliveredIds.has(id)) continue;
+      markNotificationDelivered(id);
+      if (Notification.permission === 'granted' && reg && typeof reg.showNotification === 'function') {
+        try {
+          await reg.showNotification(item.title || 'MantePro', {
+            body: item.body || '',
+            icon: '/pwa-192x192.png',
+            badge: '/pwa-192x192.png',
+            tag: `notif-${id}`,
+            data: { id, url: item.url || '/' }
+          });
+        } catch {}
+      }
+    }
+
+    if (ackIds.length > 0) {
+      await fetch('/api/push/ack', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-user-id': String(user.id)
+        },
+        body: JSON.stringify({ notificationIds: ackIds })
+      }).catch(() => {});
+    }
+    return ackIds.length;
+  } catch {
+    return 0;
+  }
+}
+
+/**
  * Verifica si el dispositivo actual tiene una suscripción activa registrada en el servidor.
  */
-export async function checkPushSubscriptionStatus(): Promise<{ subscribed: boolean; totalSubscribers: number }> {
+export async function checkPushSubscriptionStatus(user?: any): Promise<{ subscribed: boolean; configured?: boolean; totalSubscribers: number }> {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator) || !('PushManager' in window)) {
     return { subscribed: false, totalSubscribers: 0 };
   }
@@ -199,7 +289,10 @@ export async function checkPushSubscriptionStatus(): Promise<{ subscribed: boole
     }
     const res = await fetch('/api/push/check-subscription', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(user?.id ? { 'x-user-id': String(user.id) } : {})
+      },
       body: JSON.stringify({ endpoint: subscription.endpoint })
     });
     if (res.ok) {
@@ -212,36 +305,39 @@ export async function checkPushSubscriptionStatus(): Promise<{ subscribed: boole
 }
 
 /**
- * Dispara una notificación de prueba instantánea en el dispositivo y programa
- * una segunda notificación desde el servidor en N segundos para probar con la app cerrada.
+ * Envía una notificación de prueba únicamente al usuario actual y este dispositivo.
  */
-export async function sendTestPushNotification(user: any, delaySeconds: number = 8): Promise<{ direct: boolean; serverScheduled: boolean }> {
-  // 1. Asegurar suscripción push actualizada
+export async function sendTestPushNotification(
+  user: any,
+  delaySeconds: number = 0
+): Promise<{ direct: boolean; serverScheduled: boolean; error?: string }> {
+  if (!user?.id) {
+    return { direct: false, serverScheduled: false, error: 'Inicia sesión primero.' };
+  }
   await syncPushSubscriptionWithServer(user);
+  const endpoint = await getActivePushEndpoint();
 
-  // 2. Disparar notificación directa del sistema INMEDIATA en el dispositivo
-  await sendSystemNotification('🔔 Notificación de Prueba Inmediata', {
-    body: '¡Sonido y vibración confirmados! Ahora sal de la app o bloquea el teléfono para la prueba en segundo plano.',
-    tag: `test-instant-${Date.now()}`
-  });
-
-  // 3. Solicitar al servidor que envíe un Push en los segundos seleccionados para probar con la app cerrada o bloqueada
-  let serverScheduled = false;
   try {
     const res = await fetch('/api/push/test', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-user-id': String(user.id)
+      },
       body: JSON.stringify({
         delaySeconds,
-        user: user ? { id: user.id, displayName: user.displayName } : null
+        endpoint,
+        user: { id: user.id, displayName: user.displayName }
       })
     });
-    serverScheduled = res.ok;
-  } catch (e) {
-    console.warn('Test push server error:', e);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { direct: false, serverScheduled: false, error: data?.error || 'No se pudo enviar la prueba.' };
+    }
+    return { direct: Boolean(data?.sentCount > 0), serverScheduled: Boolean(data?.ok) };
+  } catch (e: any) {
+    return { direct: false, serverScheduled: false, error: e?.message || 'Error de red' };
   }
-
-  return { direct: true, serverScheduled };
 }
 
 export async function getActivePushEndpoint(): Promise<string | undefined> {

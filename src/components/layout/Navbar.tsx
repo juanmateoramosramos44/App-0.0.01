@@ -42,6 +42,12 @@ import {
 } from 'lucide-react';
 import { getHotelCurrentDateIso } from '../../utils/dateUtils';
 import { isAdminUserRecord, isTaskVisibleToUser } from '../../utils/taskVisibility';
+import {
+  checkPushSubscriptionStatus,
+  requestNotificationPermission,
+  sendTestPushNotification,
+  syncPushSubscriptionWithServer
+} from '../../lib/notifications';
 
 export const Navbar: React.FC = () => {
   const { 
@@ -118,6 +124,24 @@ export const Navbar: React.FC = () => {
   const [isUserMenuModalOpen, setIsUserMenuModalOpen] = useState(false);
   const [isUserAdjustMode, setIsUserAdjustMode] = useState(false);
   const [adjustName, setAdjustName] = useState('');
+  const [pushStatusState, setPushStatusState] = useState<'granted' | 'denied' | 'default'>(() => {
+    if (typeof window !== 'undefined' && 'Notification' in window) {
+      return Notification.permission;
+    }
+    return 'default';
+  });
+  const [isPushBusy, setIsPushBusy] = useState(false);
+  const [isPushSubscribedServer, setIsPushSubscribedServer] = useState(false);
+
+  useEffect(() => {
+    if (!isUserMenuModalOpen || !activeDisplayUser?.id) return;
+    if (typeof window !== 'undefined' && 'Notification' in window) {
+      setPushStatusState(Notification.permission);
+    }
+    void checkPushSubscriptionStatus(activeDisplayUser).then((st) => {
+      setIsPushSubscribedServer(Boolean(st?.subscribed));
+    });
+  }, [isUserMenuModalOpen, activeDisplayUser]);
   const [adjustDept, setAdjustDept] = useState('');
   const [adjustPhone, setAdjustPhone] = useState('');
   const [isSavingUserAdjust, setIsSavingUserAdjust] = useState(false);
@@ -911,6 +935,80 @@ export const Navbar: React.FC = () => {
                   <Settings className="w-3.5 h-3.5 text-amber-400" />
                   <span>Ajustes rápidos de este usuario</span>
                 </button>
+
+                {/* Notificaciones Push en este dispositivo (accesible para TODOS los usuarios) */}
+                <div className="p-2.5 rounded-xl bg-slate-800/80 border border-slate-700/80 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-200">
+                      <Bell className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Notificaciones en este dispositivo</span>
+                    </span>
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                        pushStatusState === 'granted' && isPushSubscribedServer
+                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                          : pushStatusState === 'denied'
+                          ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                          : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                      }`}
+                    >
+                      {pushStatusState === 'granted' && isPushSubscribedServer
+                        ? 'Activadas'
+                        : pushStatusState === 'denied'
+                        ? 'Bloqueadas'
+                        : 'Sin activar'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={isPushBusy || pushStatusState === 'denied'}
+                      onClick={async () => {
+                        if (!activeDisplayUser) return;
+                        setIsPushBusy(true);
+                        try {
+                          const perm = await requestNotificationPermission();
+                          setPushStatusState(perm);
+                          if (perm === 'granted') {
+                            const ok = await syncPushSubscriptionWithServer(activeDisplayUser, true);
+                            setIsPushSubscribedServer(ok);
+                            notify(ok
+                              ? 'Notificaciones activadas en este dispositivo.'
+                              : 'Permiso concedido, pero falta configurar VAPID en el servidor.');
+                          } else if (perm === 'denied') {
+                            notify('Notificaciones bloqueadas en el navegador. Habilítalas en ajustes del sitio.');
+                          }
+                        } finally {
+                          setIsPushBusy(false);
+                        }
+                      }}
+                      className="flex-1 py-1.5 px-2.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 disabled:opacity-50 border border-emerald-500/40 text-emerald-300 text-[11px] font-bold cursor-pointer transition-colors"
+                    >
+                      Activar notificaciones en este dispositivo
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isPushBusy || pushStatusState !== 'granted'}
+                      onClick={async () => {
+                        if (!activeDisplayUser) return;
+                        setIsPushBusy(true);
+                        try {
+                          const r = await sendTestPushNotification(activeDisplayUser, 0);
+                          if (r.direct) {
+                            notify('Notificación de prueba enviada a tu dispositivo.');
+                          } else {
+                            notify(r.error || 'Activa primero las notificaciones en este dispositivo.');
+                          }
+                        } finally {
+                          setIsPushBusy(false);
+                        }
+                      }}
+                      className="py-1.5 px-2.5 rounded-lg bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-slate-100 text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors"
+                    >
+                      Enviar prueba
+                    </button>
+                  </div>
+                </div>
 
                 {/* Botón: Compartir enlace a otro teléfono (Pide su propio usuario) */}
                 <button

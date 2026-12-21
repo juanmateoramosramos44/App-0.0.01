@@ -1,5 +1,6 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
-import { AlertCircle, Download, Eye, Loader2, Pencil, RefreshCw } from 'lucide-react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { AlertCircle, CheckCircle2, Download, Loader2, RefreshCw, Save, X } from 'lucide-react';
 
 declare global {
   interface Window {
@@ -19,11 +20,24 @@ interface OnlyOfficeConfigResponse {
   onlyofficeUrl?: string;
   apiScriptUrl?: string;
   mode?: 'view' | 'edit';
+  documentType?: 'cell' | 'word' | 'slide' | 'pdf';
+  documentKey?: string;
+  version?: number;
+  lastSavedAt?: string | null;
   fileName?: string;
   config?: Record<string, any>;
   error?: string;
   code?: string;
   missingVars?: string[];
+}
+
+interface OnlyOfficeStatusResponse {
+  ok: boolean;
+  version?: number;
+  sha256?: string | null;
+  lastSavedAt?: string | null;
+  lastError?: string | null;
+  status?: 'saved' | 'saving' | 'error';
 }
 
 export interface OnlyOfficeExcelViewerProps {
@@ -32,9 +46,13 @@ export interface OnlyOfficeExcelViewerProps {
   versionKey?: string | number;
   downloadUrl?: string;
   onDownloadOriginal?: () => void;
-  isFullscreen?: boolean;
+  onClose?: () => void;
+  initialMode?: 'view' | 'edit';
+  allowEdit?: boolean;
   userName?: string;
   userId?: string;
+  // Backward-compatible optional props kept so existing callers never break
+  isFullscreen?: boolean;
   onReplaceOriginal?: () => void;
   isReplacing?: boolean;
 }
@@ -116,33 +134,175 @@ function loadOnlyOfficeScript(scriptUrl: string): Promise<void> {
   return promise;
 }
 
+function formatSaveTime(iso?: string | null): string {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit', hour12: false });
+  } catch {
+    return '';
+  }
+}
+
 export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
   fileId,
   fileName,
   versionKey,
   downloadUrl,
   onDownloadOriginal,
-  isFullscreen = false,
+  onClose,
+  initialMode,
+  allowEdit = true,
   userName,
-  userId,
-  onReplaceOriginal,
-  isReplacing = false
+  userId
 }) => {
   const reactId = useId().replace(/[^a-zA-Z0-9_-]/g, '');
-  const [mode, setMode] = useState<'view' | 'edit'>('view');
+  const isPdfFile = /\.pdf$/i.test(fileName || '');
+  const resolvedDefaultMode: 'view' | 'edit' = isPdfFile || !allowEdit ? 'view' : (initialMode || 'edit');
+
+  const [mode] = useState<'view' | 'edit'>(resolvedDefaultMode);
   const [retrySeed, setRetrySeed] = useState<number>(0);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [errorMessage, setErrorMessage] = useState<string>('');
+  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error' | 'syncing_download'>('idle');
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const [saveErrorText, setSaveErrorText] = useState<string>('');
+  const [isDirty, setIsDirty] = useState<boolean>(false);
+
   const editorInstanceRef = useRef<{ destroyEditor?: () => void } | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const hostContainerRef = useRef<HTMLDivElement | null>(null);
+  const documentKeyRef = useRef<string>('');
+  const lastVersionRef = useRef<number>(0);
+  const dirtyDebounceRef = useRef<number | null>(null);
 
   const effectiveDownloadUrl =
     downloadUrl || `/api/uploaded-documents/${encodeURIComponent(fileId)}/download`;
 
-  useEffect(() => {
-    setMode('view');
+  const syncIframeSize = useCallback(() => {
+    const host = hostContainerRef.current;
+    if (!host) return;
+    const iframe = host.querySelector('iframe');
+    if (iframe) {
+      iframe.style.width = '100%';
+      iframe.style.height = '100%';
+      iframe.style.border = '0';
+      iframe.style.display = 'block';
+    }
+  }, []);
+
+  const pollCommitStatus = useCallback(async (minVersion?: number, timeoutMs: number = 9000): Promise<OnlyOfficeStatusResponse | null> => {
+    const started = Date.now();
+    while (Date.now() - started < timeoutMs) {
+      try {
+        const res = await fetch(`/api/onlyoffice/status/${encodeURIComponent(fileId)}`, {
+          cache: 'no-store',
+          credentials: 'same-origin'
+        });
+        if (res.ok) {
+          const json: OnlyOfficeStatusResponse = await res.json();
+          if (json.status === 'error' && json.lastError) {
+            return json;
+          }
+          if (minVersion !== undefined && Number(json.version || 0) > minVersion) {
+            return json;
+          }
+          if (minVersion === undefined && json.status !== 'saving') {
+            return json;
+          }
+        }
+      } catch {}
+      await new Promise((r) => window.setTimeout(r, 450));
+    }
+    return null;
   }, [fileId]);
 
+  const triggerForceSave = useCallback(async (opts?: { forDownload?: boolean }): Promise<boolean> => {
+    if (mode !== 'edit' || !fileId) return true;
+    const baseVersion = lastVersionRef.current;
+    setSaveErrorText('');
+    setSaveState(opts?.forDownload ? 'syncing_download' : 'saving');
+    try {
+      const resp = await fetch(`/api/onlyoffice/forcesave/${encodeURIComponent(fileId)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ key: documentKeyRef.current || undefined })
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (!resp.ok || json.ok === false) {
+        setSaveState('error');
+        setSaveErrorText(json?.error || 'Error al guardar en BD');
+        return false;
+      }
+      if (json.noChanges) {
+        setIsDirty(false);
+        setSaveState('saved');
+        setLastSavedAt((prev) => prev || new Date().toISOString());
+        return true;
+      }
+      const committed = await pollCommitStatus(baseVersion, 9500);
+      if (committed?.status === 'error') {
+        setSaveState('error');
+        setSaveErrorText(committed.lastError || 'Error al guardar en BD');
+        return false;
+      }
+      if (committed?.version) {
+        lastVersionRef.current = committed.version;
+      }
+      if (committed?.lastSavedAt) {
+        setLastSavedAt(committed.lastSavedAt);
+      } else {
+        setLastSavedAt(new Date().toISOString());
+      }
+      setIsDirty(false);
+      setSaveState('saved');
+      return true;
+    } catch (err: any) {
+      setSaveState('error');
+      setSaveErrorText(err?.message || 'Error al guardar en BD');
+      return false;
+    }
+  }, [fileId, mode, pollCommitStatus]);
+
+  // Keep iframe strictly matched to the flex viewport on every resize
+  useEffect(() => {
+    const vp = viewportRef.current;
+    syncIframeSize();
+    window.addEventListener('resize', syncIframeSize);
+    let ro: ResizeObserver | null = null;
+    if (vp && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => syncIframeSize());
+      ro.observe(vp);
+    }
+    return () => {
+      window.removeEventListener('resize', syncIframeSize);
+      if (ro) ro.disconnect();
+    };
+  }, [syncIframeSize, status]);
+
+  // Lock background scroll while fullscreen viewer is mounted
+  useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, []);
+
+  // Periodic background forcesave when changes were detected while editing
+  useEffect(() => {
+    if (mode !== 'edit' || status !== 'ready') return;
+    const interval = window.setInterval(() => {
+      if (isDirty) {
+        void triggerForceSave();
+      }
+    }, 25000);
+    return () => window.clearInterval(interval);
+  }, [isDirty, mode, status, triggerForceSave]);
+
+  // Initialize ONLYOFFICE Docs editor directly fullscreen
   useEffect(() => {
     let cancelled = false;
 
@@ -163,12 +323,15 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
 
     if (!fileId) {
       setStatus('error');
-      setErrorMessage('Identificador de archivo Excel no válido.');
+      setErrorMessage('Identificador de archivo no válido.');
       return;
     }
 
     setStatus('loading');
     setErrorMessage('');
+    setSaveState('idle');
+    setSaveErrorText('');
+    setIsDirty(false);
 
     const init = async () => {
       const params = new URLSearchParams({ mode });
@@ -199,9 +362,16 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
         setStatus('error');
         setErrorMessage(
           data?.error ||
-            `No se pudo obtener la configuración de ONLYOFFICE (HTTP ${resp.status}).`
+            'Archivo no encontrado en la base de datos: requiere volver a subirse'
         );
         return;
+      }
+
+      documentKeyRef.current = String(data.documentKey || data.config?.document?.key || '');
+      lastVersionRef.current = Number(data.version || 1);
+      if (data.lastSavedAt) {
+        setLastSavedAt(data.lastSavedAt);
+        setSaveState('saved');
       }
 
       await loadOnlyOfficeScript(data.apiScriptUrl);
@@ -213,12 +383,12 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
         return;
       }
 
-      // Fresh child mount div per session so destroyEditor never collides with React DOM reconciliation
       const mountId = `onlyoffice-doc-${reactId}-${mode}-${retrySeed}`;
       const mountEl = document.createElement('div');
       mountEl.id = mountId;
       mountEl.style.width = '100%';
       mountEl.style.height = '100%';
+      mountEl.style.display = 'block';
       hostContainerRef.current.replaceChildren(mountEl);
 
       const finalConfig = {
@@ -227,16 +397,41 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
         height: '100%',
         events: {
           onAppReady: () => {
-            if (!cancelled) setStatus('ready');
+            if (!cancelled) {
+              setStatus('ready');
+              syncIframeSize();
+            }
           },
           onDocumentReady: () => {
-            if (!cancelled) setStatus('ready');
+            if (!cancelled) {
+              setStatus('ready');
+              syncIframeSize();
+            }
+          },
+          onDocumentStateChange: (event: any) => {
+            if (cancelled || mode !== 'edit') return;
+            const changed = Boolean(event?.data);
+            setIsDirty(changed);
+            if (changed) {
+              if (dirtyDebounceRef.current) window.clearTimeout(dirtyDebounceRef.current);
+              dirtyDebounceRef.current = window.setTimeout(() => {
+                void triggerForceSave();
+              }, 8000);
+            } else {
+              void pollCommitStatus(undefined, 4000).then((st) => {
+                if (!cancelled && st?.lastSavedAt) {
+                  setLastSavedAt(st.lastSavedAt);
+                  setSaveState('saved');
+                  if (st.version) lastVersionRef.current = st.version;
+                }
+              });
+            }
           },
           onError: (event: any) => {
             if (cancelled) return;
             const desc =
               event?.data?.errorDescription ||
-              'ONLYOFFICE reportó un error al abrir el archivo Excel.';
+              'ONLYOFFICE reportó un error al abrir el archivo.';
             setStatus('error');
             setErrorMessage(String(desc));
           }
@@ -246,6 +441,7 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
       const editor = new window.DocsAPI.DocEditor(mountId, finalConfig);
       editorInstanceRef.current = editor;
       setStatus('ready');
+      window.setTimeout(syncIframeSize, 150);
     };
 
     void init().catch((err: any) => {
@@ -258,11 +454,15 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
 
     return () => {
       cancelled = true;
+      if (dirtyDebounceRef.current) window.clearTimeout(dirtyDebounceRef.current);
       destroyCurrent();
     };
-  }, [fileId, mode, versionKey, retrySeed, reactId, userName, userId]);
+  }, [fileId, mode, versionKey, retrySeed, reactId, userName, userId, syncIframeSize, pollCommitStatus, triggerForceSave]);
 
-  const handleDownload = () => {
+  const handleDownload = async () => {
+    if (mode === 'edit' && isDirty) {
+      await triggerForceSave({ forDownload: true });
+    }
     if (onDownloadOriginal) {
       onDownloadOriginal();
       return;
@@ -271,72 +471,120 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
     const freshUrl = `${effectiveDownloadUrl}${separator}nocache=1&_t=${Date.now()}`;
     const a = document.createElement('a');
     a.href = freshUrl;
-    a.download = fileName || 'documento.xlsx';
+    a.download = fileName || 'documento';
     document.body.appendChild(a);
     a.click();
     a.remove();
   };
 
-  const containerHeightClass = isFullscreen
-    ? 'flex-1 min-h-[82vh] h-[calc(100vh-110px)]'
-    : 'min-h-[82vh] h-[82vh]';
+  const handleClose = async () => {
+    if (mode === 'edit' && isDirty) {
+      await triggerForceSave();
+    }
+    if (onClose) onClose();
+  };
 
-  return (
-    <div className="w-full flex flex-col bg-slate-100">
-      {/* Minimal essential controls bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-white border-b border-slate-200 shrink-0">
-        <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5">
-          <button
-            type="button"
-            onClick={() => setMode('view')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
-              mode === 'view'
-                ? 'bg-white text-slate-900 shadow-xs border border-slate-200'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Eye className="w-3.5 h-3.5" />
-            <span>Ver (Solo lectura)</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode('edit')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
-              mode === 'edit'
-                ? 'bg-emerald-600 text-white shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Pencil className="w-3.5 h-3.5" />
-            <span>Editar Excel</span>
-          </button>
+  const savedClock = formatSaveTime(lastSavedAt);
+
+  const content = (
+    <div
+      className="fixed inset-0 z-[2300] flex flex-col bg-slate-100 overflow-hidden box-border"
+      style={{ width: '100vw', height: '100dvh' }}
+    >
+      {/* Clean compact ~44px header: filename | DB save status | Guardar ahora | Descargar | Cerrar */}
+      <div
+        className="flex items-center justify-between gap-2 px-3 bg-white border-b border-slate-200 box-border shrink-0"
+        style={{ height: '44px', flex: '0 0 auto' }}
+      >
+        <div className="min-w-0 flex items-center gap-3">
+          <h4 className="text-xs sm:text-sm font-bold text-slate-900 truncate max-w-[40vw] sm:max-w-[45vw]" title={fileName}>
+            {fileName}
+          </h4>
+
+          {mode === 'edit' && (
+            <div className="hidden sm:flex items-center gap-1.5 text-[11px] font-medium whitespace-nowrap shrink-0">
+              {saveState === 'syncing_download' ? (
+                <span className="inline-flex items-center gap-1 text-slate-600">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+                  <span>Sincronizando cambios antes de descargar...</span>
+                </span>
+              ) : saveState === 'saving' ? (
+                <span className="inline-flex items-center gap-1 text-slate-600">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+                  <span>Guardando en BD...</span>
+                </span>
+              ) : saveState === 'error' ? (
+                <button
+                  type="button"
+                  onClick={() => void triggerForceSave()}
+                  className="inline-flex items-center gap-1 text-rose-700 hover:text-rose-800 cursor-pointer"
+                  title={saveErrorText || 'Reintentar guardado en BD'}
+                >
+                  <AlertCircle className="w-3.5 h-3.5" />
+                  <span>Error al guardar • Reintentar</span>
+                </button>
+              ) : saveState === 'saved' && savedClock ? (
+                <span className="inline-flex items-center gap-1 text-emerald-700">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>Guardado en BD • {savedClock}</span>
+                </span>
+              ) : null}
+            </div>
+          )}
         </div>
 
-        <div className="flex items-center gap-2">
-          {onReplaceOriginal && (
+        <div className="flex items-center gap-1.5 shrink-0">
+          {mode === 'edit' && (
             <button
               type="button"
-              disabled={isReplacing}
-              onClick={onReplaceOriginal}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-60 text-emerald-800 text-xs font-semibold cursor-pointer transition-colors"
+              disabled={saveState === 'saving' || saveState === 'syncing_download'}
+              onClick={() => void triggerForceSave()}
+              className="inline-flex items-center gap-1 px-2.5 h-7 rounded-md border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-700 text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isReplacing ? 'animate-spin' : ''}`} />
-              <span>Actualizar</span>
+              {saveState === 'saving' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+              ) : (
+                <Save className="w-3.5 h-3.5 text-emerald-600" />
+              )}
+              <span className="hidden sm:inline">Guardar ahora</span>
             </button>
           )}
+
           <button
             type="button"
-            onClick={handleDownload}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-semibold cursor-pointer transition-colors"
+            disabled={saveState === 'syncing_download'}
+            onClick={() => void handleDownload()}
+            className="inline-flex items-center gap-1 px-2.5 h-7 rounded-md bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>Descargar .xlsx</span>
+            {saveState === 'syncing_download' ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5" />
+            )}
+            <span>Descargar</span>
           </button>
+
+          {onClose && (
+            <button
+              type="button"
+              onClick={() => void handleClose()}
+              title="Cerrar"
+              aria-label="Cerrar"
+              className="inline-flex items-center justify-center gap-1 px-2 h-7 rounded-md border border-slate-200 bg-white hover:bg-rose-50 hover:border-rose-200 hover:text-rose-700 text-slate-700 text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors"
+            >
+              <X className="w-4 h-4" />
+              <span className="hidden sm:inline">Cerrar</span>
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Embedded ONLYOFFICE editor viewport */}
-      <div className={`relative w-full ${containerHeightClass} bg-slate-100`}>
+      {/* ONLYOFFICE flex viewport — guarantees zero clipping of sheet tabs, formula bar & scrollbars */}
+      <div
+        ref={viewportRef}
+        className="relative w-full h-full overflow-hidden bg-slate-100"
+        style={{ flex: '1 1 0%', minHeight: 0 }}
+      >
         <div
           ref={hostContainerRef}
           className={`w-full h-full ${status === 'error' ? 'hidden' : 'block'}`}
@@ -345,11 +593,7 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
         {status === 'loading' && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-slate-100/95 text-slate-700 text-xs font-semibold z-10">
             <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
-            <span>
-              {mode === 'edit'
-                ? `Abriendo editor de "${fileName}"...`
-                : `Cargando "${fileName}" en modo solo lectura...`}
-            </span>
+            <span>Cargando "{fileName}"...</span>
           </div>
         )}
 
@@ -373,11 +617,11 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
               </button>
               <button
                 type="button"
-                onClick={handleDownload}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-semibold cursor-pointer"
+                onClick={() => void handleDownload()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>Descargar .xlsx</span>
+                <span>Descargar</span>
               </button>
             </div>
           </div>
@@ -385,4 +629,9 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
       </div>
     </div>
   );
+
+  if (typeof document === 'undefined') return content;
+  return createPortal(content, document.body);
 };
+
+export const OnlyOfficeViewer = OnlyOfficeExcelViewer;

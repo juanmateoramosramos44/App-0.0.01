@@ -9,6 +9,7 @@ import { Readable } from "stream";
 import { execFile, spawn } from "child_process";
 import { promisify } from "util";
 import sharp from "sharp";
+import JSZip from "jszip";
 import ExcelJS from "exceljs";
 import * as XLSX from "xlsx";
 import { GoogleGenAI } from "@google/genai";
@@ -459,10 +460,64 @@ async function initPostgresSchema() {
             is_read BOOLEAN DEFAULT FALSE,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
           );
+          CREATE TABLE IF NOT EXISTS document_blobs (
+            file_id VARCHAR(255) PRIMARY KEY,
+            file_data BYTEA NOT NULL,
+            mime_type TEXT NOT NULL,
+            size_bytes BIGINT NOT NULL,
+            sha256 TEXT NOT NULL,
+            original_filename TEXT NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+          );
+          CREATE TABLE IF NOT EXISTS document_versions (
+            id BIGSERIAL PRIMARY KEY,
+            file_id VARCHAR(255) NOT NULL,
+            version INTEGER NOT NULL,
+            file_data BYTEA NOT NULL,
+            mime_type TEXT NOT NULL,
+            size_bytes BIGINT NOT NULL,
+            sha256 TEXT NOT NULL,
+            original_filename TEXT NOT NULL,
+            saved_by VARCHAR(255),
+            source VARCHAR(64) DEFAULT 'upload',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+          );
+          CREATE INDEX IF NOT EXISTS idx_document_versions_file_id ON document_versions(file_id, version DESC);
+          CREATE TABLE IF NOT EXISTS push_delivery_queue (
+            id VARCHAR(255) PRIMARY KEY,
+            notification_id VARCHAR(255) NOT NULL,
+            user_id VARCHAR(255) NOT NULL,
+            event_type VARCHAR(80) NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            url TEXT DEFAULT '/',
+            tag TEXT,
+            status VARCHAR(32) NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            next_retry_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            sent_at TIMESTAMPTZ,
+            delivered_at TIMESTAMPTZ
+          );
+          CREATE INDEX IF NOT EXISTS idx_push_queue_status_retry ON push_delivery_queue(status, next_retry_at);
+          CREATE INDEX IF NOT EXISTS idx_push_queue_user_pending ON push_delivery_queue(user_id, created_at DESC);
+          ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS id TEXT;
+          ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS p256dh TEXT;
+          ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS auth TEXT;
+          ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS user_agent TEXT;
+          ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS device_label TEXT;
+          ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+          ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP;
+          ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP;
+          CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user_active ON push_subscriptions(user_id, is_active);
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS stored_file_id VARCHAR(255);
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS original_xlsx_buffer BYTEA;
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS sha256 TEXT;
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1;
+          ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS last_saved_at TIMESTAMPTZ;
+          ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS last_save_error TEXT;
           ALTER TABLE round_photos ADD COLUMN IF NOT EXISTS stored_file_id VARCHAR(255);
           ALTER TABLE round_photos ADD COLUMN IF NOT EXISTS client_photo_id VARCHAR(128);
           ALTER TABLE stored_files ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
@@ -3356,31 +3411,53 @@ app.post("/api/data", async (req, res) => {
   res.json({ status: "success" });
 });
 
-// Web Push setup and endpoints
+// Web Push setup and centralized permission gatekeeper
+const PUSH_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days retention
+const PUSH_MAX_RETRY_ATTEMPTS = 6;
 let isWebPushConfigured = false;
+let webPushWarningLogged = false;
+let vapidPublicKeyRuntime = '';
+
 function initWebPush() {
-  if (isWebPushConfigured) return;
-  const store = getCachedData();
-  if (!store.vapidKeys || !store.vapidKeys.publicKey || !store.vapidKeys.privateKey) {
-    store.vapidKeys = webpush.generateVAPIDKeys();
-    scheduleSaveToDisk();
+  if (isWebPushConfigured) return true;
+  const pubKey = String(process.env.VAPID_PUBLIC_KEY || '').trim();
+  const privKey = String(process.env.VAPID_PRIVATE_KEY || '').trim();
+  const subject = String(process.env.VAPID_SUBJECT || 'mailto:soporte@mantenimientohotelero.app').trim();
+
+  if (!pubKey || !privKey) {
+    if (!webPushWarningLogged) {
+      webPushWarningLogged = true;
+      console.warn('[WebPush] VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY no están definidas. Las notificaciones internas siguen funcionando; configura ambas en Coolify para habilitar Web Push.');
+    }
+    return false;
   }
   try {
-    webpush.setVapidDetails(
-      'mailto:soporte@mantenimientohotelero.app',
-      store.vapidKeys.publicKey,
-      store.vapidKeys.privateKey
-    );
+    webpush.setVapidDetails(subject, pubKey, privKey);
+    vapidPublicKeyRuntime = pubKey;
     isWebPushConfigured = true;
+    return true;
   } catch (err) {
-    console.error('Error configuring webpush VAPID details:', err);
+    console.warn('[WebPush] Error configurando claves VAPID:', (err as any)?.message || err);
+    return false;
   }
 }
 
+app.get("/api/push/vapid-public-key", (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const configured = initWebPush();
+  res.json({
+    configured,
+    publicKey: configured ? vapidPublicKeyRuntime : ''
+  });
+});
+
 app.get("/api/push/public-key", (req, res) => {
-  initWebPush();
-  const store = getCachedData();
-  res.json({ publicKey: store.vapidKeys?.publicKey || '' });
+  res.setHeader('Cache-Control', 'no-store');
+  const configured = initWebPush();
+  res.json({
+    configured,
+    publicKey: configured ? vapidPublicKeyRuntime : ''
+  });
 });
 
 function sanitizeRelativePushUrlServer(rawUrl?: string, fallback: string = '/'): string {
@@ -3395,6 +3472,409 @@ function sanitizeRelativePushUrlServer(rawUrl?: string, fallback: string = '/'):
   } catch {
     return '/';
   }
+}
+
+function mapEventTypeToNotificationCategory(eventType: string): 'rondas' | 'tareas' | 'solicitudes' | 'incidencias' | 'general' {
+  const t = String(eventType || '').toLowerCase().trim();
+  if (t.includes('round') || t.includes('ronda') || t.includes('medidor') || t.includes('meter')) return 'rondas';
+  if (t.includes('task') || t.includes('tarea')) return 'tareas';
+  if (t.includes('request') || t.includes('solicitud') || t.includes('req-')) return 'solicitudes';
+  if (t.includes('incident') || t.includes('incidencia') || t.includes('inconveniente') || t.includes('alarm')) return 'incidencias';
+  return 'general';
+}
+
+function isUserActiveServer(user: any): boolean {
+  if (!user || typeof user !== 'object') return false;
+  if (user.active === false || user.isActive === false || user.disabled === true || user.deleted === true) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Gatekeeper central obligatorio (regla estricta 1:1 entre buzón interno y Web Push para TODOS los usuarios,
+ * incluyendo administradores). Si un flag está desactivado en PostgreSQL, no se crea ni se envía.
+ */
+function canUserReceiveNotification(user: any, eventType: string): boolean {
+  if (!isUserActiveServer(user)) return false;
+
+  // Interruptor maestro en columna users.notificaciones_activas y/o data.permissions.notificaciones_activas
+  if (user.notificaciones_activas === false || user?.permissions?.notificaciones_activas === false) {
+    return false;
+  }
+
+  const perms = user?.permissions && typeof user.permissions === 'object' ? user.permissions : {};
+  const isRoleAdmin = isAdminUserServer(user);
+  const category = mapEventTypeToNotificationCategory(eventType);
+
+  const resolveFlag = (permKey: string, fallback: boolean): boolean => {
+    if (perms[permKey] !== undefined) return Boolean(perms[permKey]);
+    if (user[permKey] !== undefined) return Boolean(user[permKey]);
+    return fallback;
+  };
+
+  if (category === 'rondas') {
+    // Respeta estrictamente notifyRounds para TODOS (incluyendo admins)
+    const allowRounds = resolveFlag('notifyRounds', isRoleAdmin);
+    if (!allowRounds) return false;
+    const t = String(eventType || '').toLowerCase();
+    if (t.includes('progress') || t.includes('start') || t.includes('inicio')) {
+      return resolveFlag('notifyRoundInProgress', allowRounds);
+    }
+    return true;
+  }
+
+  if (category === 'tareas') {
+    return resolveFlag('notifyTasks', true);
+  }
+
+  if (category === 'solicitudes') {
+    return resolveFlag('notifyRequests', true);
+  }
+
+  if (category === 'incidencias') {
+    return resolveFlag('notifyIncidents', true);
+  }
+
+  return true;
+}
+
+function getPushBackoffMs(attempts: number): number {
+  const step = Math.min(Math.max(attempts, 1), 6);
+  const schedule = [15_000, 45_000, 120_000, 300_000, 900_000, 1_800_000];
+  return schedule[step - 1] || 1_800_000;
+}
+
+let pushRetryTimer: ReturnType<typeof setInterval> | null = null;
+let pushRetryInFlight = false;
+
+async function processPushDeliveryQueueOnce(): Promise<void> {
+  if (!pgPool || !isWebPushConfigured || pushRetryInFlight) return;
+  pushRetryInFlight = true;
+  try {
+    const dueQ = await pgPool.query(
+      `SELECT id, notification_id, user_id, event_type, title, body, url, tag, attempts, created_at
+       FROM push_delivery_queue
+       WHERE status = 'pending' AND next_retry_at <= CURRENT_TIMESTAMP
+       ORDER BY created_at ASC
+       LIMIT 30`
+    );
+    if (!dueQ.rows || dueQ.rows.length === 0) return;
+
+    for (const row of dueQ.rows) {
+      try {
+        // Revalidar permisos y estado del usuario en vivo antes de cada reintento
+        const liveUser = await resolveAuthoritativeUserServer(String(row.user_id));
+        if (!liveUser || !canUserReceiveNotification(liveUser, String(row.event_type || ''))) {
+          await pgPool.query(
+            `UPDATE push_delivery_queue SET status = 'skipped', last_error = 'Permiso desactivado por el usuario' WHERE id = $1`,
+            [row.id]
+          );
+          continue;
+        }
+
+        const subsQ = await pgPool.query(
+          `SELECT endpoint, subscription, p256dh, auth FROM push_subscriptions WHERE user_id = $1 AND is_active = TRUE`,
+          [String(row.user_id)]
+        );
+        if (!subsQ.rows || subsQ.rows.length === 0) {
+          // Sin dispositivos activos; se conserva como 'pending' hasta expirar 7 días para /api/push/pending
+          const ageMs = Date.now() - (row.created_at ? new Date(row.created_at).getTime() : Date.now());
+          if (ageMs > PUSH_TTL_SECONDS * 1000) {
+            await pgPool.query(
+              `UPDATE push_delivery_queue SET status = 'skipped', last_error = 'Sin dispositivos suscritos (expirado)' WHERE id = $1`,
+              [row.id]
+            );
+          } else {
+            await pgPool.query(
+              `UPDATE push_delivery_queue SET next_retry_at = CURRENT_TIMESTAMP + INTERVAL '10 minutes' WHERE id = $1`,
+              [row.id]
+            );
+          }
+          continue;
+        }
+
+        const payload = JSON.stringify({
+          id: row.notification_id,
+          notificationId: row.notification_id,
+          eventType: row.event_type,
+          title: row.title,
+          body: row.body,
+          icon: '/pwa-192x192.png',
+          badge: '/pwa-192x192.png',
+          tag: `notif-${row.notification_id}`,
+          url: sanitizeRelativePushUrlServer(row.url, '/'),
+          timestamp: row.created_at ? new Date(row.created_at).getTime() : Date.now(),
+          data: {
+            id: row.notification_id,
+            notificationId: row.notification_id,
+            url: sanitizeRelativePushUrlServer(row.url, '/'),
+            eventType: row.event_type
+          }
+        });
+
+        let anySuccess = false;
+        let lastErrorMsg = '';
+        for (const subRow of subsQ.rows) {
+          const parsedSub = subRow.subscription || null;
+          const keys = parsedSub?.keys || (subRow.p256dh && subRow.auth ? { p256dh: subRow.p256dh, auth: subRow.auth } : null);
+          if (!subRow.endpoint || !keys) continue;
+          try {
+            await webpush.sendNotification(
+              { endpoint: subRow.endpoint, keys },
+              payload,
+              { TTL: PUSH_TTL_SECONDS, urgency: 'high' }
+            );
+            anySuccess = true;
+          } catch (err: any) {
+            const statusCode = Number(err?.statusCode || 0);
+            if (statusCode === 404 || statusCode === 410) {
+              await pgPool.query(
+                `UPDATE push_subscriptions SET is_active = FALSE, updated_at = CURRENT_TIMESTAMP WHERE endpoint = $1`,
+                [subRow.endpoint]
+              ).catch(() => {});
+            } else {
+              lastErrorMsg = String(err?.message || err).slice(0, 240);
+            }
+          }
+        }
+
+        if (anySuccess) {
+          await pgPool.query(
+            `UPDATE push_delivery_queue SET status = 'sent', sent_at = CURRENT_TIMESTAMP, attempts = attempts + 1, last_error = NULL WHERE id = $1`,
+            [row.id]
+          );
+        } else {
+          const nextAttempts = Number(row.attempts || 0) + 1;
+          if (nextAttempts >= PUSH_MAX_RETRY_ATTEMPTS) {
+            await pgPool.query(
+              `UPDATE push_delivery_queue SET status = 'failed', attempts = $2, last_error = $3 WHERE id = $1`,
+              [row.id, nextAttempts, lastErrorMsg || 'No se pudo entregar a ningún dispositivo activo']
+            );
+          } else {
+            const delaySec = Math.round(getPushBackoffMs(nextAttempts) / 1000);
+            await pgPool.query(
+              `UPDATE push_delivery_queue
+               SET attempts = $2,
+                   last_error = $3,
+                   next_retry_at = CURRENT_TIMESTAMP + ($4 || ' seconds')::interval
+               WHERE id = $1`,
+              [row.id, nextAttempts, lastErrorMsg || 'Reintento pendiente', String(delaySec)]
+            );
+          }
+        }
+      } catch (rowErr: any) {
+        console.warn('[PushQueue] Error processing row:', rowErr?.message || rowErr);
+      }
+    }
+  } catch (err: any) {
+    console.warn('[PushQueue] Worker notice:', err?.message || err);
+  } finally {
+    pushRetryInFlight = false;
+  }
+}
+
+function startPushRetryWorker() {
+  if (pushRetryTimer) return;
+  pushRetryTimer = setInterval(() => {
+    void processPushDeliveryQueueOnce();
+  }, 20_000);
+  if (typeof (pushRetryTimer as any).unref === 'function') {
+    (pushRetryTimer as any).unref();
+  }
+}
+
+async function enqueueAndSendPushForUserServer(params: {
+  notificationId: string;
+  userId: string;
+  eventType: string;
+  title: string;
+  body: string;
+  url: string;
+  tag?: string;
+  excludeEndpoint?: string;
+  timestamp?: number;
+}): Promise<{ queued: boolean; sent: boolean; skipped?: boolean }> {
+  const liveUser = await resolveAuthoritativeUserServer(params.userId);
+  if (!liveUser || !canUserReceiveNotification(liveUser, params.eventType)) {
+    return { queued: false, sent: false, skipped: true };
+  }
+
+  const queueId = `pq-${params.notificationId}-${params.userId}`;
+  const safeUrl = sanitizeRelativePushUrlServer(params.url, '/');
+  const tag = params.tag || `notif-${params.notificationId}`;
+  const ts = params.timestamp || Date.now();
+
+  if (pgPool) {
+    try {
+      await pgPool.query(
+        `INSERT INTO push_delivery_queue (id, notification_id, user_id, event_type, title, body, url, tag, status, attempts, next_retry_at, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+         ON CONFLICT (id) DO NOTHING`,
+        [queueId, params.notificationId, params.userId, params.eventType, params.title, params.body, safeUrl, tag]
+      );
+    } catch (qErr: any) {
+      console.warn('[PushQueue] Insert warning:', qErr?.message || qErr);
+    }
+  }
+
+  if (!initWebPush()) {
+    return { queued: true, sent: false };
+  }
+
+  let subs: any[] = [];
+  if (pgPool) {
+    try {
+      const sRes = await pgPool.query(
+        `SELECT endpoint, subscription, p256dh, auth FROM push_subscriptions WHERE user_id = $1 AND is_active = TRUE`,
+        [params.userId]
+      );
+      subs = sRes.rows || [];
+    } catch {}
+  } else {
+    const store = getCachedData();
+    subs = (store.pushSubscriptions || []).filter((s: any) => s && s.isActive !== false && String(s.user?.id || '') === params.userId);
+  }
+
+  if (subs.length === 0) {
+    return { queued: true, sent: false };
+  }
+
+  const payload = JSON.stringify({
+    id: params.notificationId,
+    notificationId: params.notificationId,
+    eventType: params.eventType,
+    title: params.title,
+    body: params.body,
+    icon: '/pwa-192x192.png',
+    badge: '/pwa-192x192.png',
+    tag: `notif-${params.notificationId}`,
+    url: safeUrl,
+    timestamp: ts,
+    data: {
+      id: params.notificationId,
+      notificationId: params.notificationId,
+      url: safeUrl,
+      eventType: params.eventType
+    }
+  });
+
+  let anySuccess = false;
+  let lastErrorMsg = '';
+  for (const subRow of subs) {
+    const endpoint = String(subRow.endpoint || '');
+    if (!endpoint) continue;
+    if (params.excludeEndpoint && endpoint === params.excludeEndpoint) continue;
+    const keys = subRow.subscription?.keys || subRow.keys || (subRow.p256dh && subRow.auth ? { p256dh: subRow.p256dh, auth: subRow.auth } : null);
+    if (!keys) continue;
+    try {
+      await webpush.sendNotification(
+        { endpoint, keys },
+        payload,
+        { TTL: PUSH_TTL_SECONDS, urgency: 'high' }
+      );
+      anySuccess = true;
+    } catch (err: any) {
+      const statusCode = Number(err?.statusCode || 0);
+      if (statusCode === 404 || statusCode === 410) {
+        if (pgPool) {
+          pgPool.query(
+            `UPDATE push_subscriptions SET is_active = FALSE, updated_at = CURRENT_TIMESTAMP WHERE endpoint = $1`,
+            [endpoint]
+          ).catch(() => {});
+        }
+        const st = getCachedData();
+        st.pushSubscriptions = (st.pushSubscriptions || []).map((s: any) =>
+          s && s.endpoint === endpoint ? { ...s, isActive: false } : s
+        );
+      } else {
+        lastErrorMsg = String(err?.message || err).slice(0, 240);
+      }
+    }
+  }
+
+  if (pgPool) {
+    if (anySuccess) {
+      await pgPool.query(
+        `UPDATE push_delivery_queue SET status = 'sent', sent_at = CURRENT_TIMESTAMP, attempts = attempts + 1, last_error = NULL WHERE id = $1`,
+        [queueId]
+      ).catch(() => {});
+    } else if (lastErrorMsg) {
+      await pgPool.query(
+        `UPDATE push_delivery_queue SET attempts = attempts + 1, last_error = $2, next_retry_at = CURRENT_TIMESTAMP + INTERVAL '20 seconds' WHERE id = $1`,
+        [queueId, lastErrorMsg]
+      ).catch(() => {});
+    }
+  }
+
+  return { queued: true, sent: anySuccess };
+}
+
+/**
+ * Punto único centralizado para crear notificación interna + enviar Web Push
+ * respetando estrictamente los permisos en PostgreSQL de cada usuario.
+ */
+async function createAndDispatchNotification(event: {
+  recipientUserIds: string[];
+  eventType: string;
+  title: string;
+  body: string;
+  url?: string;
+  referenceId?: string | null;
+  tag?: string;
+  excludeEndpoint?: string;
+  sseClientId?: any;
+  dbClient?: pg.PoolClient;
+}): Promise<{ persistedCount: number; eligibleUserIds: string[]; notificationIds: string[] }> {
+  const uniqueIds = Array.from(new Set((event.recipientUserIds || []).map((x) => String(x || '').trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) return { persistedCount: 0, eligibleUserIds: [], notificationIds: [] };
+
+  const allUsers = await getAllUsersAuthoritativeServer();
+  const usersById = new Map<string, any>();
+  for (const u of allUsers) {
+    if (u && u.id) usersById.set(String(u.id), u);
+  }
+
+  const eligibleUserIds = uniqueIds.filter((uid) => {
+    const u = usersById.get(uid);
+    return u ? canUserReceiveNotification(u, event.eventType) : false;
+  });
+  if (eligibleUserIds.length === 0) {
+    return { persistedCount: 0, eligibleUserIds: [], notificationIds: [] };
+  }
+
+  const created = await createNotificationsForUsersServer({
+    userIds: eligibleUserIds,
+    type: event.eventType,
+    title: event.title,
+    message: event.body,
+    referenceId: event.referenceId || event.tag || null,
+    sseClientId: event.sseClientId,
+    dbClient: event.dbClient,
+    skipPermissionCheck: true
+  });
+
+  const safeUrl = sanitizeRelativePushUrlServer(event.url, '/');
+  const notificationIds: string[] = [];
+  for (const notif of created) {
+    notificationIds.push(notif.id);
+    void enqueueAndSendPushForUserServer({
+      notificationId: notif.id,
+      userId: notif.userId,
+      eventType: event.eventType,
+      title: notif.title,
+      body: notif.message,
+      url: safeUrl,
+      tag: event.tag || `notif-${notif.id}`,
+      excludeEndpoint: event.excludeEndpoint
+    }).catch(() => {});
+  }
+
+  return {
+    persistedCount: created.length,
+    eligibleUserIds,
+    notificationIds
+  };
 }
 
 async function dispatchPushNotificationServer(params: {
@@ -3421,8 +3901,6 @@ async function dispatchPushNotificationServer(params: {
     adminOnly,
     title,
     body,
-    icon,
-    badge,
     tag,
     url,
     data,
@@ -3436,6 +3914,8 @@ async function dispatchPushNotificationServer(params: {
   const safeUrl = sanitizeRelativePushUrlServer(url, '/');
   const notifTimestamp = typeof timestamp === 'number' && !isNaN(timestamp) ? timestamp : Date.now();
   const notifId = `notif-${notifTimestamp}-${Math.random().toString(36).substr(2, 6)}`;
+  const finalTitle = title || 'Mantenimiento Hotelero';
+  const finalBody = body || 'Nueva actualización del sistema';
   const enrichedData = {
     ...(data && typeof data === 'object' ? data : {}),
     url: safeUrl,
@@ -3448,8 +3928,8 @@ async function dispatchPushNotificationServer(params: {
   const notifItem = {
     id: notifId,
     category: category || 'general',
-    title: title || 'Mantenimiento Hotelero',
-    body: body || 'Nueva actualización del sistema',
+    title: finalTitle,
+    body: finalBody,
     url: safeUrl,
     tag: tag || notifId,
     data: enrichedData,
@@ -3465,54 +3945,13 @@ async function dispatchPushNotificationServer(params: {
     store.notificationsQueue = store.notificationsQueue.slice(-200);
   }
 
-  let liveUsers: any[] = Array.isArray(store.users) ? store.users : [];
-  let subscriptions: any[] = Array.isArray(store.pushSubscriptions) ? store.pushSubscriptions : [];
-
+  let liveUsers: any[] = await getAllUsersAuthoritativeServer();
   if (pgPool) {
     pgPool.query(
       `INSERT INTO notifications_queue (id, category, title, body, url, data, target_user_id, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)`,
       [notifId, notifItem.category, notifItem.title, notifItem.body, notifItem.url, JSON.stringify(enrichedData), notifItem.targetUserId]
     ).catch(() => {});
-
-    try {
-      const [uRes, sRes] = await Promise.all([
-        pgPool.query('SELECT id, data, notificaciones_activas FROM users'),
-        pgPool.query('SELECT endpoint, subscription, user_data, updated_at FROM push_subscriptions')
-      ]);
-      if (Array.isArray(uRes?.rows)) {
-        liveUsers = uRes.rows
-          .map((r: any) => (r && r.data && typeof r.data === 'object')
-            ? {
-                ...r.data,
-                id: r.data.id || r.id,
-                notificaciones_activas: r.notificaciones_activas !== undefined ? r.notificaciones_activas : r.data.notificaciones_activas
-              }
-            : null)
-          .filter(Boolean);
-        store.users = liveUsers;
-      }
-      if (Array.isArray(sRes?.rows) && sRes.rows.length > 0) {
-        const pgSubsMap = new Map<string, any>();
-        for (const s of subscriptions) {
-          if (s && s.endpoint) pgSubsMap.set(s.endpoint, s);
-        }
-        for (const r of sRes.rows) {
-          if (r && r.subscription && r.subscription.endpoint) {
-            pgSubsMap.set(r.endpoint || r.subscription.endpoint, {
-              ...r.subscription,
-              endpoint: r.endpoint || r.subscription.endpoint,
-              user: r.user_data || null,
-              updatedAt: r.updated_at ? new Date(r.updated_at).getTime() : Date.now()
-            });
-          }
-        }
-        subscriptions = Array.from(pgSubsMap.values());
-        store.pushSubscriptions = subscriptions;
-      }
-    } catch (pgReadErr) {
-      console.warn('[Push] Fallback to memory cache reading users/subscriptions:', (pgReadErr as any)?.message || pgReadErr);
-    }
   }
 
   const normalizePushStr = (s?: string) => normalizeExactFullNameServer(s);
@@ -3529,40 +3968,14 @@ async function dispatchPushNotificationServer(params: {
     ...(data?.assignedTo ? [normalizePushStr(data.assignedTo)] : [])
   ])).filter((n) => n && !isGeneralTeamLabelServer(n));
 
-  const isAdminAccount = (u: any): boolean => {
-    const uRole = normalizePushStr(u?.role);
-    const uEmail = String(u?.email || '').toLowerCase().trim();
-    const uId = String(u?.id || '');
-    return (
-      uRole === 'admin' ||
-      uRole === 'administrador' ||
-      uEmail === 'juanmateoramosramos44@gmail.com' ||
-      uEmail === 'mauricio.marin@wake.com.co' ||
-      uEmail === 'carlos.fernández@wake.com.co' ||
-      uId === 'usr-admin-master' ||
-      uId === 'usr-1789230683226' ||
-      uId === 'usr-1789488926722' ||
-      Boolean(u?.permissions?.canManageUsers || u?.permissions?.canEditSettings)
-    );
-  };
+  const shouldUserMatchAudience = (liveUser: any): boolean => {
+    const uId = String(liveUser?.id || '');
+    const uEmail = String(liveUser?.email || '').toLowerCase().trim();
+    const uRole = normalizePushStr(liveUser?.role);
+    const isAdminUser = isAdminUserServer(liveUser);
 
-  const shouldUserReceiveNotification = (
-    liveUser: any,
-    fallbackUser: any = {},
-    ignoreExclude = false
-  ): boolean => {
-    const uId = String(liveUser?.id || fallbackUser?.id || '');
-    const uEmail = String(liveUser?.email || fallbackUser?.email || '').toLowerCase().trim();
-    const uRole = normalizePushStr(liveUser?.role || fallbackUser?.role);
-    const isAdminUser = isAdminAccount(liveUser) || isAdminAccount(fallbackUser);
-
-    // Mandatory rule: Admins ALWAYS receive round start & finish notifications even if disabled
-    if (category === 'rondas') {
-      return isAdminUser;
-    }
-
-    // Master per-user notification switch from PostgreSQL (non-round or non-admin alerts)
-    if (liveUser?.notificaciones_activas === false || liveUser?.permissions?.notificaciones_activas === false) {
+    // Regla estricta 1:1: todos los usuarios (incluyendo admins) dependen de sus propios flags en PostgreSQL
+    if (!canUserReceiveNotification(liveUser, String(category || 'general'))) {
       return false;
     }
 
@@ -3570,50 +3983,27 @@ async function dispatchPushNotificationServer(params: {
       return false;
     }
 
-    if (!ignoreExclude && !excludeEndpoint && !adminOnly) {
-      const subUName = normalizePushStr(liveUser?.displayName || fallbackUser?.displayName);
+    if (!excludeEndpoint && !adminOnly) {
+      const subUName = normalizePushStr(liveUser?.displayName);
       const isExplicitTarget = Boolean(
-        (targetUserId && (fallbackUser?.id === targetUserId || uId === targetUserId)) ||
-        (fallbackUser?.id && taskAssignedIds.has(fallbackUser.id)) ||
+        (targetUserId && uId === targetUserId) ||
         (uId && taskAssignedIds.has(uId)) ||
         (subUName && taskAssignedNames.some((n) => n === subUName))
       );
 
       if (!isExplicitTarget) {
-        if (excludeUserId && (fallbackUser?.id === excludeUserId || uId === excludeUserId)) {
-          return false;
-        }
-        if (excludeEmail && uEmail === excludeEmail.toLowerCase().trim()) {
-          return false;
-        }
+        if (excludeUserId && uId === excludeUserId) return false;
+        if (excludeEmail && uEmail === excludeEmail.toLowerCase().trim()) return false;
       }
-    }
-
-    const notifyIncidents = liveUser?.permissions?.notifyIncidents !== undefined
-      ? liveUser.permissions.notifyIncidents
-      : (liveUser?.notifyIncidents !== undefined ? liveUser.notifyIncidents : (fallbackUser?.notifyIncidents !== undefined ? fallbackUser.notifyIncidents : true));
-    const notifyRequests = liveUser?.permissions?.notifyRequests !== undefined
-      ? liveUser.permissions.notifyRequests
-      : (liveUser?.notifyRequests !== undefined ? liveUser.notifyRequests : (fallbackUser?.notifyRequests !== undefined ? fallbackUser.notifyRequests : true));
-    const notifyTasks = liveUser?.permissions?.notifyTasks !== undefined
-      ? liveUser.permissions.notifyTasks
-      : (liveUser?.notifyTasks !== undefined ? liveUser.notifyTasks : (fallbackUser?.notifyTasks !== undefined ? fallbackUser.notifyTasks : true));
-
-    if (category === 'incidencias' && notifyIncidents === false) {
-      return false;
     }
 
     if (category === 'tareas_cierre') {
       if (!isAdminUser && !isSupervisorUserServer(liveUser)) return false;
-      if (notifyTasks === false) return false;
     }
 
     if (category === 'tareas') {
-      if (notifyTasks === false) return false;
-
-      const subName = normalizePushStr(liveUser?.displayName || fallbackUser?.displayName);
+      const subName = normalizePushStr(liveUser?.displayName);
       const isSpecificAssignment = taskAssignedIds.size > 0 || taskAssignedNames.length > 0;
-
       if (isSpecificAssignment) {
         const isTargetUser = Boolean(
           (targetUserId && uId === targetUserId) ||
@@ -3621,27 +4011,20 @@ async function dispatchPushNotificationServer(params: {
           (subName && taskAssignedNames.some((n) => n === subName)) ||
           (uEmail && taskAssignedNames.some((n) => n === uEmail))
         );
-
         const isCreator = Boolean(
           (data?.createdById && uId === data.createdById) ||
           (!data?.createdById && data?.createdByName && subName && normalizePushStr(data.createdByName) === subName)
         );
-
-        if (!isTargetUser && !isAdminUser && !isCreator) {
-          return false;
-        }
+        if (!isTargetUser && !isAdminUser && !isCreator) return false;
       }
     }
 
     if (category === 'solicitudes') {
-      if (notifyRequests === false) return false;
-
       const isReminder = Boolean(tag && tag.includes('req-remind'));
       const isStatusUpdate = data?.status === 'en_proceso' || data?.status === 'resuelto' ||
         (tag && (tag.includes('req-progress') || tag.includes('req-resolved')));
-
-      const subName = normalizePushStr(liveUser?.displayName || fallbackUser?.displayName);
-      const subDept = normalizePushStr(liveUser?.department || fallbackUser?.department);
+      const subName = normalizePushStr(liveUser?.displayName);
+      const subDept = normalizePushStr(liveUser?.department);
       const assignName = normalizePushStr(data?.assignedTo);
 
       if (isReminder) {
@@ -3652,13 +4035,11 @@ async function dispatchPushNotificationServer(params: {
           (assignName && uEmail && (assignName === uEmail || assignName.includes(uEmail) || uEmail.includes(assignName))) ||
           (assignName && subDept && (assignName.includes(subDept) || subDept.includes(assignName)))
         );
-
         const isCreator = Boolean(
           (data?.requestedById && uId === data.requestedById) ||
           (data?.requestedByEmail && uEmail === data.requestedByEmail.toLowerCase().trim()) ||
           (data?.requestedBy && subName && (normalizePushStr(data.requestedBy) === subName || subName.includes(normalizePushStr(data.requestedBy))))
         );
-
         if (!isExactAssignedUser || (isCreator && assignName && !assignName.includes(subName))) {
           return false;
         }
@@ -3674,9 +4055,7 @@ async function dispatchPushNotificationServer(params: {
             isRequester = true;
           }
         }
-        if (!isRequester && !isAdminUser) {
-          return false;
-        }
+        if (!isRequester && !isAdminUser) return false;
       } else {
         const isTargetUser = Boolean(
           (targetUserId && uId === targetUserId) ||
@@ -3686,143 +4065,123 @@ async function dispatchPushNotificationServer(params: {
           (assignName && subDept && (assignName.includes(subDept) || subDept.includes(assignName)))
         );
         const isTechStaff = uRole === 'tecnico' || uRole === 'técnico' || uRole === 'mantenimiento';
-        if (!isTargetUser && !isAdminUser && !isTechStaff) {
-          return false;
-        }
+        if (!isTargetUser && !isAdminUser && !isTechStaff) return false;
       }
     }
 
     return true;
   };
 
-  // Persist notifications directly in PostgreSQL for ALL eligible users (offline or without push)
   const recipientUserIds = Array.from(new Set(
     (liveUsers || [])
-      .filter((u: any) => u && u.id && shouldUserReceiveNotification(u, u, false))
+      .filter((u: any) => u && u.id && shouldUserMatchAudience(u))
       .map((u: any) => String(u.id))
   ));
 
-  if (recipientUserIds.length > 0) {
-    try {
-      await createNotificationsForUsersServer({
-        userIds: recipientUserIds,
-        type: String(category || 'sistema'),
-        title: notifItem.title,
-        message: notifItem.body,
-        referenceId: tag || notifId
-      });
-    } catch (persistErr) {
-      console.warn('[Notifications] Error persisting recipient notifications:', (persistErr as any)?.message || persistErr);
-    }
-  }
-
-  if (!Array.isArray(subscriptions) || subscriptions.length === 0) {
+  if (recipientUserIds.length === 0) {
     return {
       sentCount: 0,
+      queuedPushCount: 0,
       total: 0,
-      persistedCount: recipientUserIds.length,
-      status: "persisted_no_push_subscribers",
+      persistedCount: 0,
+      status: "no_eligible_recipients",
       notificationId: notifId
     };
   }
 
-  const payload = JSON.stringify({
-    id: notifId,
-    timestamp: notifTimestamp,
-    title: notifItem.title,
-    body: notifItem.body,
-    icon: icon || '/pwa-192x192.png',
-    badge: badge || '/pwa-192x192.png',
-    tag: tag || `push-${notifTimestamp}`,
+  const dispatchResult = await createAndDispatchNotification({
+    recipientUserIds,
+    eventType: String(category || 'general'),
+    title: finalTitle,
+    body: finalBody,
     url: safeUrl,
-    data: enrichedData
-  });
-
-  // Send Web Push asynchronously in background so API responses never block
-  const subsSnapshot = subscriptions.slice();
-  const usersSnapshot = liveUsers.slice();
-  void (async () => {
-    const deadEndpoints: string[] = [];
-    const pushPromises = subsSnapshot.map(async (sub: any) => {
-      if (!sub || !sub.endpoint || !sub.keys) return;
-      if (excludeEndpoint && sub.endpoint === excludeEndpoint) return;
-
-      const liveUser = usersSnapshot.find((u: any) =>
-        (sub.user?.id && u.id === sub.user.id) ||
-        (sub.user?.email && u.email && u.email.toLowerCase().trim() === sub.user.email.toLowerCase().trim())
-      ) || sub.user || {};
-
-      if (!shouldUserReceiveNotification(liveUser, sub.user || {}, false)) {
-        return;
-      }
-
-      try {
-        await webpush.sendNotification({
-          endpoint: sub.endpoint,
-          keys: sub.keys
-        }, payload, {
-          TTL: 86400,
-          urgency: 'high'
-        });
-      } catch (err: any) {
-        if (err?.statusCode === 404 || err?.statusCode === 410) {
-          deadEndpoints.push(sub.endpoint);
-        } else {
-          console.warn('Push delivery warning:', err?.message || err);
-        }
-      }
-    });
-
-    await Promise.allSettled(pushPromises);
-
-    if (deadEndpoints.length > 0) {
-      const deadSet = new Set(deadEndpoints);
-      const currentStore = getCachedData();
-      currentStore.pushSubscriptions = (currentStore.pushSubscriptions || []).filter((s: any) => s && !deadSet.has(s.endpoint));
-      scheduleSaveToDisk();
-      if (pgPool) {
-        pgPool.query('DELETE FROM push_subscriptions WHERE endpoint = ANY($1::text[])', [deadEndpoints]).catch(() => {});
-      }
-    }
-  })().catch((bgErr) => {
-    console.warn('[Push] Background dispatch warning:', (bgErr as any)?.message || bgErr);
+    referenceId: tag || notifId,
+    tag: tag || `push-${notifTimestamp}`,
+    excludeEndpoint
   });
 
   return {
     sentCount: 0,
-    queuedPushCount: subsSnapshot.length,
-    total: subsSnapshot.length,
-    persistedCount: recipientUserIds.length,
-    status: "queued_async",
+    queuedPushCount: dispatchResult.notificationIds.length,
+    total: dispatchResult.eligibleUserIds.length,
+    persistedCount: dispatchResult.persistedCount,
+    status: isWebPushConfigured ? "queued_async" : "persisted_vapid_missing",
     notificationId: notifId
   };
 }
 
 app.post("/api/push/subscribe", async (req, res) => {
   initWebPush();
-  const { subscription, user } = req.body;
-  if (!subscription || !subscription.endpoint) {
+  const { subscription, user, userAgent, deviceLabel } = req.body || {};
+  if (!subscription || !subscription.endpoint || typeof subscription.endpoint !== 'string') {
     return res.status(400).json({ error: "Missing push subscription endpoint" });
   }
+  const resolvedActor = await resolveRequestActorServer(req);
+  const authoritativeUser = resolvedActor || (user?.id ? await resolveAuthoritativeUserServer(String(user.id)) : null);
+  const userId = authoritativeUser?.id ? String(authoritativeUser.id) : (user?.id ? String(user.id) : null);
+  if (!userId) {
+    return res.status(401).json({ error: "Autenticación requerida para registrar notificaciones en este dispositivo." });
+  }
+
+  const p256dh = String(subscription?.keys?.p256dh || '').trim() || null;
+  const auth = String(subscription?.keys?.auth || '').trim() || null;
+  const safeUa = String(userAgent || req.headers['user-agent'] || '').slice(0, 400);
+  const safeLabel = String(deviceLabel || 'Dispositivo').slice(0, 120);
+  const subId = `ps-${crypto.createHash('sha256').update(subscription.endpoint).digest('hex').slice(0, 20)}`;
+
   const store = getCachedData();
   if (!Array.isArray(store.pushSubscriptions)) {
     store.pushSubscriptions = [];
   }
-  store.pushSubscriptions = store.pushSubscriptions.filter((s: any) => s.endpoint !== subscription.endpoint);
+  store.pushSubscriptions = store.pushSubscriptions.filter((s: any) => s && s.endpoint !== subscription.endpoint);
   store.pushSubscriptions.push({
     ...subscription,
-    user: user || null,
+    id: subId,
+    user: authoritativeUser || user || { id: userId },
+    userId,
+    userAgent: safeUa,
+    deviceLabel: safeLabel,
+    isActive: true,
     updatedAt: Date.now()
   });
 
   if (pgPool) {
     try {
       await pgPool.query(
-        `INSERT INTO push_subscriptions (endpoint, subscription, user_data, user_id, updated_at)
-         VALUES ($1, $2::jsonb, $3::jsonb, $4, CURRENT_TIMESTAMP)
+        `INSERT INTO push_subscriptions (endpoint, id, subscription, user_data, user_id, p256dh, auth, user_agent, device_label, is_active, created_at, last_seen_at, updated_at)
+         VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $6, $7, $8, $9, TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
          ON CONFLICT (endpoint)
-         DO UPDATE SET subscription = EXCLUDED.subscription, user_data = EXCLUDED.user_data, user_id = EXCLUDED.user_id, updated_at = CURRENT_TIMESTAMP`,
-        [subscription.endpoint, JSON.stringify(subscription), user ? JSON.stringify(user) : null, user?.id ? String(user.id) : null]
+         DO UPDATE SET
+           id = EXCLUDED.id,
+           subscription = EXCLUDED.subscription,
+           user_data = EXCLUDED.user_data,
+           user_id = EXCLUDED.user_id,
+           p256dh = EXCLUDED.p256dh,
+           auth = EXCLUDED.auth,
+           user_agent = EXCLUDED.user_agent,
+           device_label = EXCLUDED.device_label,
+           is_active = TRUE,
+           last_seen_at = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP`,
+        [
+          subscription.endpoint,
+          subId,
+          JSON.stringify(subscription),
+          authoritativeUser ? JSON.stringify({
+            id: authoritativeUser.id,
+            email: authoritativeUser.email,
+            displayName: authoritativeUser.displayName,
+            role: authoritativeUser.role,
+            department: authoritativeUser.department,
+            notificaciones_activas: authoritativeUser.notificaciones_activas,
+            permissions: authoritativeUser.permissions
+          }) : (user ? JSON.stringify(user) : null),
+          userId,
+          p256dh,
+          auth,
+          safeUa,
+          safeLabel
+        ]
       );
     } catch (pgErr) {
       console.warn('[PostgreSQL] Notice persisting push subscription:', (pgErr as any)?.message || pgErr);
@@ -3830,73 +4189,146 @@ app.post("/api/push/subscribe", async (req, res) => {
   }
 
   scheduleSaveToDisk();
-  console.log(`[Push] Suscripción registrada. Total de dispositivos activos: ${store.pushSubscriptions.length}`);
-  res.json({ status: "subscribed", total: store.pushSubscriptions.length });
+  res.json({ status: "subscribed", active: true, total: store.pushSubscriptions.filter((s: any) => s?.isActive !== false).length });
+});
+
+app.delete("/api/push/unsubscribe", async (req, res) => {
+  const endpoint = String(req.body?.endpoint || req.query?.endpoint || '').trim();
+  const actor = await resolveRequestActorServer(req);
+  if (!endpoint) {
+    return res.status(400).json({ error: "endpoint requerido" });
+  }
+  const store = getCachedData();
+  store.pushSubscriptions = (store.pushSubscriptions || []).map((s: any) => {
+    if (!s || s.endpoint !== endpoint) return s;
+    if (actor?.id && s.userId && s.userId !== actor.id) return s;
+    return { ...s, isActive: false, userId: null, user: null, updatedAt: Date.now() };
+  });
+
+  if (pgPool) {
+    try {
+      if (actor?.id) {
+        await pgPool.query(
+          `UPDATE push_subscriptions
+           SET is_active = FALSE, user_id = NULL, user_data = NULL, updated_at = CURRENT_TIMESTAMP
+           WHERE endpoint = $1 AND (user_id = $2 OR user_id IS NULL)`,
+          [endpoint, String(actor.id)]
+        );
+      } else {
+        await pgPool.query(
+          `UPDATE push_subscriptions
+           SET is_active = FALSE, user_id = NULL, user_data = NULL, updated_at = CURRENT_TIMESTAMP
+           WHERE endpoint = $1`,
+          [endpoint]
+        );
+      }
+    } catch (err) {
+      console.warn('[Push] Error unsubscribing endpoint:', (err as any)?.message || err);
+    }
+  }
+  scheduleSaveToDisk();
+  res.json({ ok: true, status: "unsubscribed" });
 });
 
 app.get("/api/push/subscribers-count", (req, res) => {
   const store = getCachedData();
-  const subscriptions = store.pushSubscriptions || [];
+  const subscriptions = (store.pushSubscriptions || []).filter((s: any) => s && s.isActive !== false);
   res.json({ count: subscriptions.length });
 });
 
 app.post("/api/push/check-subscription", async (req, res) => {
   const { endpoint } = req.body || {};
+  const actor = await resolveRequestActorServer(req);
   const store = getCachedData();
-  let subscriptions = store.pushSubscriptions || [];
-  let isSubscribed = subscriptions.some((s: any) => s.endpoint === endpoint);
+  const subscriptions = (store.pushSubscriptions || []).filter((s: any) => s && s.isActive !== false);
+  let isSubscribed = Boolean(endpoint && subscriptions.some((s: any) => s.endpoint === endpoint && (!actor?.id || s.userId === actor.id || s.user?.id === actor.id)));
+  let totalSubscribers = subscriptions.length;
   if (pgPool && endpoint) {
     try {
-      const q = await pgPool.query('SELECT 1 FROM push_subscriptions WHERE endpoint = $1 LIMIT 1', [endpoint]);
-      if (q.rows && q.rows.length > 0) isSubscribed = true;
+      const q = actor?.id
+        ? await pgPool.query('SELECT 1 FROM push_subscriptions WHERE endpoint = $1 AND user_id = $2 AND is_active = TRUE LIMIT 1', [endpoint, String(actor.id)])
+        : await pgPool.query('SELECT 1 FROM push_subscriptions WHERE endpoint = $1 AND is_active = TRUE LIMIT 1', [endpoint]);
+      isSubscribed = Boolean(q.rows && q.rows.length > 0);
+      const countQ = await pgPool.query('SELECT COUNT(*)::int AS cnt FROM push_subscriptions WHERE is_active = TRUE');
+      totalSubscribers = Number(countQ.rows?.[0]?.cnt || totalSubscribers);
     } catch {}
   }
   res.json({
     subscribed: isSubscribed,
-    totalSubscribers: subscriptions.length
+    configured: initWebPush(),
+    totalSubscribers
   });
 });
 
-app.get("/api/notifications/pending", async (req, res) => {
-  const { since } = req.query;
-  const maxLookbackMs = Date.now() - 5 * 60 * 1000;
-  const parsedSince = since ? (Number(since) || new Date(since as string).getTime()) : maxLookbackMs;
-  const sinceMs = Math.max(isNaN(parsedSince) ? maxLookbackMs : parsedSince, maxLookbackMs);
-  const sinceDate = new Date(sinceMs);
+app.post("/api/push/ack", async (req, res) => {
+  const actor = await resolveRequestActorServer(req);
+  if (!actor || !actor.id) {
+    return res.status(401).json({ error: "Autenticación requerida" });
+  }
+  const idsRaw = Array.isArray(req.body?.notificationIds) ? req.body.notificationIds : [];
+  const ids = idsRaw.map((x: any) => String(x || '').trim()).filter(Boolean).slice(0, 100);
+  if (ids.length === 0) return res.json({ ok: true, updated: 0 });
+  if (pgPool) {
+    try {
+      const upd = await pgPool.query(
+        `UPDATE push_delivery_queue
+         SET status = 'delivered', delivered_at = CURRENT_TIMESTAMP
+         WHERE user_id = $1 AND notification_id = ANY($2::text[]) AND status IN ('pending', 'sent')`,
+        [String(actor.id), ids]
+      );
+      return res.json({ ok: true, updated: upd.rowCount || 0 });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: 'Error confirmando entrega' });
+    }
+  }
+  return res.json({ ok: true, updated: 0 });
+});
+
+async function handleGetPendingPushNotifications(req: express.Request, res: express.Response) {
+  res.setHeader('Cache-Control', 'no-store');
+  const actor = await resolveRequestActorServer(req);
+  if (!actor || !actor.id) {
+    return res.status(401).json({ error: "Autenticación requerida", notifications: [] });
+  }
+  const sevenDaysAgo = new Date(Date.now() - PUSH_TTL_SECONDS * 1000);
+  const results: any[] = [];
 
   if (pgPool) {
     try {
       const q = await pgPool.query(
-        `SELECT * FROM notifications_queue WHERE created_at > $1 ORDER BY created_at DESC LIMIT 20`,
-        [sinceDate]
+        `SELECT notification_id, event_type, title, body, url, tag, status, created_at
+         FROM push_delivery_queue
+         WHERE user_id = $1
+           AND status IN ('pending', 'sent')
+           AND created_at >= $2
+         ORDER BY created_at ASC
+         LIMIT 50`,
+        [String(actor.id), sevenDaysAgo]
       );
-      if (q.rows.length > 0) {
-        return res.json({
-          notifications: q.rows.reverse().map((r: any) => ({
-            id: r.id,
-            category: r.category,
-            title: r.title,
-            body: r.body,
-            url: r.url,
-            data: r.data,
-            targetUserId: r.target_user_id,
-            excludeUserId: r.data?.excludeUserId || null,
-            excludeEmail: r.data?.excludeEmail || null,
-            timestamp: r.created_at ? new Date(r.created_at).getTime() : Date.now(),
-            createdAt: r.created_at
-          }))
+      for (const r of q.rows || []) {
+        if (!canUserReceiveNotification(actor, String(r.event_type || ''))) continue;
+        results.push({
+          id: r.notification_id,
+          category: r.event_type,
+          title: r.title,
+          body: r.body,
+          url: sanitizeRelativePushUrlServer(r.url, '/'),
+          tag: `notif-${r.notification_id}`,
+          timestamp: r.created_at ? new Date(r.created_at).getTime() : Date.now(),
+          createdAt: r.created_at
         });
       }
+      return res.json({ notifications: results });
     } catch (e) {
-      console.warn('[PostgreSQL] Error querying notifications_queue:', e);
+      console.warn('[PostgreSQL] Error querying push_delivery_queue:', e);
     }
   }
 
-  const store = getCachedData();
-  const queue = store.notificationsQueue || [];
-  const pending = queue.filter((n: any) => (n.timestamp || 0) > sinceMs).slice(-20);
-  res.json({ notifications: pending });
-});
+  return res.json({ notifications: results });
+}
+
+app.get("/api/push/pending", handleGetPendingPushNotifications);
+app.get("/api/notifications/pending", handleGetPendingPushNotifications);
 
 const memoryStoredFiles = new Map<string, { id: string; originalName: string; mimeType: string; fileSize: number; fileData: Buffer; checksum: string; createdAt: string }>();
 
@@ -4095,6 +4527,36 @@ async function upsertStoredFileBinaryServer(
     verifiedByteSize = byteSize;
     verifiedUpdatedAt = row.updated_at ? new Date(row.updated_at).toISOString() : verifiedUpdatedAt;
     verifiedVersion = Number(row.version || 1);
+
+    // Sincronizar también en tablas dedicadas document_blobs + document_versions (sin afectar metadatos)
+    try {
+      const blobQ = await runner.query(
+        `INSERT INTO document_blobs (file_id, file_data, mime_type, size_bytes, sha256, original_filename, version, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
+         ON CONFLICT (file_id) DO UPDATE SET
+           file_data = EXCLUDED.file_data,
+           mime_type = EXCLUDED.mime_type,
+           size_bytes = EXCLUDED.size_bytes,
+           sha256 = EXCLUDED.sha256,
+           original_filename = EXCLUDED.original_filename,
+           version = GREATEST(COALESCE(document_blobs.version, 0) + 1, EXCLUDED.version),
+           updated_at = CURRENT_TIMESTAMP
+         RETURNING version, updated_at`,
+        [fileId, buffer, safeMime, fileSize, checksum, safeName, verifiedVersion]
+      );
+      const blobVer = Number(blobQ.rows?.[0]?.version || verifiedVersion);
+      verifiedVersion = Math.max(verifiedVersion, blobVer);
+      if (blobQ.rows?.[0]?.updated_at) {
+        verifiedUpdatedAt = new Date(blobQ.rows[0].updated_at).toISOString();
+      }
+      await runner.query(
+        `INSERT INTO document_versions (file_id, version, file_data, mime_type, size_bytes, sha256, original_filename, source, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_TIMESTAMP)`,
+        [fileId, verifiedVersion, buffer, safeMime, fileSize, checksum, safeName, entityType || 'upload']
+      );
+    } catch (blobErr: any) {
+      console.warn('[PostgreSQL] Notice syncing document_blobs/document_versions:', blobErr?.message || blobErr);
+    }
   };
 
   if (dbClient) {
@@ -4276,9 +4738,25 @@ async function createNotificationsForUsersServer(params: {
   referenceId?: string | null;
   sseClientId?: any;
   dbClient?: pg.PoolClient;
+  skipPermissionCheck?: boolean;
+  url?: string;
 }): Promise<any[]> {
-  const uniqueUserIds = Array.from(new Set((params.userIds || []).map((id) => String(id || '').trim()).filter(Boolean)));
-  if (uniqueUserIds.length === 0) return [];
+  const uniqueUserIdsRaw = Array.from(new Set((params.userIds || []).map((id) => String(id || '').trim()).filter(Boolean)));
+  if (uniqueUserIdsRaw.length === 0) return [];
+
+  let uniqueUserIds = uniqueUserIdsRaw;
+  if (!params.skipPermissionCheck) {
+    const allUsers = await getAllUsersAuthoritativeServer();
+    const userMap = new Map<string, any>();
+    for (const u of allUsers) {
+      if (u && u.id) userMap.set(String(u.id), u);
+    }
+    uniqueUserIds = uniqueUserIdsRaw.filter((uid) => {
+      const u = userMap.get(uid);
+      return u ? canUserReceiveNotification(u, params.type) : false;
+    });
+    if (uniqueUserIds.length === 0) return [];
+  }
 
   const createdList: any[] = [];
   const store = getCachedData();
@@ -4347,6 +4825,33 @@ async function createNotificationsForUsersServer(params: {
     clientId: params.sseClientId || null,
     time: Date.now()
   });
+
+  // Si un llamador directo (ej. ronda completada, tarea asignada) invocó esta función sin skipPermissionCheck,
+  // encolamos y despachamos Web Push 1:1 para los mismos usuarios elegibles.
+  if (!params.skipPermissionCheck) {
+    const inferredUrl = sanitizeRelativePushUrlServer(
+      params.url ||
+        (String(params.type).includes('round')
+          ? '/?tab=rondas'
+          : String(params.type).includes('task') && params.referenceId
+          ? `/?tab=tareas&taskId=${encodeURIComponent(String(params.referenceId))}`
+          : String(params.type).includes('request')
+          ? '/?tab=solicitudes'
+          : '/?tab=dashboard'),
+      '/?tab=dashboard'
+    );
+    for (const notif of createdList) {
+      void enqueueAndSendPushForUserServer({
+        notificationId: notif.id,
+        userId: notif.userId,
+        eventType: String(params.type || 'info'),
+        title: notif.title,
+        body: notif.message,
+        url: inferredUrl,
+        tag: `notif-${notif.id}`
+      }).catch(() => {});
+    }
+  }
 
   return createdList;
 }
@@ -4490,69 +4995,90 @@ app.post("/api/push/send", async (req, res) => {
 });
 
 app.post("/api/push/test", async (req, res) => {
-  initWebPush();
-  const { delaySeconds } = req.body || {};
-  const delayMs = typeof delaySeconds === 'number' && delaySeconds > 0 ? delaySeconds * 1000 : 0;
-  const store = getCachedData();
-  const subscriptions = store.pushSubscriptions || [];
+  const configured = initWebPush();
+  const actor = await resolveRequestActorServer(req);
+  const bodyUserId = req.body?.user?.id ? String(req.body.user.id).trim() : '';
+  const targetUser = actor || (bodyUserId ? await resolveAuthoritativeUserServer(bodyUserId) : null);
+  if (!targetUser || !targetUser.id) {
+    return res.status(401).json({ ok: false, error: "Inicia sesión para enviar una notificación de prueba a tu dispositivo." });
+  }
 
-  const sendTestNotification = async () => {
+  if (!configured) {
+    return res.status(503).json({
+      ok: false,
+      code: 'VAPID_NOT_CONFIGURED',
+      error: 'Web Push no está configurado en el servidor (faltan VAPID_PUBLIC_KEY y VAPID_PRIVATE_KEY en Coolify).'
+    });
+  }
+
+  const endpointFilter = typeof req.body?.endpoint === 'string' && req.body.endpoint.trim()
+    ? req.body.endpoint.trim()
+    : '';
+  const { delaySeconds } = req.body || {};
+  const delayMs = typeof delaySeconds === 'number' && delaySeconds > 0 && delaySeconds <= 30 ? delaySeconds * 1000 : 0;
+
+  const sendTestToCurrentUser = async () => {
+    let userSubs: any[] = [];
+    if (pgPool) {
+      const q = endpointFilter
+        ? await pgPool.query(
+            `SELECT endpoint, subscription, p256dh, auth FROM push_subscriptions WHERE user_id = $1 AND endpoint = $2 AND is_active = TRUE`,
+            [String(targetUser.id), endpointFilter]
+          )
+        : await pgPool.query(
+            `SELECT endpoint, subscription, p256dh, auth FROM push_subscriptions WHERE user_id = $1 AND is_active = TRUE`,
+            [String(targetUser.id)]
+          );
+      userSubs = q.rows || [];
+    } else {
+      const store = getCachedData();
+      userSubs = (store.pushSubscriptions || []).filter((s: any) =>
+        s && s.isActive !== false && String(s.userId || s.user?.id || '') === String(targetUser.id) &&
+        (!endpointFilter || s.endpoint === endpointFilter)
+      );
+    }
+
+    const notifId = `test-${Date.now()}`;
     const payload = JSON.stringify({
-      title: '🔔 Alerta de Prueba (Mantenimiento)',
-      body: '¡Excelente! Tu teléfono recibe las alertas de rondas, solicitudes y tareas al 100% como WhatsApp.',
+      id: notifId,
+      notificationId: notifId,
+      title: '🔔 Notificación de prueba',
+      body: `Hola ${targetUser.displayName || targetUser.name || ''}, las alertas Push están activas en este dispositivo.`.trim(),
       icon: '/pwa-192x192.png',
       badge: '/pwa-192x192.png',
-      tag: `test-push-${Date.now()}`,
+      tag: `notif-${notifId}`,
       url: '/?tab=dashboard',
-      data: { isTest: true }
+      timestamp: Date.now(),
+      data: { isTest: true, id: notifId, url: '/?tab=dashboard' }
     });
 
-    const currentStore = getCachedData();
-    const currentSubs = currentStore.pushSubscriptions || [];
-    const deadEndpoints: string[] = [];
     let sentCount = 0;
-
-    const pushPromises = currentSubs.map(async (sub: any) => {
-      if (!sub || !sub.endpoint || !sub.keys) return;
+    for (const subRow of userSubs) {
+      const endpoint = String(subRow.endpoint || '');
+      const keys = subRow.subscription?.keys || subRow.keys || (subRow.p256dh && subRow.auth ? { p256dh: subRow.p256dh, auth: subRow.auth } : null);
+      if (!endpoint || !keys) continue;
       try {
-        await webpush.sendNotification({
-          endpoint: sub.endpoint,
-          keys: sub.keys
-        }, payload, {
-          TTL: 86400,
-          urgency: 'high'
-        });
+        await webpush.sendNotification({ endpoint, keys }, payload, { TTL: PUSH_TTL_SECONDS, urgency: 'high' });
         sentCount++;
       } catch (err: any) {
-        if (err.statusCode === 404 || err.statusCode === 410) {
-          deadEndpoints.push(sub.endpoint);
-        } else {
-          console.warn('Push delivery warning in test:', err?.message || err);
+        if (err?.statusCode === 404 || err?.statusCode === 410) {
+          if (pgPool) {
+            pgPool.query(`UPDATE push_subscriptions SET is_active = FALSE, updated_at = CURRENT_TIMESTAMP WHERE endpoint = $1`, [endpoint]).catch(() => {});
+          }
         }
       }
-    });
-
-    await Promise.allSettled(pushPromises);
-    if (deadEndpoints.length > 0) {
-      currentStore.pushSubscriptions = currentSubs.filter((s: any) => !deadEndpoints.includes(s.endpoint));
-      scheduleSaveToDisk();
     }
     return sentCount;
   };
 
   if (delayMs > 0) {
-    // Responder inmediatamente al cliente para que no dependa de tener la app abierta
-    res.json({ status: "scheduled", delaySeconds, totalSubscribers: subscriptions.length });
-    setTimeout(async () => {
-      try {
-        await sendTestNotification();
-      } catch (e) {
-        console.error('Delayed test push error:', e);
-      }
+    res.json({ ok: true, status: "scheduled", delaySeconds: Math.round(delayMs / 1000) });
+    setTimeout(() => {
+      void sendTestToCurrentUser().catch((e) => console.warn('[PushTest] delayed error:', e?.message || e));
     }, delayMs);
   } else {
-    const sent = await sendTestNotification();
-    res.json({ status: "sent", sentCount: sent, totalSubscribers: subscriptions.length });
+    const sent = await sendTestToCurrentUser();
+    res.json({ ok: sent > 0, status: sent > 0 ? "sent" : "no_active_device", sentCount: sent });
   }
 });
 
@@ -7119,6 +7645,56 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
   const store = getCachedData();
   let doc: any = null;
 
+  // 0. Check dedicated document_blobs table FIRST (single source of truth for raw BYTEA)
+  if (pgPool) {
+    try {
+      const dbQ = await pgPool.query(
+        `SELECT db.file_id, db.file_data, db.mime_type, db.size_bytes, db.sha256, db.original_filename, db.version, db.updated_at,
+                u.id AS doc_id, u.stored_file_id AS doc_sf_id, u.data->>'name' AS doc_name, u.data->>'type' AS doc_type,
+                u.data->>'originalExtension' AS doc_orig_ext, u.last_saved_at AS doc_last_saved_at, u.last_save_error AS doc_last_save_error
+         FROM document_blobs db
+         LEFT JOIN uploaded_documents u ON (u.id = db.file_id OR u.stored_file_id = db.file_id)
+         WHERE db.file_id = $1 OR db.file_id = ('sf-' || $1)
+         ORDER BY CASE WHEN db.file_id = $1 THEN 0 ELSE 1 END
+         LIMIT 1`,
+        [id]
+      );
+      if (dbQ.rows && dbQ.rows[0]?.file_data) {
+        const row = dbQ.rows[0];
+        const buffer = Buffer.isBuffer(row.file_data) ? row.file_data : Buffer.from(row.file_data);
+        if (buffer.length > 0) {
+          const { fileName, ext, rawMime } = resolveFileMetaServer(
+            row.doc_name || row.original_filename || id,
+            row.mime_type,
+            row.doc_orig_ext,
+            row.doc_type
+          );
+          const checksum = row.sha256 || crypto.createHash('sha256').update(buffer).digest('hex');
+          return {
+            ok: true,
+            status: 200,
+            doc: {
+              id: row.doc_id || row.file_id,
+              name: row.doc_name || row.original_filename,
+              version: Number(row.version || 1),
+              updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : undefined,
+              lastSavedAt: row.doc_last_saved_at ? new Date(row.doc_last_saved_at).toISOString() : (row.updated_at ? new Date(row.updated_at).toISOString() : undefined),
+              lastSaveError: row.doc_last_save_error || null
+            },
+            buffer,
+            fileName,
+            rawMime,
+            ext,
+            checksum,
+            storedFileId: row.doc_sf_id || row.file_id,
+            thumbnailData: null,
+            previewPdf: null
+          };
+        }
+      }
+    } catch {}
+  }
+
   // 1. Check uploaded_documents FIRST so original_xlsx_buffer / sf-master-* is respected 1:1 for unmodified Excel/CSV
   if (pgPool) {
     try {
@@ -7373,7 +7949,7 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
     return {
       ok: false,
       status: 404,
-      error: "Archivo no encontrado en el servidor. Si es un archivo antiguo, usa el botón \"Actualizar\" una sola vez para guardarlo permanentemente en PostgreSQL."
+      error: "Archivo no encontrado en la base de datos: requiere volver a subirse"
     };
   }
   const rawBase64Source = doc.rawBase64 || doc.masterRawBase64;
@@ -7381,7 +7957,7 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
     return {
       ok: false,
       status: 404,
-      error: "Este archivo antiguo ya no existe en disco. Usa el botón \"Actualizar\" una sola vez para guardarlo permanentemente en PostgreSQL."
+      error: "Archivo no encontrado en la base de datos: requiere volver a subirse"
     };
   }
 
@@ -7468,8 +8044,35 @@ async function streamBinaryResponse(
   let buffer = resolved.buffer!;
   const fileName = resolved.fileName || 'documento';
   let rawMime = resolved.rawMime || 'application/octet-stream';
-  const ext = resolved.ext || '';
+  const ext = String(resolved.ext || '').toLowerCase();
   let checksum = resolved.checksum || crypto.createHash('sha256').update(buffer).digest('hex');
+
+  // Validar cabecera PDF real para evitar pantallas en blanco por binarios corruptos
+  if (ext === 'pdf' || /application\/pdf/i.test(rawMime)) {
+    const headerAscii = buffer.subarray(0, 16).toString('latin1');
+    if (buffer.length <= 0 || !headerAscii.includes('%PDF-')) {
+      return res.status(422).json({
+        ok: false,
+        error: 'El archivo PDF está vacío o dañado en la base de datos: requiere volver a subirse.'
+      });
+    }
+    rawMime = 'application/pdf';
+  }
+
+  // TIFF -> PNG en memoria únicamente para vista previa inline (el original en PostgreSQL permanece intacto)
+  if (disposition === 'inline' && (ext === 'tif' || ext === 'tiff' || /image\/tiff/i.test(rawMime))) {
+    try {
+      buffer = await sharp(buffer, { limitInputPixels: 40_000_000 }).png().toBuffer();
+      rawMime = 'image/png';
+      checksum = `${checksum}-png`;
+    } catch {
+      return res.status(415).json({
+        ok: false,
+        code: 'TIFF_PREVIEW_UNSUPPORTED',
+        error: 'No fue posible previsualizar este archivo TIFF en el navegador. Puedes descargarlo.'
+      });
+    }
+  }
 
   const isThumbQuery = req.query.thumb === '1' || req.query.thumb === 'true' || String(req.query.size || '').trim().toLowerCase() === 'thumb';
   const sizeParam = isThumbQuery
@@ -7526,8 +8129,11 @@ async function streamBinaryResponse(
     const isUntrustedHtmlOrScript = /html|javascript|ecmascript/i.test(rawMime);
     const isSvg = ext === 'svg' || /svg/i.test(rawMime);
     const safeInlineMime = isUntrustedHtmlOrScript ? 'text/plain; charset=utf-8' : rawMime;
+    res.setHeader("X-Frame-Options", "SAMEORIGIN");
     if (isUntrustedHtmlOrScript || isSvg) {
-      res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline';");
+      res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self';");
+    } else {
+      res.setHeader("Content-Security-Policy", "frame-ancestors 'self'");
     }
     res.setHeader("Content-Type", safeInlineMime);
     res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(fileName)}`);
@@ -8063,6 +8669,16 @@ async function fetchOnlyOfficeUpdatedBuffer(candidates: string[]): Promise<Buffe
   throw lastErr;
 }
 
+// Registro ligero de estado de guardado ONLYOFFICE (refleja commits reales en PostgreSQL)
+const onlyOfficeStatusMap = new Map<string, {
+  status: 'saved' | 'saving' | 'error';
+  lastSavedAt: string | null;
+  lastError: string | null;
+  lastKey: string | null;
+  version: number;
+  sha256: string | null;
+}>();
+
 function getOnlyOfficeMimeByExt(ext: string, fallbackMime?: string): string {
   const lower = String(ext || '').toLowerCase();
   if (lower === 'xlsx') return ONLYOFFICE_XLSX_MIME;
@@ -8071,13 +8687,86 @@ function getOnlyOfficeMimeByExt(ext: string, fallbackMime?: string): string {
   if (lower === 'xlsb') return 'application/vnd.ms-excel.sheet.binary.macroEnabled.12';
   if (lower === 'ods') return 'application/vnd.oasis.opendocument.spreadsheet';
   if (lower === 'csv') return 'text/csv; charset=utf-8';
-  return fallbackMime || ONLYOFFICE_XLSX_MIME;
+  if (lower === 'docx') return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  if (lower === 'doc') return 'application/msword';
+  if (lower === 'odt') return 'application/vnd.oasis.opendocument.text';
+  if (lower === 'pptx') return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+  if (lower === 'ppt') return 'application/vnd.ms-powerpoint';
+  if (lower === 'odp') return 'application/vnd.oasis.opendocument.presentation';
+  if (lower === 'pdf') return 'application/pdf';
+  return fallbackMime || 'application/octet-stream';
+}
+
+function getOnlyOfficeDocumentType(ext: string): 'cell' | 'word' | 'slide' | 'pdf' {
+  const lower = String(ext || '').toLowerCase();
+  if (['xlsx', 'xls', 'xlsm', 'xlsb', 'ods', 'csv'].includes(lower)) return 'cell';
+  if (['docx', 'doc', 'odt', 'rtf'].includes(lower)) return 'word';
+  if (['pptx', 'ppt', 'odp'].includes(lower)) return 'slide';
+  if (lower === 'pdf') return 'pdf';
+  return 'cell';
+}
+
+/**
+ * Ajusta únicamente en memoria (sin alterar el binario almacenado en PostgreSQL ni celdas/estilos/logos/fórmulas)
+ * la pestaña activa en .xlsx/.xlsm para que ONLYOFFICE abra siempre en la primera hoja.
+ * Si la estructura XML es atípica o falla, devuelve el binario original intacto.
+ */
+async function ensureXlsxOpensFirstSheetInMemory(buffer: Buffer): Promise<Buffer> {
+  try {
+    const zip = await JSZip.loadAsync(buffer);
+    const workbookFile = zip.file('xl/workbook.xml');
+    if (!workbookFile) return buffer;
+
+    let workbookXml = await workbookFile.async('string');
+    if (/<workbookView\b[^>]*>/i.test(workbookXml)) {
+      workbookXml = workbookXml.replace(/<workbookView\b([^>]*)>/i, (_full, attrs: string) => {
+        if (/\bactiveTab\s*=\s*"[^"]*"/i.test(attrs)) {
+          return `<workbookView${attrs.replace(/\bactiveTab\s*=\s*"[^"]*"/i, 'activeTab="0"')}>`;
+        }
+        return `<workbookView activeTab="0"${attrs}>`;
+      });
+      zip.file('xl/workbook.xml', workbookXml);
+    }
+
+    const sheetPaths = Object.keys(zip.files)
+      .filter((p) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(p))
+      .sort((a, b) => {
+        const na = parseInt((a.match(/sheet(\d+)\.xml$/i) || [])[1] || '0', 10);
+        const nb = parseInt((b.match(/sheet(\d+)\.xml$/i) || [])[1] || '0', 10);
+        return na - nb;
+      });
+
+    if (sheetPaths.length > 0) {
+      const firstSheetPath = sheetPaths[0];
+      for (const sp of sheetPaths) {
+        const sf = zip.file(sp);
+        if (!sf) continue;
+        let sheetXml = await sf.async('string');
+        if (!/<sheetView\b/i.test(sheetXml)) continue;
+        if (sp === firstSheetPath) {
+          sheetXml = sheetXml.replace(/<sheetView\b([^>]*)>/i, (_m, attrs: string) => {
+            if (/\btabSelected\s*=\s*"[^"]*"/i.test(attrs)) {
+              return `<sheetView${attrs.replace(/\btabSelected\s*=\s*"[^"]*"/i, 'tabSelected="1"')}>`;
+            }
+            return `<sheetView tabSelected="1"${attrs}>`;
+          });
+        } else {
+          sheetXml = sheetXml.replace(/\s+tabSelected\s*=\s*"[^"]*"/gi, '');
+        }
+        zip.file(sp, sheetXml);
+      }
+    }
+
+    return await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  } catch {
+    return buffer;
+  }
 }
 
 app.get("/api/onlyoffice/config/:fileId", async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   const fileId = String(req.params.fileId || '').trim();
-  const modeParam = String(req.query.mode || 'view').toLowerCase() === 'edit' ? 'edit' : 'view';
+  const requestedMode = String(req.query.mode || 'view').toLowerCase() === 'edit' ? 'edit' : 'view';
 
   if (!fileId || fileId.length > 255) {
     return res.status(400).json({ ok: false, error: 'Identificador de archivo inválido.' });
@@ -8105,22 +8794,36 @@ app.get("/api/onlyoffice/config/:fileId", async (req, res) => {
       code: resolved.status === 410 ? 'FILE_DELETED' : 'FILE_NOT_FOUND',
       error: resolved.status === 410
         ? 'El archivo fue eliminado.'
-        : 'No se encontró el archivo Excel en PostgreSQL.'
+        : 'Archivo no encontrado en la base de datos: requiere volver a subirse'
     });
   }
 
   const extLower = String(resolved.ext || 'xlsx').toLowerCase().replace(/[^a-z0-9]/g, '') || 'xlsx';
-  const fileType = ['xlsx', 'xlsm', 'xls', 'xlsb', 'ods', 'csv'].includes(extLower) ? extLower : 'xlsx';
+  const supportedExts = ['xlsx', 'xlsm', 'xls', 'xlsb', 'ods', 'csv', 'docx', 'doc', 'odt', 'pptx', 'ppt', 'odp', 'pdf'];
+  const fileType = supportedExts.includes(extLower) ? extLower : 'xlsx';
+  const documentType = getOnlyOfficeDocumentType(fileType);
+  const modeParam = fileType === 'pdf' ? 'view' : requestedMode;
+
   const displayName = resolved.fileName || `${fileId}.${fileType}`;
+  const docVersion = Number(resolved.doc?.version || 1);
   const updatedMs = resolved.doc?.updatedAt ? new Date(resolved.doc.updatedAt).getTime() : Date.now();
   const checksumShort = String(resolved.checksum || '').slice(0, 12);
-  const keyStamp = `${Number.isFinite(updatedMs) ? updatedMs : Date.now()}_${checksumShort || resolved.buffer.length}`;
+  const keyStamp = `v${docVersion}_${Number.isFinite(updatedMs) ? updatedMs : Date.now()}_${checksumShort || resolved.buffer.length}`;
   const documentKey = sanitizeOnlyOfficeKey(fileId, keyStamp);
+
+  onlyOfficeStatusMap.set(fileId, {
+    status: 'saved',
+    lastSavedAt: resolved.doc?.lastSavedAt || resolved.doc?.updatedAt || null,
+    lastError: resolved.doc?.lastSaveError || null,
+    lastKey: documentKey,
+    version: docVersion,
+    sha256: resolved.checksum || null
+  });
 
   const fileToken = jwt.sign(
     { purpose: 'onlyoffice_file', fileId },
     jwtSecret,
-    { algorithm: 'HS256', expiresIn: '15m' }
+    { algorithm: 'HS256', expiresIn: '2h' }
   );
 
   const documentUrl = `${apiBaseUrl}/api/onlyoffice/file/${encodeURIComponent(fileId)}?token=${encodeURIComponent(fileToken)}`;
@@ -8151,7 +8854,7 @@ app.get("/api/onlyoffice/config/:fileId", async (req, res) => {
 
   const configPayload: Record<string, any> = {
     type: 'desktop',
-    documentType: 'cell',
+    documentType,
     document: {
       title: displayName,
       url: documentUrl,
@@ -8176,12 +8879,143 @@ app.get("/api/onlyoffice/config/:fileId", async (req, res) => {
     onlyofficeUrl,
     apiScriptUrl: `${onlyofficeUrl}/web-apps/apps/api/documents/api.js`,
     mode: modeParam,
+    documentType,
+    documentKey,
+    version: docVersion,
+    lastSavedAt: resolved.doc?.lastSavedAt || resolved.doc?.updatedAt || null,
     fileName: displayName,
     config: {
       ...configPayload,
       token
     }
   });
+});
+
+app.get("/api/onlyoffice/status/:fileId", async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const fileId = String(req.params.fileId || '').trim();
+  if (!fileId) return res.status(400).json({ ok: false, error: 'fileId requerido' });
+
+  const mem = onlyOfficeStatusMap.get(fileId);
+  if (pgPool) {
+    try {
+      const q = await pgPool.query(
+        `SELECT u.version, u.sha256, u.updated_at, u.last_saved_at, u.last_save_error,
+                db.version AS blob_version, db.sha256 AS blob_sha256, db.updated_at AS blob_updated_at
+         FROM uploaded_documents u
+         LEFT JOIN document_blobs db ON (db.file_id = u.id OR db.file_id = u.stored_file_id)
+         WHERE u.id = $1 OR u.stored_file_id = $1
+         LIMIT 1`,
+        [fileId]
+      );
+      if (q.rows && q.rows[0]) {
+        const r = q.rows[0];
+        const ver = Math.max(Number(r.version || 1), Number(r.blob_version || 1));
+        const sha = r.blob_sha256 || r.sha256 || mem?.sha256 || null;
+        const lastSavedIso = (r.last_saved_at || r.blob_updated_at || r.updated_at)
+          ? new Date(r.last_saved_at || r.blob_updated_at || r.updated_at).toISOString()
+          : (mem?.lastSavedAt || null);
+        const lastError = r.last_save_error || mem?.lastError || null;
+        return res.json({
+          ok: true,
+          fileId,
+          version: ver,
+          sha256: sha,
+          lastSavedAt: lastSavedIso,
+          lastError,
+          status: mem?.status === 'saving' ? 'saving' : (lastError ? 'error' : 'saved')
+        });
+      }
+    } catch {}
+  }
+
+  return res.json({
+    ok: true,
+    fileId,
+    version: mem?.version || 1,
+    sha256: mem?.sha256 || null,
+    lastSavedAt: mem?.lastSavedAt || null,
+    lastError: mem?.lastError || null,
+    status: mem?.status || 'saved'
+  });
+});
+
+app.post("/api/onlyoffice/forcesave/:fileId", async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const fileId = String(req.params.fileId || '').trim();
+  const bodyKey = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
+  const { onlyofficeUrl, onlyofficeInternalUrl, jwtSecret } = getOnlyOfficeEnv(req);
+
+  if (!fileId) return res.status(400).json({ ok: false, error: 'fileId requerido' });
+  if (!jwtSecret || (!onlyofficeInternalUrl && !onlyofficeUrl)) {
+    return res.status(503).json({ ok: false, error: 'ONLYOFFICE no configurado en el servidor.' });
+  }
+
+  const targetKey = bodyKey || onlyOfficeStatusMap.get(fileId)?.lastKey || '';
+  if (!targetKey) {
+    return res.json({ ok: true, error: 0, message: 'Sin sesión de edición activa' });
+  }
+
+  const prevState = onlyOfficeStatusMap.get(fileId);
+  onlyOfficeStatusMap.set(fileId, {
+    status: 'saving',
+    lastSavedAt: prevState?.lastSavedAt || null,
+    lastError: null,
+    lastKey: targetKey,
+    version: prevState?.version || 1,
+    sha256: prevState?.sha256 || null
+  });
+
+  const baseCandidates = Array.from(new Set([onlyofficeInternalUrl, onlyofficeUrl].filter(Boolean)));
+  const cmdPayload = { c: 'forcesave', key: targetKey };
+  const cmdToken = jwt.sign(cmdPayload, jwtSecret, { algorithm: 'HS256', expiresIn: '2m' });
+
+  let lastErr: string = '';
+  for (const base of baseCandidates) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 12000);
+    try {
+      const resp = await fetch(`${base}/coauthoring/CommandService.ashx`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${cmdToken}`
+        },
+        body: JSON.stringify({ ...cmdPayload, token: cmdToken }),
+        signal: controller.signal
+      });
+      const json: any = await resp.json().catch(() => ({}));
+      if (resp.ok && (json.error === 0 || json.error === 4)) {
+        // error=0: forcesave enviado (llegará al callback); error=4: sin cambios pendientes
+        if (json.error === 4) {
+          onlyOfficeStatusMap.set(fileId, {
+            status: 'saved',
+            lastSavedAt: prevState?.lastSavedAt || new Date().toISOString(),
+            lastError: null,
+            lastKey: targetKey,
+            version: prevState?.version || 1,
+            sha256: prevState?.sha256 || null
+          });
+        }
+        return res.json({ ok: true, commandError: json.error, noChanges: json.error === 4 });
+      }
+      lastErr = `CommandService devolvió error ${json?.error ?? resp.status}`;
+    } catch (err: any) {
+      lastErr = err?.message || 'Error conectando con ONLYOFFICE CommandService';
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  onlyOfficeStatusMap.set(fileId, {
+    status: 'error',
+    lastSavedAt: prevState?.lastSavedAt || null,
+    lastError: lastErr || 'Error solicitando guardado a ONLYOFFICE',
+    lastKey: targetKey,
+    version: prevState?.version || 1,
+    sha256: prevState?.sha256 || null
+  });
+  return res.status(502).json({ ok: false, error: lastErr || 'No se pudo ejecutar forcesave' });
 });
 
 app.get("/api/onlyoffice/file/:fileId", async (req, res) => {
@@ -8209,18 +9043,23 @@ app.get("/api/onlyoffice/file/:fileId", async (req, res) => {
 
   const resolved = await resolveStoredDocumentBinary(fileId);
   if (!resolved.ok || !resolved.buffer) {
-    return res.status(resolved.status || 404).json({ ok: false, error: 'Archivo no encontrado en PostgreSQL.' });
+    return res.status(resolved.status || 404).json({ ok: false, error: 'Archivo no encontrado en la base de datos: requiere volver a subirse' });
   }
 
   const extLower = String(resolved.ext || 'xlsx').toLowerCase();
   const mimeType = getOnlyOfficeMimeByExt(extLower, resolved.rawMime);
   const safeFileName = String(resolved.fileName || `${fileId}.${extLower || 'xlsx'}`).replace(/["\r\n]/g, '_');
 
+  // Solo en memoria y únicamente para la entrega a ONLYOFFICE: abrir siempre en la primera hoja (.xlsx / .xlsm)
+  const outputBuffer = (extLower === 'xlsx' || extLower === 'xlsm')
+    ? await ensureXlsxOpensFirstSheetInMemory(resolved.buffer)
+    : resolved.buffer;
+
   res.setHeader('Content-Type', mimeType);
   res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(safeFileName)}"`);
-  res.setHeader('Content-Length', String(resolved.buffer.length));
+  res.setHeader('Content-Length', String(outputBuffer.length));
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  return res.end(resolved.buffer);
+  return res.end(outputBuffer);
 });
 
 app.post("/api/onlyoffice/callback/:fileId", async (req, res) => {
@@ -8254,6 +9093,26 @@ app.post("/api/onlyoffice/callback/:fileId", async (req, res) => {
   }
 
   const status = Number(verifiedBody.status ?? req.body?.status ?? 0);
+  const incomingKey = String(verifiedBody.key || req.body?.key || '').trim();
+
+  // status 7 = error al ejecutar forcesave
+  if (status === 7) {
+    const errMsg = 'ONLYOFFICE reportó un error al forzar el guardado (status 7).';
+    const prev = onlyOfficeStatusMap.get(fileId);
+    onlyOfficeStatusMap.set(fileId, {
+      status: 'error',
+      lastSavedAt: prev?.lastSavedAt || null,
+      lastError: errMsg,
+      lastKey: incomingKey || prev?.lastKey || null,
+      version: prev?.version || 1,
+      sha256: prev?.sha256 || null
+    });
+    if (pgPool) {
+      pgPool.query(`UPDATE uploaded_documents SET last_save_error = $2 WHERE id = $1 OR stored_file_id = $1`, [fileId, errMsg]).catch(() => {});
+    }
+    return res.json({ error: 0 });
+  }
+
   if (status !== 2 && status !== 6) {
     return res.json({ error: 0 });
   }
@@ -8272,6 +9131,10 @@ app.post("/api/onlyoffice/callback/:fileId", async (req, res) => {
 
   try {
     const updatedBuffer = await fetchOnlyOfficeUpdatedBuffer(candidates);
+    if (!updatedBuffer || updatedBuffer.length <= 0) {
+      throw new Error('Archivo vacío (0 bytes) devuelto por ONLYOFFICE');
+    }
+
     const existingCheck = await resolveStoredDocumentBinary(fileId);
     const existingExt = String(existingCheck.ext || 'xlsx').toLowerCase();
     const mimeType = getOnlyOfficeMimeByExt(existingExt, existingCheck.rawMime);
@@ -8312,10 +9175,14 @@ app.post("/api/onlyoffice/callback/:fileId", async (req, res) => {
         updatedBuffer,
         fileName,
         mimeType,
-        client || undefined
+        client || undefined,
+        { entityType: 'onlyoffice_save', entityId: docId || fileId }
       );
 
       let updatedDoc: any = null;
+      const savedAtIso = savedBin.updated_at || new Date().toISOString();
+      const nextVersion = Math.max(currentDbVersion + 1, Number(savedBin.version || 1), 1);
+
       if (docId) {
         const isSpreadsheet = ['xlsx', 'xlsm', 'xls', 'xlsb', 'ods', 'csv'].includes(existingExt);
         if (isSpreadsheet) {
@@ -8324,10 +9191,10 @@ app.post("/api/onlyoffice/callback/:fileId", async (req, res) => {
             updatedBuffer,
             `master_${fileName}`,
             mimeType,
-            client || undefined
+            client || undefined,
+            { entityType: 'onlyoffice_master', entityId: docId }
           );
         }
-        const nextVersion = Math.max(currentDbVersion + 1, Number(savedBin.version || 1), 1);
         updatedDoc = {
           ...(existingDoc || { id: docId }),
           id: docId,
@@ -8339,7 +9206,8 @@ app.post("/api/onlyoffice/callback/:fileId", async (req, res) => {
           sheetsModifiedAfterRaw: false,
           sha256: savedBin.checksum,
           version: nextVersion,
-          updatedAt: savedBin.updated_at || new Date().toISOString()
+          updatedAt: savedAtIso,
+          lastSavedAt: savedAtIso
         };
         delete updatedDoc.rawBase64;
         delete updatedDoc.masterRawBase64;
@@ -8352,6 +9220,8 @@ app.post("/api/onlyoffice/callback/:fileId", async (req, res) => {
                  original_xlsx_buffer = $4,
                  sha256 = $5,
                  version = $6,
+                 last_saved_at = CURRENT_TIMESTAMP,
+                 last_save_error = NULL,
                  updated_at = CURRENT_TIMESTAMP
              WHERE id = $1`,
             [docId, JSON.stringify(updatedDoc), targetSfId, isSpreadsheet ? updatedBuffer : null, savedBin.checksum, nextVersion]
@@ -8363,6 +9233,18 @@ app.post("/api/onlyoffice/callback/:fileId", async (req, res) => {
       }
 
       if (client) await client.query('COMMIT');
+
+      const statusPayload = {
+        status: 'saved' as const,
+        lastSavedAt: savedAtIso,
+        lastError: null,
+        lastKey: incomingKey || null,
+        version: nextVersion,
+        sha256: savedBin.checksum
+      };
+      onlyOfficeStatusMap.set(fileId, statusPayload);
+      if (docId && docId !== fileId) onlyOfficeStatusMap.set(docId, statusPayload);
+
       clearFilePreviewCaches(fileId);
       if (docId && docId !== fileId) clearFilePreviewCaches(docId);
       if (targetSfId) clearFilePreviewCaches(targetSfId);
@@ -8371,7 +9253,7 @@ app.post("/api/onlyoffice/callback/:fileId", async (req, res) => {
       if (updatedDoc) {
         broadcastSse({ type: 'uploaded_document_updated', document: updatedDoc, clientId: 'onlyoffice', time: Date.now() });
       }
-      console.log(`[ONLYOFFICE] Guardado exitoso (${savedBin.byte_size} bytes) en PostgreSQL para ${fileId} (status=${status}).`);
+      console.log(`[ONLYOFFICE] Guardado exitoso v${nextVersion} (${savedBin.byte_size} bytes) en PostgreSQL para ${fileId} (status=${status}).`);
     } catch (err) {
       if (client) {
         try { await client.query('ROLLBACK'); } catch {}
@@ -8383,8 +9265,21 @@ app.post("/api/onlyoffice/callback/:fileId", async (req, res) => {
 
     return res.json({ error: 0 });
   } catch (err: any) {
-    console.error(`[ONLYOFFICE] Error al guardar callback de ${fileId}:`, err?.message || err);
-    return res.json({ error: 1, message: 'No se pudo persistir el archivo actualizado en PostgreSQL' });
+    const errMsg = String(err?.message || 'No se pudo persistir el archivo actualizado en PostgreSQL').slice(0, 240);
+    const prev = onlyOfficeStatusMap.get(fileId);
+    onlyOfficeStatusMap.set(fileId, {
+      status: 'error',
+      lastSavedAt: prev?.lastSavedAt || null,
+      lastError: errMsg,
+      lastKey: incomingKey || prev?.lastKey || null,
+      version: prev?.version || 1,
+      sha256: prev?.sha256 || null
+    });
+    if (pgPool) {
+      pgPool.query(`UPDATE uploaded_documents SET last_save_error = $2 WHERE id = $1 OR stored_file_id = $1`, [fileId, errMsg]).catch(() => {});
+    }
+    console.error(`[ONLYOFFICE] Error al guardar callback de ${fileId}:`, errMsg);
+    return res.json({ error: 1, message: errMsg });
   }
 });
 
@@ -12501,10 +13396,90 @@ app.use((req, res, next) => {
   next();
 });
 
+async function migrateLegacyDiskFilesToBlobs() {
+  if (!pgPool) return;
+  try {
+    // 1. Backfill document_blobs desde stored_files existentes que aún no estén en document_blobs
+    await pgPool.query(`
+      INSERT INTO document_blobs (file_id, file_data, mime_type, size_bytes, sha256, original_filename, version, updated_at)
+      SELECT sf.id,
+             sf.file_data,
+             COALESCE(NULLIF(sf.mime_type, ''), 'application/octet-stream'),
+             COALESCE(NULLIF(sf.file_size, 0), octet_length(sf.file_data)),
+             COALESCE(NULLIF(sf.checksum, ''), encode(sha256(sf.file_data), 'hex')),
+             COALESCE(NULLIF(sf.original_name, ''), sf.id),
+             COALESCE(sf.version, 1),
+             COALESCE(sf.updated_at, CURRENT_TIMESTAMP)
+      FROM stored_files sf
+      LEFT JOIN document_blobs db ON db.file_id = sf.id
+      WHERE db.file_id IS NULL AND sf.file_data IS NOT NULL AND octet_length(sf.file_data) > 0
+      ON CONFLICT (file_id) DO NOTHING
+    `).catch(() => {});
+
+    // 2. Migrar cualquier referencia legacy en disco (/uploads/...) que falte en document_blobs sin borrar nada
+    const refsQ = await pgPool.query(`
+      SELECT u.id, u.stored_file_id, u.data->>'name' AS doc_name, u.data->>'mimeType' AS mime_type,
+             u.data->>'type' AS doc_type, u.data->>'originalExtension' AS orig_ext,
+             u.data->>'localPath' AS legacy_local_path, u.data->>'filePath' AS legacy_file_path,
+             u.data->>'diskPath' AS legacy_disk_path, u.data->>'url' AS legacy_url
+      FROM uploaded_documents u
+      LEFT JOIN document_blobs db ON (db.file_id = u.id OR db.file_id = u.stored_file_id)
+      WHERE db.file_id IS NULL
+      LIMIT 200
+    `).catch(() => ({ rows: [] as any[] }));
+
+    let migratedCount = 0;
+    const allowedUploadsRoot = path.resolve(process.cwd(), 'uploads');
+    for (const row of refsQ.rows || []) {
+      const candidates = [
+        row.legacy_local_path,
+        row.legacy_file_path,
+        row.legacy_disk_path,
+        typeof row.legacy_url === 'string' && row.legacy_url.startsWith('/uploads/') ? `.${row.legacy_url}` : null
+      ].filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+
+      for (const cand of candidates) {
+        try {
+          const resolvedCand = path.resolve(process.cwd(), cand.trim());
+          if (!resolvedCand.startsWith(allowedUploadsRoot + path.sep)) continue;
+          if (!fs.existsSync(resolvedCand) || !fs.statSync(resolvedCand).isFile()) continue;
+          const diskBuf = fs.readFileSync(resolvedCand);
+          if (!diskBuf || diskBuf.length <= 0) continue;
+          const { fileName, rawMime } = resolveFileMetaServer(
+            row.doc_name || path.basename(resolvedCand),
+            row.mime_type,
+            row.orig_ext,
+            row.doc_type
+          );
+          const sfId = row.stored_file_id || `sf-${row.id}`;
+          await upsertStoredFileBinaryServer(sfId, diskBuf, fileName, rawMime, undefined, {
+            entityType: 'disk_migration',
+            entityId: row.id
+          });
+          await pgPool.query(
+            `UPDATE uploaded_documents SET stored_file_id = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+            [row.id, sfId]
+          ).catch(() => {});
+          migratedCount++;
+          break;
+        } catch {}
+      }
+    }
+    if (migratedCount > 0) {
+      console.log(`[PostgreSQL] Migración automática completada: ${migratedCount} archivo(s) legacy copiados a document_blobs.`);
+    }
+  } catch (err: any) {
+    console.warn('[PostgreSQL] Notice in migrateLegacyDiskFilesToBlobs:', err?.message || err);
+  }
+}
+
 async function startServer() {
   dbInitPromise = (async () => {
     try {
       await initPostgresSchema();
+      initWebPush();
+      startPushRetryWorker();
+      void migrateLegacyDiskFilesToBlobs();
       if (!pgPool && !fs.existsSync(DATA_FILE)) {
         memoryCache = await buildInitialSeedData();
       }
@@ -12523,7 +13498,11 @@ async function startServer() {
       try {
         const { createServer: createViteServer } = await import("vite");
         const vite = await createViteServer({
-          server: { middlewareMode: true },
+          server: {
+            middlewareMode: true,
+            allowedHosts: true,
+            ...(process.env.DISABLE_HMR === 'true' ? { hmr: false } : {}),
+          },
           appType: "spa",
         });
         viteInstance = vite;
