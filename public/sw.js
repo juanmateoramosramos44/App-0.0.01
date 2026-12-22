@@ -1,7 +1,7 @@
 // public/sw.js
 // Service Worker para instalación PWA en Teléfono y Computador, soporte Offline y Notificaciones Push
 
-const CACHE_NAME = 'wake-maintenance-pwa-v12';
+const CACHE_NAME = 'wake-maintenance-pwa-v13';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -288,19 +288,26 @@ function writeIdbPendingRounds(list) {
 function openOfflineRoundsDbSw() {
   return new Promise((resolve) => {
     try {
-      const req = indexedDB.open('ManteProRoundsOfflineDB', 1);
+      const req = indexedDB.open('ManteProRoundsOfflineDB', 2);
       req.onupgradeneeded = (e) => {
         try {
           const db = e.target.result;
+          const tx = e.target.transaction;
           if (!db.objectStoreNames.contains('round_drafts')) {
             const drafts = db.createObjectStore('round_drafts', { keyPath: 'id' });
             drafts.createIndex('sync_status', 'sync_status', { unique: false });
             drafts.createIndex('updated_at', 'updated_at', { unique: false });
           }
+          let photos;
           if (!db.objectStoreNames.contains('pending_photos')) {
-            const photos = db.createObjectStore('pending_photos', { keyPath: 'client_photo_id' });
+            photos = db.createObjectStore('pending_photos', { keyPath: 'client_photo_id' });
             photos.createIndex('round_id', 'round_id', { unique: false });
             photos.createIndex('sync_status', 'sync_status', { unique: false });
+          } else if (tx) {
+            photos = tx.objectStore('pending_photos');
+          }
+          if (photos && !photos.indexNames.contains('round_point')) {
+            photos.createIndex('round_point', ['round_id', 'point_id'], { unique: false });
           }
         } catch (err) {}
       };

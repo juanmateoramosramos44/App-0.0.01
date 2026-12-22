@@ -210,10 +210,28 @@ export function sortExplorerEntries(
 
   cloned.sort((a, b) => {
     if (sortBy === 'native') {
+      // Respetar sortOrder persistente en PostgreSQL (carga múltiple ordenada: 1, 2, ... 10, 11)
+      const orderA = a.kind === 'file' && typeof a.doc.sortOrder === 'number' && Number.isFinite(a.doc.sortOrder)
+        ? a.doc.sortOrder
+        : null;
+      const orderB = b.kind === 'file' && typeof b.doc.sortOrder === 'number' && Number.isFinite(b.doc.sortOrder)
+        ? b.doc.sortOrder
+        : null;
+      if (orderA !== null && orderB !== null && orderA !== orderB) {
+        return (orderA - orderB) * dirMultiplier;
+      }
+      if (orderA !== null && orderB === null && a.kind === 'file' && b.kind === 'file') {
+        return -1 * dirMultiplier;
+      }
+      if (orderA === null && orderB !== null && a.kind === 'file' && b.kind === 'file') {
+        return 1 * dirMultiplier;
+      }
       // Orden de inserción nativo: más antiguos primero, cualquier carpeta nueva o archivo subido aparece al final
       const tsA = a.createdAt || 0;
       const tsB = b.createdAt || 0;
       if (tsA !== tsB) return (tsA - tsB) * dirMultiplier;
+      const nameCmp = collator.compare(a.name, b.name);
+      if (nameCmp !== 0) return nameCmp * dirMultiplier;
       return (a.originalIndex - b.originalIndex) * dirMultiplier;
     }
 

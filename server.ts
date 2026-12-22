@@ -124,9 +124,9 @@ app.use(compression({
 }));
 const uploadMemory = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 25 * 1024 * 1024 }
+  limits: { fileSize: 50 * 1024 * 1024 }
 });
-const MAX_DOCUMENT_UPLOAD_BYTES = 50 * 1024 * 1024;
+const MAX_DOCUMENT_UPLOAD_BYTES = 150 * 1024 * 1024;
 const uploadDocumentMemory = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: MAX_DOCUMENT_UPLOAD_BYTES, files: 1 }
@@ -134,8 +134,8 @@ const uploadDocumentMemory = multer({
 
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
-app.use('/api/files', express.raw({ type: 'application/octet-stream', limit: '50mb' }));
-app.use('/api/uploaded-documents', express.raw({ type: 'application/octet-stream', limit: '50mb' }));
+app.use('/api/files', express.raw({ type: 'application/octet-stream', limit: '150mb' }));
+app.use('/api/uploaded-documents', express.raw({ type: 'application/octet-stream', limit: '150mb' }));
 
 // Enterprise Security Headers Middleware (Zero-Trust Hardening)
 app.use((req, res, next) => {
@@ -538,8 +538,14 @@ async function initPostgresSchema() {
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS original_xlsx_buffer BYTEA;
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS sha256 TEXT;
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1;
+          ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS sort_order INTEGER;
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS last_saved_at TIMESTAMPTZ;
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS last_save_error TEXT;
+          CREATE TABLE IF NOT EXISTS app_settings (
+            key VARCHAR(255) PRIMARY KEY,
+            value JSONB NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+          );
           ALTER TABLE round_photos ADD COLUMN IF NOT EXISTS stored_file_id VARCHAR(255);
           ALTER TABLE round_photos ADD COLUMN IF NOT EXISTS client_photo_id VARCHAR(128);
           ALTER TABLE stored_files ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
@@ -581,7 +587,9 @@ async function initPostgresSchema() {
           CREATE INDEX IF NOT EXISTS idx_uploaded_docs_updated ON uploaded_documents(updated_at DESC);
           CREATE INDEX IF NOT EXISTS idx_uploaded_docs_stored_file_id ON uploaded_documents(stored_file_id);
           CREATE INDEX IF NOT EXISTS idx_uploaded_docs_folder_id ON uploaded_documents((data->>'folderId'));
+          CREATE INDEX IF NOT EXISTS idx_uploaded_docs_folder_sort ON uploaded_documents((data->>'folderId'), sort_order ASC NULLS LAST, updated_at ASC);
           CREATE INDEX IF NOT EXISTS idx_uploaded_docs_name_lower ON uploaded_documents(LOWER(COALESCE(data->>'name', '')));
+          CREATE INDEX IF NOT EXISTS idx_round_photos_client_photo_id ON round_photos(round_id, client_photo_id);
           CREATE INDEX IF NOT EXISTS idx_doc_folders_parent_id ON document_folders(parent_folder_id);
           CREATE INDEX IF NOT EXISTS idx_doc_folders_name_lower ON document_folders(LOWER(COALESCE(data->>'name', '')));
           CREATE INDEX IF NOT EXISTS idx_document_blobs_updated_at ON document_blobs(updated_at DESC);
@@ -1687,6 +1695,7 @@ const PG_UPLOADED_DOCS_LITE_SQL = `
   SELECT
     u.id,
     u.stored_file_id,
+    u.sort_order,
     COALESCE(u.sha256, sf.checksum, u.data->>'sha256') AS sha256,
     COALESCE(u.version, sf.version, 1) AS version,
     (u.data - 'rawBase64' - 'masterRawBase64' - 'sheets') AS meta,
@@ -1717,7 +1726,7 @@ const PG_UPLOADED_DOCS_LITE_SQL = `
     END AS lite_sheets
   FROM uploaded_documents u
   LEFT JOIN stored_files sf ON sf.id = u.stored_file_id
-  ORDER BY COALESCE(NULLIF(u.data->>'uploadDate', ''), u.updated_at::text) ASC, u.updated_at ASC
+  ORDER BY u.sort_order ASC NULLS LAST, COALESCE(NULLIF(u.data->>'uploadDate', ''), u.updated_at::text) ASC, u.updated_at ASC
 `;
 
 function mapPgLiteDocRow(r: any) {
@@ -1725,11 +1734,15 @@ function mapPgLiteDocRow(r: any) {
   const storedFileId = r.stored_file_id || r.meta.storedFileId || undefined;
   const sha256 = r.sha256 || r.meta.sha256 || undefined;
   const version = Number(r.version || r.meta.version || 1);
+  const rawSort = r.sort_order !== null && r.sort_order !== undefined
+    ? Number(r.sort_order)
+    : (r.meta.sortOrder !== null && r.meta.sortOrder !== undefined ? Number(r.meta.sortOrder) : undefined);
   return {
     ...r.meta,
     id: r.meta.id || r.id,
     ...(storedFileId ? { storedFileId } : {}),
     ...(sha256 ? { sha256 } : {}),
+    ...(rawSort !== undefined && Number.isFinite(rawSort) ? { sortOrder: rawSort } : {}),
     version: Number.isFinite(version) && version > 0 ? version : 1,
     sheets: Array.isArray(r.lite_sheets) ? r.lite_sheets : [],
     hasRawBinary: Boolean(r.has_raw),
@@ -3458,42 +3471,123 @@ let isWebPushConfigured = false;
 let webPushWarningLogged = false;
 let vapidPublicKeyRuntime = '';
 
+let webPushInitPromise: Promise<boolean> | null = null;
+
+async function ensureWebPushInitialized(): Promise<boolean> {
+  if (isWebPushConfigured) return true;
+  if (webPushInitPromise) return webPushInitPromise;
+
+  webPushInitPromise = (async () => {
+    const defaultSubject = String(process.env.VAPID_SUBJECT || 'mailto:soporte@mantenimientohotelero.app').trim();
+    let pubKey = String(process.env.VAPID_PUBLIC_KEY || '').trim();
+    let privKey = String(process.env.VAPID_PRIVATE_KEY || '').trim();
+    let subject = defaultSubject;
+
+    if ((!pubKey || !privKey) && pgPool) {
+      try {
+        await pgPool.query(`
+          CREATE TABLE IF NOT EXISTS app_settings (
+            key VARCHAR(255) PRIMARY KEY,
+            value JSONB NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+          )
+        `);
+        const existingQ = await pgPool.query(
+          `SELECT value FROM app_settings WHERE key = 'vapid_keys' LIMIT 1`
+        );
+        const existingVal = existingQ.rows?.[0]?.value;
+        if (existingVal && typeof existingVal.publicKey === 'string' && typeof existingVal.privateKey === 'string' && existingVal.publicKey && existingVal.privateKey) {
+          pubKey = existingVal.publicKey.trim();
+          privKey = existingVal.privateKey.trim();
+          if (typeof existingVal.subject === 'string' && existingVal.subject.trim()) {
+            subject = existingVal.subject.trim();
+          }
+        } else {
+          const generated = webpush.generateVAPIDKeys();
+          const payload = {
+            publicKey: generated.publicKey,
+            privateKey: generated.privateKey,
+            subject: defaultSubject,
+            createdAt: new Date().toISOString()
+          };
+          await pgPool.query(
+            `INSERT INTO app_settings (key, value, updated_at)
+             VALUES ('vapid_keys', $1::jsonb, CURRENT_TIMESTAMP)
+             ON CONFLICT (key) DO NOTHING`,
+            [JSON.stringify(payload)]
+          );
+          const rereadQ = await pgPool.query(
+            `SELECT value FROM app_settings WHERE key = 'vapid_keys' LIMIT 1`
+          );
+          const stored = rereadQ.rows?.[0]?.value || payload;
+          pubKey = String(stored.publicKey || '').trim();
+          privKey = String(stored.privateKey || '').trim();
+          subject = String(stored.subject || defaultSubject).trim();
+          console.log('[WebPush] Claves VAPID generadas una sola vez y persistidas en PostgreSQL (app_settings).');
+        }
+      } catch (dbErr: any) {
+        console.warn('[WebPush] No se pudo cargar/persistir claves VAPID en app_settings:', dbErr?.message || dbErr);
+      }
+    }
+
+    if (!pubKey || !privKey) {
+      if (!webPushWarningLogged) {
+        webPushWarningLogged = true;
+        console.warn('[WebPush] VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY no están definidas y PostgreSQL no está disponible aún.');
+      }
+      return false;
+    }
+
+    try {
+      webpush.setVapidDetails(subject, pubKey, privKey);
+      vapidPublicKeyRuntime = pubKey;
+      isWebPushConfigured = true;
+      return true;
+    } catch (err) {
+      console.warn('[WebPush] Error configurando claves VAPID:', (err as any)?.message || err);
+      return false;
+    }
+  })().finally(() => {
+    webPushInitPromise = null;
+  });
+
+  return webPushInitPromise;
+}
+
 function initWebPush() {
   if (isWebPushConfigured) return true;
   const pubKey = String(process.env.VAPID_PUBLIC_KEY || '').trim();
   const privKey = String(process.env.VAPID_PRIVATE_KEY || '').trim();
   const subject = String(process.env.VAPID_SUBJECT || 'mailto:soporte@mantenimientohotelero.app').trim();
 
-  if (!pubKey || !privKey) {
-    if (!webPushWarningLogged) {
-      webPushWarningLogged = true;
-      console.warn('[WebPush] VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY no están definidas. Las notificaciones internas siguen funcionando; configura ambas en Coolify para habilitar Web Push.');
+  if (pubKey && privKey) {
+    try {
+      webpush.setVapidDetails(subject, pubKey, privKey);
+      vapidPublicKeyRuntime = pubKey;
+      isWebPushConfigured = true;
+      return true;
+    } catch (err) {
+      console.warn('[WebPush] Error configurando claves VAPID:', (err as any)?.message || err);
+      return false;
     }
-    return false;
   }
-  try {
-    webpush.setVapidDetails(subject, pubKey, privKey);
-    vapidPublicKeyRuntime = pubKey;
-    isWebPushConfigured = true;
-    return true;
-  } catch (err) {
-    console.warn('[WebPush] Error configurando claves VAPID:', (err as any)?.message || err);
-    return false;
-  }
+
+  void ensureWebPushInitialized();
+  return isWebPushConfigured;
 }
 
-app.get("/api/push/vapid-public-key", (req, res) => {
+app.get("/api/push/vapid-public-key", async (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  const configured = initWebPush();
+  const configured = await ensureWebPushInitialized();
   res.json({
     configured,
     publicKey: configured ? vapidPublicKeyRuntime : ''
   });
 });
 
-app.get("/api/push/public-key", (req, res) => {
+app.get("/api/push/public-key", async (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  const configured = initWebPush();
+  const configured = await ensureWebPushInitialized();
   res.json({
     configured,
     publicKey: configured ? vapidPublicKeyRuntime : ''
@@ -3589,7 +3683,8 @@ let pushRetryTimer: ReturnType<typeof setInterval> | null = null;
 let pushRetryInFlight = false;
 
 async function processPushDeliveryQueueOnce(): Promise<void> {
-  if (!pgPool || !isWebPushConfigured || pushRetryInFlight) return;
+  if (!pgPool || pushRetryInFlight) return;
+  if (!(await ensureWebPushInitialized())) return;
   pushRetryInFlight = true;
   try {
     const dueQ = await pgPool.query(
@@ -3758,7 +3853,7 @@ async function enqueueAndSendPushForUserServer(params: {
     }
   }
 
-  if (!initWebPush()) {
+  if (!(await ensureWebPushInitialized())) {
     return { queued: true, sent: false };
   }
 
@@ -3934,7 +4029,7 @@ async function dispatchPushNotificationServer(params: {
   excludeEndpoint?: string;
   timestamp?: number;
 }) {
-  initWebPush();
+  await ensureWebPushInitialized();
   const {
     category,
     targetUserId,
@@ -4151,7 +4246,7 @@ async function dispatchPushNotificationServer(params: {
 }
 
 app.post("/api/push/subscribe", async (req, res) => {
-  initWebPush();
+  await ensureWebPushInitialized();
   const { subscription, user, userAgent, deviceLabel } = req.body || {};
   if (!subscription || !subscription.endpoint || typeof subscription.endpoint !== 'string') {
     return res.status(400).json({ error: "Missing push subscription endpoint" });
@@ -4295,7 +4390,7 @@ app.post("/api/push/check-subscription", async (req, res) => {
   }
   res.json({
     subscribed: isSubscribed,
-    configured: initWebPush(),
+    configured: await ensureWebPushInitialized(),
     totalSubscribers
   });
 });
@@ -5056,7 +5151,7 @@ app.post("/api/push/send", async (req, res) => {
 });
 
 app.post("/api/push/test", async (req, res) => {
-  const configured = initWebPush();
+  const configured = await ensureWebPushInitialized();
   const actor = await resolveRequestActorServer(req);
   const bodyUserId = req.body?.user?.id ? String(req.body.user.id).trim() : '';
   const targetUser = actor || (bodyUserId ? await resolveAuthoritativeUserServer(bodyUserId) : null);
@@ -7845,8 +7940,18 @@ app.get("/api/uploaded-documents", async (req, res) => {
         const liteDocs = (qLite.rows || []).map(mapPgLiteDocRow).filter(Boolean);
         return res.json(liteDocs);
       }
-      const q = await pgPool.query(`SELECT id, (data - 'rawBase64' - 'masterRawBase64') AS data FROM uploaded_documents ORDER BY COALESCE(NULLIF(data->>'uploadDate',''), updated_at::text) ASC, updated_at ASC`);
-      const pgDocs = (q.rows || []).map((r: any) => (r && r.data && typeof r.data === 'object') ? { ...r.data, id: r.data.id || r.id } : null).filter(Boolean);
+      const q = await pgPool.query(`SELECT id, sort_order, (data - 'rawBase64' - 'masterRawBase64') AS data FROM uploaded_documents ORDER BY sort_order ASC NULLS LAST, COALESCE(NULLIF(data->>'uploadDate',''), updated_at::text) ASC, updated_at ASC`);
+      const pgDocs = (q.rows || []).map((r: any) => {
+        if (!r || !r.data || typeof r.data !== 'object') return null;
+        const rawSort = r.sort_order !== null && r.sort_order !== undefined
+          ? Number(r.sort_order)
+          : (r.data.sortOrder !== null && r.data.sortOrder !== undefined ? Number(r.data.sortOrder) : undefined);
+        return {
+          ...r.data,
+          id: r.data.id || r.id,
+          ...(rawSort !== undefined && Number.isFinite(rawSort) ? { sortOrder: rawSort } : {})
+        };
+      }).filter(Boolean);
       store.uploadedDocuments = pgDocs;
       return res.json(pgDocs);
     } catch (e) {
@@ -10184,13 +10289,18 @@ const handleUpsertUploadedDocument = async (req: express.Request, res: express.R
 
   if (isPartialPatchWithoutBinary && pgPool) {
     const patchPayload = { ...cleanItem, id: docId, updatedAt: nextUpdatedAt };
+    const patchSortOrder = Number.isFinite(Number(cleanItem.sortOrder ?? cleanItem.sort_order))
+      ? Math.trunc(Number(cleanItem.sortOrder ?? cleanItem.sort_order))
+      : null;
     try {
       const patchRes = await pgPool.query(
         `UPDATE uploaded_documents
-         SET data = data || $2::jsonb, updated_at = CURRENT_TIMESTAMP
+         SET data = data || $2::jsonb,
+             sort_order = COALESCE($3, sort_order),
+             updated_at = CURRENT_TIMESTAMP
          WHERE id = $1
-         RETURNING id, stored_file_id, updated_at`,
-        [docId, JSON.stringify(patchPayload)]
+         RETURNING id, stored_file_id, sort_order, updated_at`,
+        [docId, JSON.stringify(patchPayload), patchSortOrder]
       );
       if (patchRes.rowCount && patchRes.rowCount > 0) {
         persistedStoredFileId = patchRes.rows[0]?.stored_file_id || persistedStoredFileId;
@@ -10288,18 +10398,27 @@ const handleUpsertUploadedDocument = async (req: express.Request, res: express.R
         }
         const shaVal = savedDoc.sha256 || null;
         const verVal = Number(savedDoc.version || 1);
+        const sortOrderRaw = savedDoc.sortOrder ?? savedDoc.sort_order;
+        const sortOrderVal = sortOrderRaw !== undefined && sortOrderRaw !== null && Number.isFinite(Number(sortOrderRaw))
+          ? Math.trunc(Number(sortOrderRaw))
+          : null;
+        if (sortOrderVal !== null) {
+          dbJsonDoc.sortOrder = sortOrderVal;
+          savedDoc.sortOrder = sortOrderVal;
+        }
         const docUpsertQ = await client.query(
-          `INSERT INTO uploaded_documents (id, data, stored_file_id, original_xlsx_buffer, sha256, version, updated_at)
-           VALUES ($1, $2::jsonb, $3, $4, $5, $6, CURRENT_TIMESTAMP)
+          `INSERT INTO uploaded_documents (id, data, stored_file_id, original_xlsx_buffer, sha256, version, sort_order, updated_at)
+           VALUES ($1, $2::jsonb, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
            ON CONFLICT (id) DO UPDATE SET
              data = EXCLUDED.data,
              stored_file_id = COALESCE(EXCLUDED.stored_file_id, uploaded_documents.stored_file_id),
              original_xlsx_buffer = COALESCE(EXCLUDED.original_xlsx_buffer, uploaded_documents.original_xlsx_buffer),
              sha256 = COALESCE(EXCLUDED.sha256, uploaded_documents.sha256),
              version = COALESCE(uploaded_documents.version, 1),
+             sort_order = COALESCE(EXCLUDED.sort_order, uploaded_documents.sort_order),
              updated_at = CURRENT_TIMESTAMP
-           RETURNING updated_at, sha256, version`,
-          [docId, JSON.stringify(dbJsonDoc), persistedStoredFileId, masterBufferForPg, shaVal, verVal]
+           RETURNING updated_at, sha256, version, sort_order`,
+          [docId, JSON.stringify(dbJsonDoc), persistedStoredFileId, masterBufferForPg, shaVal, verVal, sortOrderVal]
         );
         if (docUpsertQ.rows?.[0]?.updated_at) {
           verifiedUpdatedAt = new Date(docUpsertQ.rows[0].updated_at).toISOString();
@@ -13894,7 +14013,7 @@ async function startServer() {
   dbInitPromise = (async () => {
     try {
       await initPostgresSchema();
-      initWebPush();
+      await ensureWebPushInitialized();
       startPushRetryWorker();
       void migrateLegacyDiskFilesToBlobs();
       if (!pgPool && !fs.existsSync(DATA_FILE)) {
@@ -14038,9 +14157,10 @@ async function startServer() {
     console.log(`Server running on http://localhost:${PORT}`);
     console.log('[Server] System operational and synchronized with PostgreSQL/Storage.');
   });
-  httpServer.setTimeout(120000);
+  httpServer.setTimeout(300000);
+  httpServer.requestTimeout = 300000;
   httpServer.keepAliveTimeout = 65000;
-  httpServer.headersTimeout = 70000;
+  httpServer.headersTimeout = 310000;
 }
 
 startServer();

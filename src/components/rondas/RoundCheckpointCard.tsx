@@ -25,6 +25,7 @@ import {
   isCheckpointMissingPhoto
 } from '../../utils/roundButtonUtils';
 import { mergePhotosWithClientIds } from '../../utils/imageCompression';
+import { isIdbPhotoRef } from '../../utils/roundsOfflineDb';
 import { useResolvedRoundPhotoUrl, resolveLocalFallbackBlobUrl } from '../../utils/useResolvedRoundPhotoUrl';
 
 const getStablePhotoKey = (url: string, prefix: string): string => {
@@ -459,16 +460,26 @@ export const RoundCheckpointCard: React.FC<RoundCheckpointCardProps> = React.mem
                     <ImageIcon className="w-3.5 h-3.5 text-emerald-700" />
                     <span>{chkPhotos.length} foto{chkPhotos.length > 1 ? 's' : ''} ✓</span>
                   </span>
-                  {chkPhotos.map((pUrl, pIdx) => (
+                  {chkPhotos.map((pUrl, pIdx) => {
+                    const isPendingUpload = isIdbPhotoRef(pUrl);
+                    return (
                     <div key={getStablePhotoKey(pUrl, `${chk.id}-okphoto`)} className="relative group">
                       <button
                         type="button"
                         onClick={() => onOpenPhotoPreview(pUrl, `${chk.title} (${chk.area}) — Foto ${pIdx + 1}`)}
-                        className="w-9 h-9 rounded-lg overflow-hidden border-2 border-emerald-300 bg-slate-100 cursor-pointer hover:ring-2 hover:ring-emerald-400 transition-all block"
-                        title={`Ver foto ${pIdx + 1}`}
+                        className={`w-9 h-9 rounded-lg overflow-hidden border-2 bg-slate-100 cursor-pointer hover:ring-2 transition-all block ${isPendingUpload ? 'border-amber-400 hover:ring-amber-300' : 'border-emerald-300 hover:ring-emerald-400'}`}
+                        title={isPendingUpload ? `Foto ${pIdx + 1} — Pendiente de envío` : `Ver foto ${pIdx + 1}`}
                       >
                         <MemoRoundPhotoImg src={pUrl} clientPhotoId={chk.photoClientIds?.[pUrl]} alt={`Foto ${pIdx + 1}`} className="w-full h-full object-cover" />
                       </button>
+                      {isPendingUpload && (
+                        <span
+                          className="pointer-events-none absolute -bottom-1 left-1/2 -translate-x-1/2 whitespace-nowrap rounded bg-amber-500 px-1 py-px text-[7px] font-bold leading-none text-white shadow-xs"
+                          title="Guardada localmente en este dispositivo. Pendiente de envío al servidor."
+                        >
+                          Pendiente
+                        </span>
+                      )}
                       <button
                         type="button"
                         onClick={() => onRemovePhoto({ targetType: 'checkpoint', checkpointId: chk.id, photoUrl: pUrl })}
@@ -478,7 +489,8 @@ export const RoundCheckpointCard: React.FC<RoundCheckpointCardProps> = React.mem
                         <X className="w-2.5 h-2.5" />
                       </button>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -605,16 +617,26 @@ export const RoundCheckpointCard: React.FC<RoundCheckpointCardProps> = React.mem
                                   <ImageIcon className="w-3 h-3 text-emerald-700" />
                                   <span>{fieldPhotos.length} foto{fieldPhotos.length > 1 ? 's' : ''} ✓</span>
                                 </span>
-                                {fieldPhotos.map((pUrl, pIdx) => (
+                                {fieldPhotos.map((pUrl, pIdx) => {
+                                  const isPendingUpload = isIdbPhotoRef(pUrl);
+                                  return (
                                   <div key={getStablePhotoKey(pUrl, `${chk.id}-f-${fIdx}`)} className="relative group">
                                     <button
                                       type="button"
                                       onClick={() => onOpenPhotoPreview(pUrl, `${chk.title} — ${field.name || 'Medición'} (${chk.area}) — Foto ${pIdx + 1}`)}
-                                      className="w-8 h-8 rounded-lg overflow-hidden border border-emerald-400 bg-slate-100 cursor-pointer hover:ring-2 hover:ring-emerald-400 transition-all block"
-                                      title={`Ver foto ${pIdx + 1}`}
+                                      className={`w-8 h-8 rounded-lg overflow-hidden border bg-slate-100 cursor-pointer hover:ring-2 transition-all block ${isPendingUpload ? 'border-amber-500 hover:ring-amber-300' : 'border-emerald-400 hover:ring-emerald-400'}`}
+                                      title={isPendingUpload ? `Foto ${pIdx + 1} — Pendiente de envío` : `Ver foto ${pIdx + 1}`}
                                     >
                                       <MemoRoundPhotoImg src={pUrl} clientPhotoId={field.photoClientIds?.[pUrl] || chk.photoClientIds?.[pUrl]} alt={`Foto ${pIdx + 1}`} className="w-full h-full object-cover" />
                                     </button>
+                                    {isPendingUpload && (
+                                      <span
+                                        className="pointer-events-none absolute -bottom-1 left-1/2 -translate-x-1/2 whitespace-nowrap rounded bg-amber-500 px-1 py-px text-[7px] font-bold leading-none text-white shadow-xs"
+                                        title="Guardada localmente en este dispositivo. Pendiente de envío al servidor."
+                                      >
+                                        Pendiente
+                                      </span>
+                                    )}
                                     <button
                                       type="button"
                                       onClick={() => onRemovePhoto({ targetType: 'field', checkpointId: chk.id, fieldIndex: fIdx, photoUrl: pUrl })}
@@ -624,7 +646,8 @@ export const RoundCheckpointCard: React.FC<RoundCheckpointCardProps> = React.mem
                                       <X className="w-2.5 h-2.5" />
                                     </button>
                                   </div>
-                                ))}
+                                  );
+                                })}
                               </div>
                             )}
                           </div>
@@ -772,16 +795,26 @@ export const RoundCheckpointCard: React.FC<RoundCheckpointCardProps> = React.mem
                           <ImageIcon className="w-3.5 h-3.5 text-emerald-700" />
                           <span>{chkPhotos.length} foto{chkPhotos.length > 1 ? 's' : ''} ✓</span>
                         </span>
-                        {chkPhotos.map((pUrl, pIdx) => (
+                        {chkPhotos.map((pUrl, pIdx) => {
+                          const isPendingUpload = isIdbPhotoRef(pUrl);
+                          return (
                           <div key={getStablePhotoKey(pUrl, `${chk.id}-numphoto`)} className="relative group">
                             <button
                               type="button"
                               onClick={() => onOpenPhotoPreview(pUrl, `${chk.title} (${chk.area}) — Foto ${pIdx + 1}`)}
-                              className="w-9 h-9 rounded-lg overflow-hidden border-2 border-emerald-300 bg-slate-100 cursor-pointer hover:ring-2 hover:ring-emerald-400 transition-all block"
-                              title={`Ver foto ${pIdx + 1}`}
+                              className={`w-9 h-9 rounded-lg overflow-hidden border-2 bg-slate-100 cursor-pointer hover:ring-2 transition-all block ${isPendingUpload ? 'border-amber-400 hover:ring-amber-300' : 'border-emerald-300 hover:ring-emerald-400'}`}
+                              title={isPendingUpload ? `Foto ${pIdx + 1} — Pendiente de envío` : `Ver foto ${pIdx + 1}`}
                             >
                               <MemoRoundPhotoImg src={pUrl} clientPhotoId={chk.photoClientIds?.[pUrl]} alt={`Foto ${pIdx + 1}`} className="w-full h-full object-cover" />
                             </button>
+                            {isPendingUpload && (
+                              <span
+                                className="pointer-events-none absolute -bottom-1 left-1/2 -translate-x-1/2 whitespace-nowrap rounded bg-amber-500 px-1 py-px text-[7px] font-bold leading-none text-white shadow-xs"
+                                title="Guardada localmente en este dispositivo. Pendiente de envío al servidor."
+                              >
+                                Pendiente
+                              </span>
+                            )}
                             <button
                               type="button"
                               onClick={() => onRemovePhoto({ targetType: 'checkpoint', checkpointId: chk.id, photoUrl: pUrl })}
@@ -791,7 +824,8 @@ export const RoundCheckpointCard: React.FC<RoundCheckpointCardProps> = React.mem
                               <X className="w-2.5 h-2.5" />
                             </button>
                           </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
 

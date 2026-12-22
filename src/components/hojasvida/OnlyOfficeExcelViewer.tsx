@@ -40,6 +40,17 @@ interface OnlyOfficeStatusResponse {
   status?: 'saved' | 'saving' | 'error';
 }
 
+const OnlyOfficeEditorHost = React.memo<{
+  hostContainerRef: React.RefObject<HTMLDivElement | null>;
+  hidden: boolean;
+}>(({ hostContainerRef, hidden }) => (
+  <div
+    ref={hostContainerRef}
+    className={`w-full h-full ${hidden ? 'hidden' : 'block'}`}
+  />
+));
+OnlyOfficeEditorHost.displayName = 'OnlyOfficeEditorHost';
+
 export interface OnlyOfficeExcelViewerProps {
   fileId: string;
   fileName: string;
@@ -307,6 +318,20 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
   }, [isDirty, mode, status, triggerForceSave]);
 
   // Initialize ONLYOFFICE Docs editor directly fullscreen
+  // Refs estables para que cambios de estado de guardado o props del padre jamás desmonten ni reinicien ONLYOFFICE
+  const userNameRef = useRef(userName);
+  const userIdRef = useRef(userId);
+  const versionKeyRef = useRef(versionKey);
+  const syncIframeSizeRef = useRef(syncIframeSize);
+  const pollCommitStatusRef = useRef(pollCommitStatus);
+  const triggerForceSaveRef = useRef(triggerForceSave);
+  userNameRef.current = userName;
+  userIdRef.current = userId;
+  versionKeyRef.current = versionKey;
+  syncIframeSizeRef.current = syncIframeSize;
+  pollCommitStatusRef.current = pollCommitStatus;
+  triggerForceSaveRef.current = triggerForceSave;
+
   useEffect(() => {
     let cancelled = false;
 
@@ -339,10 +364,12 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
 
     const init = async () => {
       const params = new URLSearchParams({ mode });
-      if (userName) params.set('userName', userName);
-      if (userId) params.set('userId', userId);
-      if (versionKey !== undefined && versionKey !== null && String(versionKey).trim() !== '') {
-        params.set('v', String(versionKey));
+      if (userNameRef.current) params.set('userName', userNameRef.current);
+      if (userIdRef.current) params.set('userId', userIdRef.current);
+      // Tomar versionKey solo al abrir la sesión; nunca re-ejecutar el efecto ni cambiar key mientras se edita
+      const initialV = versionKeyRef.current;
+      if (initialV !== undefined && initialV !== null && String(initialV).trim() !== '') {
+        params.set('v', String(initialV));
       }
 
       const resp = await fetch(
@@ -403,13 +430,13 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
           onAppReady: () => {
             if (!cancelled) {
               setStatus('ready');
-              syncIframeSize();
+              syncIframeSizeRef.current();
             }
           },
           onDocumentReady: () => {
             if (!cancelled) {
               setStatus('ready');
-              syncIframeSize();
+              syncIframeSizeRef.current();
             }
           },
           onDocumentStateChange: (event: any) => {
@@ -419,10 +446,10 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
             if (changed) {
               if (dirtyDebounceRef.current) window.clearTimeout(dirtyDebounceRef.current);
               dirtyDebounceRef.current = window.setTimeout(() => {
-                void triggerForceSave();
+                void triggerForceSaveRef.current();
               }, 8000);
             } else {
-              void pollCommitStatus(undefined, 4000).then((st) => {
+              void pollCommitStatusRef.current(undefined, 4000).then((st) => {
                 if (!cancelled && st?.lastSavedAt) {
                   setLastSavedAt(st.lastSavedAt);
                   setSaveState('saved');
@@ -445,7 +472,7 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
       const editor = new window.DocsAPI.DocEditor(mountId, finalConfig);
       editorInstanceRef.current = editor;
       setStatus('ready');
-      window.setTimeout(syncIframeSize, 150);
+      window.setTimeout(() => syncIframeSizeRef.current(), 150);
     };
 
     void init().catch((err: any) => {
@@ -461,7 +488,7 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
       if (dirtyDebounceRef.current) window.clearTimeout(dirtyDebounceRef.current);
       destroyCurrent();
     };
-  }, [fileId, mode, versionKey, retrySeed, reactId, userName, userId, syncIframeSize, pollCommitStatus, triggerForceSave]);
+  }, [fileId, mode, retrySeed, reactId]);
 
   const handleDownload = async () => {
     if (mode === 'edit' && isDirty) {
@@ -589,9 +616,9 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
         className="relative w-full h-full overflow-hidden bg-slate-100"
         style={{ flex: '1 1 0%', minHeight: 0 }}
       >
-        <div
-          ref={hostContainerRef}
-          className={`w-full h-full ${status === 'error' ? 'hidden' : 'block'}`}
+        <OnlyOfficeEditorHost
+          hostContainerRef={hostContainerRef}
+          hidden={status === 'error'}
         />
 
         {status === 'loading' && (

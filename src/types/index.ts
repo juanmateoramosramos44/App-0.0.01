@@ -338,6 +338,7 @@ export interface UploadedDocument {
   tags?: string[];
   storedFileId?: string;
   folderId?: string; // ID of the folder this document belongs to
+  sortOrder?: number; // Persistent consecutive order assigned on upload
 }
 
 export interface SystemSettings {

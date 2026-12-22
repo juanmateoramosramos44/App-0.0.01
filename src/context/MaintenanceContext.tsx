@@ -4045,8 +4045,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           return { uploaded: 0, failed: 0, remaining: remainingNow };
         }
 
-        const effectiveType = (typeof navigator !== 'undefined' && (navigator as any).connection?.effectiveType) || '';
-        const concurrency = (effectiveType === 'slow-2g' || effectiveType === '2g' || effectiveType === '3g') ? 1 : 2;
+        // Subida estrictamente secuencial (1 por 1) para máxima estabilidad en ascensores, sótanos o señal intermitente
+        const concurrency = 1;
 
         for (let i = 0; i < eligible.length; i += concurrency) {
           const batch = eligible.slice(i, i + concurrency);
@@ -4054,7 +4054,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             batch.map(async (photo) => {
               photoUploadInFlightRef.current.add(photo.client_photo_id);
               const controller = new AbortController();
-              const timeoutId = setTimeout(() => controller.abort(), 20000);
+              const timeoutId = setTimeout(() => controller.abort(), 35000);
               try {
                 const ext = photo.mime_type?.includes('webp') ? 'webp' : 'jpg';
                 const form = new FormData();
@@ -4740,7 +4740,17 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   }, [rounds]);
   useEffect(() => {
     if (activeRound) {
-      safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(activeRound));
+      // Persistir la ronda activa completa en IndexedDB; en localStorage jamás guardar imágenes base64
+      idbSet(STORAGE_KEYS.ACTIVE_ROUND, activeRound).catch(() => {});
+      const handle = setTimeout(() => {
+        try {
+          const json = JSON.stringify(activeRound, (_k, v) =>
+            typeof v === 'string' && v.startsWith('data:image/') ? undefined : v
+          );
+          safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, json);
+        } catch {}
+      }, 150);
+      return () => clearTimeout(handle);
     }
   }, [activeRound]);
 
@@ -10383,8 +10393,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         if (expectedBytes <= 0) {
           throw new Error('El archivo seleccionado está vacío (0 bytes).');
         }
-        if (expectedBytes > 50 * 1024 * 1024) {
-          throw new Error('El archivo supera el límite máximo permitido de 50 MB.');
+        if (expectedBytes > 150 * 1024 * 1024) {
+          throw new Error('El archivo supera el límite máximo permitido de 150 MB.');
         }
 
         const formData = new FormData();
@@ -10393,6 +10403,9 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         formData.append('mimeType', mime);
         if (newDoc.originalExtension) {
           formData.append('originalExtension', newDoc.originalExtension);
+        }
+        if (typeof newDoc.sortOrder === 'number' && Number.isFinite(newDoc.sortOrder)) {
+          formData.append('sortOrder', String(Math.trunc(newDoc.sortOrder)));
         }
 
         const binRes = await fetchWithTimeout(
@@ -10404,7 +10417,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             },
             body: formData
           },
-          120000
+          300000
         );
         const binText = await binRes.text().catch(() => '');
         let binJson: any = null;

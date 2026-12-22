@@ -96,6 +96,7 @@ export const EquipmentResumeView: React.FC = () => {
   const [isParsingExcel, setIsParsingExcel] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
+  const [batchProgress, setBatchProgress] = useState<{ current: number; total: number; fileName: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Create New Excel Template State
@@ -104,21 +105,60 @@ export const EquipmentResumeView: React.FC = () => {
   const [newExcelFolderId, setNewExcelFolderId] = useState<string>('');
   const [isCreatingExcelDoc, setIsCreatingExcelDoc] = useState(false);
 
-  // Parse one or multiple files concurrently (binary files upload directly as FormData without Base64 conversion)
+  const naturalCollator = useMemo(() => new Intl.Collator('es', { numeric: true, sensitivity: 'base' }), []);
+
+  const getNextSortOrderForFolder = (targetFolderId?: string): number => {
+    const normalizedTarget = targetFolderId || '';
+    let maxOrder = 0;
+    let folderCount = 0;
+    for (const d of uploadedDocuments) {
+      const dFolder = d.folderId || '';
+      if (dFolder === normalizedTarget) {
+        folderCount += 1;
+        if (typeof d.sortOrder === 'number' && Number.isFinite(d.sortOrder) && d.sortOrder > maxOrder) {
+          maxOrder = d.sortOrder;
+        }
+      }
+    }
+    return Math.max(maxOrder, folderCount) + 1;
+  };
+
+  const uploadSingleWithRetry = async (
+    docItem: Omit<UploadedDocument, 'id'>,
+    rawFile?: File | Blob,
+    maxRetries: number = 2
+  ): Promise<UploadedDocument> => {
+    let lastErr: any;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        return await addUploadedDocument(docItem, { silent: true, rawFile });
+      } catch (err: any) {
+        lastErr = err;
+        const msg = String(err?.message || '').toLowerCase();
+        const isNonRetryable = msg.includes('vacío') || msg.includes('150 mb') || msg.includes('corrupto');
+        if (isNonRetryable || attempt === maxRetries) break;
+        await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1)));
+      }
+    }
+    throw lastErr;
+  };
+
+  // Parse one or multiple files preserving natural numeric order (1, 2, ... 10, 11)
   const processSelectedExcelFiles = async (files: File[]) => {
     if (!files || files.length === 0) return;
     setImportError(null);
     setIsParsingExcel(true);
-    setExcelFileName(files.length === 1 ? files[0].name : `${files.length} archivos seleccionados`);
+    const orderedFiles = [...files].sort((a, b) => naturalCollator.compare(a.name, b.name));
+    setExcelFileName(orderedFiles.length === 1 ? orderedFiles[0].name : `${orderedFiles.length} archivos seleccionados`);
 
     try {
       const uploader = currentUser?.displayName || (isAdmin ? 'Administrador' : 'Equipo Mantenimiento');
       const targetFolder = uploadTargetFolderId || activeFolderId || undefined;
       const parsedList = await Promise.all(
-        files.map((file) => parseUniversalFileToUploadedDocument(file, uploader, targetFolder, { skipBase64: true }))
+        orderedFiles.map((file) => parseUniversalFileToUploadedDocument(file, uploader, targetFolder, { skipBase64: true }))
       );
 
-      setSelectedRawFiles(files);
+      setSelectedRawFiles(orderedFiles);
       setParsedUploadedDocs(parsedList);
       setPreviewSheetIdx(0);
     } catch (err: any) {
@@ -136,32 +176,48 @@ export const EquipmentResumeView: React.FC = () => {
     await processSelectedExcelFiles(files);
   };
 
-  // Quick drag-and-drop direct upload into active folder (confirmed against PostgreSQL before opening)
+  // Controlled sequential drag-and-drop upload with natural order, persistent sortOrder & retries
   const handleQuickUploadFiles = async (files: File[]) => {
     if (!files || files.length === 0) return;
+    const orderedFiles = [...files].sort((a, b) => naturalCollator.compare(a.name, b.name));
     const uploader = currentUser?.displayName || (isAdmin ? 'Administrador' : 'Equipo Mantenimiento');
     const targetFolder = activeFolderId || undefined;
+    const startOrder = getNextSortOrderForFolder(targetFolder);
+    const savedDocs: UploadedDocument[] = [];
+    const failedNames: string[] = [];
+
     try {
-      const parsedList = await Promise.all(
-        files.map((file) => parseUniversalFileToUploadedDocument(file, uploader, targetFolder, { skipBase64: true }))
-      );
-      const savedDocs = await Promise.all(
-        parsedList.map((parsed, idx) =>
-          addUploadedDocument(parsed, { silent: true, rawFile: files[idx] })
-        )
-      );
-      if (savedDocs[0]?.id) {
+      for (let i = 0; i < orderedFiles.length; i++) {
+        const file = orderedFiles[i];
+        setBatchProgress({ current: i + 1, total: orderedFiles.length, fileName: file.name });
+        try {
+          const parsed = await parseUniversalFileToUploadedDocument(file, uploader, targetFolder, { skipBase64: true });
+          const saved = await uploadSingleWithRetry(
+            { ...parsed, folderId: targetFolder, sortOrder: startOrder + i },
+            file,
+            2
+          );
+          savedDocs.push(saved);
+        } catch (err: any) {
+          console.error(`Error uploading ${file.name}:`, err);
+          failedNames.push(file.name);
+        }
+      }
+      if (savedDocs.length === 1 && savedDocs[0]?.id && failedNames.length === 0) {
         setActiveDocId(savedDocs[0].id);
         setViewerOpenTick((t) => t + 1);
       }
-      notify(`✅ ${savedDocs.length === 1 ? 'Archivo guardado en PostgreSQL' : `${savedDocs.length} archivos guardados en PostgreSQL`}`);
-    } catch (err: any) {
-      console.error(err);
-      notify(`❌ ${err?.message || 'Error al guardar uno o más archivos en PostgreSQL'}`);
+      if (failedNames.length === 0) {
+        notify(`✅ ${savedDocs.length === 1 ? 'Archivo guardado en PostgreSQL' : `${savedDocs.length} archivos guardados en orden en PostgreSQL`}`);
+      } else {
+        notify(`⚠️ Guardados ${savedDocs.length} de ${orderedFiles.length}. Fallaron: ${failedNames.slice(0, 3).join(', ')}`);
+      }
+    } finally {
+      setBatchProgress(null);
     }
   };
 
-  // Confirm File Import and Save Documents (strict PostgreSQL confirmation before closing modal)
+  // Confirm File Import and Save Documents sequentially with persistent sortOrder & retries
   const handleConfirmExcelImport = async () => {
     if (parsedUploadedDocs.length === 0) {
       notify('Por favor selecciona al menos un archivo');
@@ -170,26 +226,46 @@ export const EquipmentResumeView: React.FC = () => {
 
     setIsImporting(true);
     setImportError(null);
+    const targetFolderId = uploadTargetFolderId || undefined;
+    const startOrder = getNextSortOrderForFolder(targetFolderId);
+    const docsSnapshot = [...parsedUploadedDocs];
+    const filesSnapshot = [...selectedRawFiles];
+    const savedDocs: UploadedDocument[] = [];
+    const failedItems: string[] = [];
+
     try {
-      const targetFolderId = uploadTargetFolderId || undefined;
-      const docsSnapshot = [...parsedUploadedDocs];
-      const filesSnapshot = [...selectedRawFiles];
-      const savedDocs = await Promise.all(
-        docsSnapshot.map((docItem, idx) =>
-          addUploadedDocument(
+      for (let i = 0; i < docsSnapshot.length; i++) {
+        const docItem = docsSnapshot[i];
+        setBatchProgress({ current: i + 1, total: docsSnapshot.length, fileName: docItem.name });
+        try {
+          const saved = await uploadSingleWithRetry(
             {
               ...docItem,
-              folderId: targetFolderId
+              folderId: targetFolderId,
+              sortOrder: startOrder + i
             },
-            { silent: true, rawFile: filesSnapshot[idx] }
-          )
-        )
-      );
+            filesSnapshot[i],
+            2
+          );
+          savedDocs.push(saved);
+        } catch (err: any) {
+          console.error(`Error uploading ${docItem.name}:`, err);
+          failedItems.push(`${docItem.name} (${err?.message || 'error'})`);
+        }
+      }
 
-      setActiveFolderId(targetFolderId || activeFolderId || null);
-      const latestSaved = savedDocs[savedDocs.length - 1];
-      if (latestSaved?.id) {
-        setActiveDocId(latestSaved.id);
+      if (savedDocs.length > 0) {
+        setActiveFolderId(targetFolderId || activeFolderId || null);
+      }
+
+      if (failedItems.length > 0) {
+        setImportError(`Se guardaron ${savedDocs.length} de ${docsSnapshot.length} archivo(s). Pendientes con error: ${failedItems.slice(0, 3).join(' · ')}`);
+        return;
+      }
+
+      const firstSaved = savedDocs[0];
+      if (savedDocs.length === 1 && firstSaved?.id) {
+        setActiveDocId(firstSaved.id);
         setViewerOpenTick((t) => t + 1);
       }
 
@@ -197,11 +273,9 @@ export const EquipmentResumeView: React.FC = () => {
       setParsedUploadedDocs([]);
       setSelectedRawFiles([]);
       setExcelFileName('');
-      notify(`✅ ${savedDocs.length === 1 ? 'Archivo guardado en PostgreSQL' : `${savedDocs.length} archivos guardados en PostgreSQL`}`);
-    } catch (e: any) {
-      console.error(e);
-      setImportError(e?.message || 'No se pudo confirmar el guardado en PostgreSQL');
+      notify(`✅ ${savedDocs.length === 1 ? 'Archivo guardado en PostgreSQL' : `${savedDocs.length} archivos guardados en orden en PostgreSQL`}`);
     } finally {
+      setBatchProgress(null);
       setIsImporting(false);
     }
   };
@@ -604,13 +678,56 @@ export const EquipmentResumeView: React.FC = () => {
                 {isImporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileSpreadsheet className="w-4 h-4" />}
                 <span>
                   {isImporting
-                    ? 'Guardando en PostgreSQL...'
+                    ? batchProgress
+                      ? `Subiendo archivo ${batchProgress.current} de ${batchProgress.total}...`
+                      : 'Guardando en PostgreSQL...'
                     : parsedUploadedDocs.length > 1
                     ? `Guardar ${parsedUploadedDocs.length} Archivos`
                     : 'Guardar Archivo Permanentemente'}
                 </span>
               </button>
             </div>
+            {batchProgress && (
+              <div className="px-4 pb-3 bg-slate-50 border-t border-slate-100 space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-slate-700">
+                  <span className="truncate pr-2">
+                    Subiendo archivo {batchProgress.current} de {batchProgress.total}: {batchProgress.fileName}
+                  </span>
+                  <span className="shrink-0 tabular-nums">
+                    {Math.round((batchProgress.current / batchProgress.total) * 100)}%
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-emerald-600 transition-all duration-200"
+                    style={{ width: `${Math.round((batchProgress.current / batchProgress.total) * 100)}%` }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {batchProgress && !isExcelModalOpen && (
+        <div className="fixed bottom-4 right-4 z-[2400] w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-200 bg-white shadow-xl p-3 space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-xs font-semibold text-slate-800">
+            <span className="flex items-center gap-1.5 truncate">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600 shrink-0" />
+              <span className="truncate">
+                Subiendo archivo {batchProgress.current} de {batchProgress.total}...
+              </span>
+            </span>
+            <span className="shrink-0 text-[11px] tabular-nums text-slate-500">
+              {Math.round((batchProgress.current / batchProgress.total) * 100)}%
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-500 truncate">{batchProgress.fileName}</p>
+          <div className="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
+            <div
+              className="h-full rounded-full bg-emerald-600 transition-all duration-200"
+              style={{ width: `${Math.round((batchProgress.current / batchProgress.total) * 100)}%` }}
+            />
           </div>
         </div>
       )}

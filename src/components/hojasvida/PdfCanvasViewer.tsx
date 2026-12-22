@@ -11,9 +11,27 @@ import {
   AlertCircle,
   FileText,
   Upload,
-  Download
+  Download,
+  List,
+  Search,
+  X,
+  ChevronUp,
+  ChevronDown
 } from 'lucide-react';
 import { computeDocVersionKey, getCachedDocumentBinary, loadDocumentBinaryDetailed } from '../../utils/documentBinaryCache';
+
+interface PdfOutlineEntry {
+  title: string;
+  pageNumber: number | null;
+  children: PdfOutlineEntry[];
+}
+
+function normalizePdfText(str: string): string {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
 
 // Local bundled Vite worker (zero external CDNs)
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -258,6 +276,27 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const [isMissingInServer, setIsMissingInServer] = useState<boolean>(false);
   const [isReplacing, setIsReplacing] = useState<boolean>(false);
 
+  // Page jump input state
+  const [pageJumpInput, setPageJumpInput] = useState<string>('1');
+
+  // Outline / Marcadores sidebar state
+  const [outlineItems, setOutlineItems] = useState<PdfOutlineEntry[]>([]);
+  const [isOutlineOpen, setIsOutlineOpen] = useState<boolean>(false);
+
+  // Internal text search state
+  const [isSearchOpen, setIsSearchOpen] = useState<boolean>(false);
+  const [pdfSearchQuery, setPdfSearchQuery] = useState<string>('');
+  const [searchMatchPages, setSearchMatchPages] = useState<number[]>([]);
+  const [activeMatchIdx, setActiveMatchIdx] = useState<number>(-1);
+  const [isSearchingText, setIsSearchingText] = useState<boolean>(false);
+  const pageTextCacheRef = useRef<Map<number, string>>(new Map());
+  const searchRunIdRef = useRef<number>(0);
+  const searchInputElRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setPageJumpInput(String(currentPage));
+  }, [currentPage]);
+
   const directHttpViewUrl = useMemo(() => {
     if (viewUrl) return viewUrl;
     const targetId = storedFileId || docId;
@@ -312,9 +351,97 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     setPdfBlobUrl(null);
     setNumPages(0);
     setCurrentPage(1);
+    setOutlineItems([]);
+    setSearchMatchPages([]);
+    setActiveMatchIdx(-1);
+    pageTextCacheRef.current.clear();
+
+    const extractOutlineSafe = async (docProxy: pdfjsLib.PDFDocumentProxy) => {
+      try {
+        const rawOutline = await docProxy.getOutline();
+        if (!rawOutline || !Array.isArray(rawOutline) || rawOutline.length === 0) return;
+        const resolveDestPage = async (dest: any): Promise<number | null> => {
+          try {
+            let explicit = dest;
+            if (typeof dest === 'string') {
+              explicit = await docProxy.getDestination(dest);
+            }
+            if (Array.isArray(explicit) && explicit[0]) {
+              const idx = await docProxy.getPageIndex(explicit[0]);
+              return Number.isFinite(idx) ? idx + 1 : null;
+            }
+          } catch {}
+          return null;
+        };
+        const mapNodes = async (nodes: any[], depth: number): Promise<PdfOutlineEntry[]> => {
+          if (depth > 4) return [];
+          const out: PdfOutlineEntry[] = [];
+          for (const n of nodes.slice(0, 200)) {
+            if (cancelled) return out;
+            const title = String(n?.title || '').trim();
+            if (!title) continue;
+            const pageNumber = n.dest ? await resolveDestPage(n.dest) : null;
+            const children = Array.isArray(n.items) && n.items.length > 0
+              ? await mapNodes(n.items, depth + 1)
+              : [];
+            out.push({ title, pageNumber, children });
+          }
+          return out;
+        };
+        const mapped = await mapNodes(rawOutline, 0);
+        if (!cancelled) setOutlineItems(mapped);
+      } catch {}
+    };
 
     const loadPdf = async () => {
       try {
+        // Fast path: progressive HTTP Range streaming for large/multi-page PDFs (page 1 < 1s)
+        if (!isConvertedPreview && !cachedImmediate && !rawBase64 && directHttpViewUrl) {
+          try {
+            loadingTask = pdfjsLib.getDocument({
+              url: directHttpViewUrl,
+              withCredentials: true,
+              rangeChunkSize: 65536,
+              cMapUrl: '/pdfjs/cmaps/',
+              cMapPacked: true,
+              standardFontDataUrl: '/pdfjs/standard_fonts/',
+              useSystemFonts: true,
+              disableAutoFetch: true,
+              disableStream: false
+            });
+            const streamedProxy = await loadingTask.promise;
+            if (cancelled) {
+              try {
+                void streamedProxy.cleanup();
+                void loadingTask.destroy();
+              } catch {}
+              return;
+            }
+            loadedProxy = streamedProxy;
+            setPdfDoc(streamedProxy);
+            setNumPages(streamedProxy.numPages || 1);
+            setIsLoading(false);
+            void extractOutlineSafe(streamedProxy);
+            return;
+          } catch (streamErr: any) {
+            if (cancelled) return;
+            const msg = String(streamErr?.message || '');
+            const status = Number(streamErr?.status || 0);
+            if (status === 404 || status === 410 || msg.includes('Missing PDF')) {
+              setIsMissingInServer(true);
+              setLoadError('Archivo no encontrado en el servidor');
+              setIsLoading(false);
+              return;
+            }
+            // Fallback to full binary fetch if range streaming fails on proxy/older host
+            console.warn('[Visor PDF] Streaming progresivo no disponible, usando descarga completa:', msg);
+            try {
+              if (loadingTask) await loadingTask.destroy();
+            } catch {}
+            loadingTask = null;
+          }
+        }
+
         let bufferToRender: ArrayBuffer | null = cachedImmediate ? cachedImmediate.buffer : null;
         if (isConvertedPreview && directHttpViewUrl) {
           const previewRes = await fetch(directHttpViewUrl, {
@@ -401,7 +528,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
           cMapPacked: true,
           standardFontDataUrl: '/pdfjs/standard_fonts/',
           useSystemFonts: true,
-          disableAutoFetch: false,
+          disableAutoFetch: true,
           disableStream: false
         });
 
@@ -417,6 +544,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         setPdfDoc(docProxy);
         setNumPages(docProxy.numPages || 1);
         setIsLoading(false);
+        void extractOutlineSafe(docProxy);
       } catch (err: any) {
         if (!cancelled) {
           console.error(`[Visor PDF] Error procesando "${fileName}":`, err?.message || err);
@@ -485,38 +613,181 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const handleZoomIn = () => setZoomScale((z) => Math.min(2.8, Number((z + 0.15).toFixed(2))));
   const handleFitWidth = () => setZoomScale(1);
 
+  const handlePageJumpSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsed = parseInt(pageJumpInput, 10);
+    if (!Number.isNaN(parsed) && numPages > 0) {
+      scrollToPage(parsed);
+    } else {
+      setPageJumpInput(String(currentPage));
+    }
+  };
+
+  const runPdfTextSearch = useCallback(async (rawQuery: string) => {
+    const qNorm = normalizePdfText(rawQuery.trim());
+    const runId = ++searchRunIdRef.current;
+    if (!qNorm || !pdfDoc) {
+      setSearchMatchPages([]);
+      setActiveMatchIdx(-1);
+      setIsSearchingText(false);
+      return;
+    }
+    setIsSearchingText(true);
+    const hits: number[] = [];
+    for (let p = 1; p <= pdfDoc.numPages; p++) {
+      if (searchRunIdRef.current !== runId) return;
+      let pageText = pageTextCacheRef.current.get(p);
+      if (pageText === undefined) {
+        try {
+          const page = await pdfDoc.getPage(p);
+          const textContent = await page.getTextContent();
+          pageText = normalizePdfText(
+            (textContent.items || [])
+              .map((it: any) => (typeof it?.str === 'string' ? it.str : ''))
+              .join(' ')
+          );
+          pageTextCacheRef.current.set(p, pageText);
+        } catch {
+          pageText = '';
+        }
+      }
+      if (pageText.includes(qNorm)) {
+        hits.push(p);
+        if (hits.length === 1 && searchRunIdRef.current === runId) {
+          setSearchMatchPages([...hits]);
+          setActiveMatchIdx(0);
+          scrollToPage(p);
+        }
+      }
+    }
+    if (searchRunIdRef.current === runId) {
+      setSearchMatchPages(hits);
+      setActiveMatchIdx(hits.length > 0 ? 0 : -1);
+      setIsSearchingText(false);
+    }
+  }, [pdfDoc, scrollToPage]);
+
+  const jumpToSearchMatch = useCallback((delta: number) => {
+    if (searchMatchPages.length === 0) return;
+    const nextIdx = (activeMatchIdx + delta + searchMatchPages.length) % searchMatchPages.length;
+    setActiveMatchIdx(nextIdx);
+    scrollToPage(searchMatchPages[nextIdx]);
+  }, [searchMatchPages, activeMatchIdx, scrollToPage]);
+
+  const renderOutlineTree = (entries: PdfOutlineEntry[], depth = 0): React.ReactNode => (
+    <ul className={depth > 0 ? 'pl-3 border-l border-slate-200 ml-2 space-y-0.5' : 'space-y-0.5'}>
+      {entries.map((entry, idx) => (
+        <li key={`${depth}-${idx}-${entry.title}`}>
+          <button
+            type="button"
+            disabled={!entry.pageNumber}
+            onClick={() => {
+              if (entry.pageNumber) {
+                scrollToPage(entry.pageNumber);
+                if (typeof window !== 'undefined' && window.innerWidth < 768) {
+                  setIsOutlineOpen(false);
+                }
+              }
+            }}
+            className={`w-full text-left px-2 py-1.5 rounded-lg text-[11px] flex items-center justify-between gap-2 transition-colors ${
+              entry.pageNumber
+                ? currentPage === entry.pageNumber
+                  ? 'bg-emerald-50 text-emerald-800 font-bold cursor-pointer'
+                  : 'text-slate-700 hover:bg-slate-100 font-medium cursor-pointer'
+                : 'text-slate-400 cursor-default'
+            }`}
+            title={entry.title}
+          >
+            <span className="truncate">{entry.title}</span>
+            {entry.pageNumber && (
+              <span className="text-[10px] text-slate-400 tabular-nums shrink-0">{entry.pageNumber}</span>
+            )}
+          </button>
+          {entry.children.length > 0 && renderOutlineTree(entry.children, depth + 1)}
+        </li>
+      ))}
+    </ul>
+  );
+
   return (
     <div
       className={`w-full flex flex-col overflow-hidden bg-slate-200/80 ${
         isFullscreen ? 'h-full flex-1 min-h-0' : 'h-[74dvh] min-h-[420px] max-h-full'
       }`}
     >
-      <div className="px-3 py-2 bg-slate-800 text-white flex flex-wrap items-center justify-between gap-2 border-b border-slate-700 shrink-0">
-        <div className="flex items-center gap-1.5">
+      <div className="relative z-10 px-2.5 sm:px-3 py-1.5 bg-slate-800 text-white flex flex-wrap items-center justify-between gap-2 border-b border-slate-700 shrink-0">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <button
+            type="button"
+            disabled={!pdfDoc}
+            onClick={() => setIsOutlineOpen((v) => !v)}
+            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+              isOutlineOpen ? 'bg-emerald-600 text-white' : 'bg-slate-700 hover:bg-slate-600 text-white'
+            } disabled:opacity-40`}
+            title="Mostrar u ocultar marcadores"
+          >
+            <List className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">Marcadores</span>
+          </button>
+
           <button
             type="button"
             disabled={currentPage <= 1 || !pdfDoc}
             onClick={() => scrollToPage(currentPage - 1)}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-xs font-semibold cursor-pointer"
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-xs font-semibold cursor-pointer"
             title="Página anterior"
           >
             <ChevronLeft className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Anterior</span>
           </button>
 
-          <span className="px-2.5 py-1 rounded-lg bg-slate-900 text-xs font-bold tabular-nums border border-slate-700">
-            Página {currentPage} / {numPages || '—'}
-          </span>
+          <form onSubmit={handlePageJumpSubmit} className="inline-flex items-center gap-1 bg-slate-900 px-2 py-1 rounded-lg border border-slate-700">
+            <span className="text-[11px] text-slate-400 hidden sm:inline">Pág.</span>
+            <input
+              type="text"
+              inputMode="numeric"
+              aria-label="Número de página"
+              value={pageJumpInput}
+              onChange={(e) => setPageJumpInput(e.target.value.replace(/[^\d]/g, ''))}
+              onBlur={() => {
+                const parsed = parseInt(pageJumpInput, 10);
+                if (!Number.isNaN(parsed) && parsed !== currentPage && numPages > 0) {
+                  scrollToPage(parsed);
+                } else {
+                  setPageJumpInput(String(currentPage));
+                }
+              }}
+              className="w-10 bg-transparent text-center text-xs font-bold tabular-nums text-white focus:outline-none focus:ring-1 focus:ring-emerald-400 rounded"
+            />
+            <span className="text-xs font-semibold text-slate-300 tabular-nums">/ {numPages || '—'}</span>
+          </form>
 
           <button
             type="button"
             disabled={currentPage >= numPages || !pdfDoc}
             onClick={() => scrollToPage(currentPage + 1)}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-xs font-semibold cursor-pointer"
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-xs font-semibold cursor-pointer"
             title="Página siguiente"
           >
-            <span className="hidden sm:inline">Siguiente</span>
             <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            disabled={!pdfDoc}
+            onClick={() => {
+              setIsSearchOpen((prev) => {
+                const next = !prev;
+                if (next) setTimeout(() => searchInputElRef.current?.focus(), 50);
+                return next;
+              });
+            }}
+            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+              isSearchOpen ? 'bg-emerald-600 text-white' : 'bg-slate-700 hover:bg-slate-600 text-white'
+            } disabled:opacity-40`}
+            title="Buscar texto dentro del PDF"
+          >
+            <Search className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">Buscar</span>
           </button>
         </div>
 
@@ -529,7 +800,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
           >
             <ZoomOut className="w-4 h-4" />
           </button>
-          <span className="px-2 py-1 rounded-lg bg-slate-900 text-xs font-bold tabular-nums min-w-[52px] text-center border border-slate-700">
+          <span className="px-2 py-1 rounded-lg bg-slate-900 text-xs font-bold tabular-nums min-w-[48px] text-center border border-slate-700">
             {Math.round(zoomScale * 100)}%
           </span>
           <button
@@ -543,11 +814,11 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
           <button
             type="button"
             onClick={handleFitWidth}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-xs font-semibold cursor-pointer"
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-xs font-semibold cursor-pointer"
             title="Ajustar al ancho de pantalla"
           >
             <Maximize className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Ajustar al ancho</span>
+            <span className="hidden lg:inline">Ajustar</span>
           </button>
           {onDownloadOriginal ? (
             <button
@@ -557,7 +828,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               title={downloadLabel || 'Descargar archivo original'}
             >
               <Download className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">{downloadLabel || 'Descargar original'}</span>
+              <span className="hidden sm:inline">{downloadLabel || 'Descargar'}</span>
             </button>
           ) : resolvedDownloadHref ? (
             <button
@@ -572,6 +843,84 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
           ) : null}
         </div>
       </div>
+
+      {isSearchOpen && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (searchMatchPages.length > 0 && activeMatchIdx >= 0) {
+              jumpToSearchMatch(1);
+            } else {
+              void runPdfTextSearch(pdfSearchQuery);
+            }
+          }}
+          className="px-3 py-1.5 bg-slate-900 text-white border-b border-slate-700 flex items-center gap-2 shrink-0 flex-wrap"
+        >
+          <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          <input
+            ref={searchInputElRef}
+            type="text"
+            value={pdfSearchQuery}
+            onChange={(e) => {
+              const val = e.target.value;
+              setPdfSearchQuery(val);
+              if (!val.trim()) {
+                searchRunIdRef.current += 1;
+                setSearchMatchPages([]);
+                setActiveMatchIdx(-1);
+                setIsSearchingText(false);
+              }
+            }}
+            placeholder="Buscar texto en este PDF y presionar Enter..."
+            className="flex-1 min-w-[160px] bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-white placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-emerald-400"
+          />
+          <button
+            type="button"
+            disabled={isSearchingText || !pdfSearchQuery.trim()}
+            onClick={() => void runPdfTextSearch(pdfSearchQuery)}
+            className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-xs font-semibold cursor-pointer"
+          >
+            {isSearchingText ? 'Buscando...' : 'Buscar'}
+          </button>
+          {searchMatchPages.length > 0 && (
+            <div className="flex items-center gap-1">
+              <span className="text-[11px] text-slate-300 tabular-nums px-1">
+                {activeMatchIdx + 1} / {searchMatchPages.length}
+              </span>
+              <button
+                type="button"
+                onClick={() => jumpToSearchMatch(-1)}
+                className="p-1 rounded bg-slate-700 hover:bg-slate-600 cursor-pointer"
+                title="Coincidencia anterior"
+              >
+                <ChevronUp className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => jumpToSearchMatch(1)}
+                className="p-1 rounded bg-slate-700 hover:bg-slate-600 cursor-pointer"
+                title="Siguiente coincidencia"
+              >
+                <ChevronDown className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+          {!isSearchingText && pdfSearchQuery.trim() && searchMatchPages.length === 0 && (
+            <span className="text-[11px] text-amber-300">Sin resultados</span>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setIsSearchOpen(false);
+              searchRunIdRef.current += 1;
+            }}
+            className="p-1 rounded hover:bg-slate-700 text-slate-300 cursor-pointer"
+            title="Cerrar búsqueda"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </form>
+      )}
 
       {Array.isArray(sheetNames) && sheetNames.length > 0 && (
         <div className="px-3 py-1.5 bg-slate-100 border-b border-slate-300 flex items-center gap-1.5 overflow-x-auto shrink-0">
@@ -595,6 +944,35 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
           })}
         </div>
       )}
+
+      <div className="relative flex-1 min-h-0 flex overflow-hidden">
+        {isOutlineOpen && (
+          <aside className="absolute md:static inset-y-0 left-0 z-20 w-64 max-w-[82vw] bg-white border-r border-slate-300 shadow-lg md:shadow-none flex flex-col shrink-0">
+            <div className="px-3 py-2 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50">
+              <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                <List className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Marcadores</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setIsOutlineOpen(false)}
+                className="p-1 rounded hover:bg-slate-200 text-slate-500 cursor-pointer"
+                title="Ocultar marcadores"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto p-2">
+              {outlineItems.length > 0 ? (
+                renderOutlineTree(outlineItems)
+              ) : (
+                <p className="text-[11px] text-slate-500 p-2">
+                  Este PDF no incluye marcadores internos.
+                </p>
+              )}
+            </div>
+          </aside>
+        )}
 
       <div
         ref={scrollContainerRef}
@@ -678,6 +1056,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             <span>Preparando área de visualización...</span>
           </div>
         )}
+      </div>
       </div>
     </div>
   );

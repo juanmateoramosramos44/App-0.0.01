@@ -285,7 +285,7 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
         }
       >
         <OnlyOfficeExcelViewer
-          key={`onlyoffice-universal-${stableFileId}-${stableVersion}`}
+          key={`onlyoffice-universal-${stableFileId}`}
           fileId={stableFileId}
           fileName={file.name}
           versionKey={stableVersion}
@@ -475,7 +475,7 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
                 }
               >
                 <OnlyOfficeExcelViewer
-                  key={`onlyoffice-universal-${file.id || file.storedFileId || file.name}-${file.sha256 || file.version || '0'}`}
+                  key={`onlyoffice-universal-${file.id || file.storedFileId || file.name}`}
                   fileId={file.id || file.storedFileId || ''}
                   fileName={file.name}
                   versionKey={file.sha256 || file.version || '0'}

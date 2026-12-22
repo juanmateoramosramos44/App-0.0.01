@@ -873,7 +873,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     persistUserExplorerPrefs(next);
   }, [persistUserExplorerPrefs]);
 
-  // Debounced recursive search (~250ms) across ALL folders & subfolders (metadata-only)
+  // Instant recursive search (150ms debounce, <50ms in-memory over lightweight metadata)
   useEffect(() => {
     const trimmed = searchInput.trim();
     if (!trimmed) {
@@ -881,10 +881,9 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
       setSearchState({ query: '', folders: [], documents: [], loading: false });
       return;
     }
-    setSearchState((prev) => ({ ...prev, loading: true }));
     const t = window.setTimeout(() => {
       setDebouncedSearchQuery(trimmed);
-    }, 250);
+    }, 150);
     return () => window.clearTimeout(t);
   }, [searchInput]);
 
@@ -1027,72 +1026,32 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     const q = debouncedSearchQuery.trim();
     if (!q) return;
 
-    const controller = new AbortController();
-    let cancelled = false;
+    const norm = normalizeSearchClient(q);
+    const localFolders = folders
+      .filter((f) => {
+        if (!f) return false;
+        const hay = normalizeSearchClient(`${f.name || ''} ${f.description || ''} ${f.category || ''} ${f.title || ''}`);
+        return hay.includes(norm);
+      })
+      .map((f) => {
+        const pid = getEffectiveParentId(f);
+        return {
+          ...f,
+          folderPath: pid ? (folderPathMap.get(pid) || 'Raíz') : 'Raíz'
+        };
+      });
+    const localDocs = documents
+      .filter((d) => {
+        if (!d) return false;
+        const hay = normalizeSearchClient(`${d.name || ''} ${d.title || ''} ${d.category || ''} ${d.notes || ''} ${(Array.isArray(d.tags) ? d.tags.join(' ') : '')}`);
+        return hay.includes(norm);
+      })
+      .map((d) => ({
+        ...d,
+        folderPath: d.folderId ? (folderPathMap.get(d.folderId) || 'Raíz') : 'Raíz'
+      }));
 
-    const runLocalFallback = () => {
-      const norm = normalizeSearchClient(q);
-      const localFolders = folders
-        .filter((f) => {
-          if (!f) return false;
-          const hay = normalizeSearchClient(`${f.name || ''} ${f.description || ''} ${f.category || ''}`);
-          return hay.includes(norm);
-        })
-        .map((f) => {
-          const pid = getEffectiveParentId(f);
-          return {
-            ...f,
-            folderPath: pid ? (folderPathMap.get(pid) || 'Raíz') : 'Raíz'
-          };
-        });
-      const localDocs = documents
-        .filter((d) => {
-          if (!d) return false;
-          const hay = normalizeSearchClient(`${d.name || ''} ${d.title || ''} ${d.category || ''} ${d.notes || ''}`);
-          return hay.includes(norm);
-        })
-        .map((d) => ({
-          ...d,
-          folderPath: d.folderId ? (folderPathMap.get(d.folderId) || 'Raíz') : 'Raíz'
-        }));
-      if (!cancelled) {
-        setSearchState({ query: q, folders: localFolders, documents: localDocs, loading: false });
-      }
-    };
-
-    void (async () => {
-      try {
-        const res = await fetch(`/api/equipment-docs/search?q=${encodeURIComponent(q)}`, {
-          credentials: 'same-origin',
-          cache: 'no-store',
-          signal: controller.signal
-        });
-        if (!res.ok) {
-          runLocalFallback();
-          return;
-        }
-        const json = await res.json().catch(() => null);
-        if (cancelled) return;
-        if (json?.ok && Array.isArray(json.folders) && Array.isArray(json.documents)) {
-          setSearchState({
-            query: q,
-            folders: json.folders,
-            documents: json.documents,
-            loading: false
-          });
-        } else {
-          runLocalFallback();
-        }
-      } catch (err: any) {
-        if (err?.name === 'AbortError' || cancelled) return;
-        runLocalFallback();
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
+    setSearchState({ query: q, folders: localFolders, documents: localDocs, loading: false });
   }, [debouncedSearchQuery, folders, documents, folderPathMap, getEffectiveParentId]);
 
   const entryFolderPathMap = useMemo(() => {
@@ -3585,7 +3544,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
           }
         >
           <OnlyOfficeExcelViewer
-            key={`onlyoffice-${currentDoc.id}__${currentDoc.sha256 || currentDoc.version || '0'}`}
+            key={`onlyoffice-${currentDoc.id}`}
             fileId={currentDoc.id}
             fileName={currentDoc.name}
             versionKey={String(currentDoc.sha256 || currentDoc.version || '0')}

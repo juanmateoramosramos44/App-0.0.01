@@ -3,9 +3,9 @@ import {
   extractIdbPhotoId
 } from './roundsOfflineDb';
 
-export const DEFAULT_MAX_PHOTO_BYTES = 300 * 1024; // Compresión equilibrada (~1280px, 0.78 calidad, <=300 KB)
-export const DEFAULT_CAPTURE_MAX_DIM = 1280;
-export const DEFAULT_CAPTURE_QUALITY = 0.78;
+export const DEFAULT_MAX_PHOTO_BYTES = 500 * 1024; // Compresión equilibrada (~1600px, 0.80 calidad, <=500 KB)
+export const DEFAULT_CAPTURE_MAX_DIM = 1600;
+export const DEFAULT_CAPTURE_QUALITY = 0.80;
 
 export interface ImageCompressionOptions {
   maxDimension?: number;
