@@ -258,9 +258,9 @@ if (DATABASE_URL) {
     pgPool = new Pool({
       connectionString: DATABASE_URL,
       ssl: isSsl ? { rejectUnauthorized: false } : undefined,
-      max: 20,
+      max: 25,
       idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 8000,
+      connectionTimeoutMillis: 10000,
     });
     pgPool.on('error', (err) => {
       console.warn("[PostgreSQL Pool] Warning / connection event:", err.message);
@@ -525,6 +525,9 @@ async function initPostgresSchema() {
           );
           CREATE INDEX IF NOT EXISTS idx_push_queue_status_retry ON push_delivery_queue(status, next_retry_at);
           CREATE INDEX IF NOT EXISTS idx_push_queue_user_pending ON push_delivery_queue(user_id, created_at DESC);
+          ALTER TABLE push_delivery_queue ADD COLUMN IF NOT EXISTS event_id TEXT;
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_push_queue_user_event_uniq ON push_delivery_queue(user_id, event_id) WHERE event_id IS NOT NULL;
+          CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications(user_id, created_at DESC);
           ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS id TEXT;
           ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS p256dh TEXT;
           ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS auth TEXT;
@@ -533,12 +536,14 @@ async function initPostgresSchema() {
           ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
           ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP;
           ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP;
+          CREATE INDEX IF NOT EXISTS idx_push_subscriptions_endpoint ON push_subscriptions(endpoint);
           CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user_active ON push_subscriptions(user_id, is_active);
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS stored_file_id VARCHAR(255);
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS original_xlsx_buffer BYTEA;
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS sha256 TEXT;
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1;
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS sort_order INTEGER;
+          ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS document_key TEXT;
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS last_saved_at TIMESTAMPTZ;
           ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS last_save_error TEXT;
           CREATE TABLE IF NOT EXISTS app_settings (
@@ -3827,27 +3832,36 @@ async function enqueueAndSendPushForUserServer(params: {
   body: string;
   url: string;
   tag?: string;
+  eventId?: string;
   excludeEndpoint?: string;
   timestamp?: number;
-}): Promise<{ queued: boolean; sent: boolean; skipped?: boolean }> {
+}): Promise<{ queued: boolean; sent: boolean; skipped?: boolean; duplicate?: boolean }> {
   const liveUser = await resolveAuthoritativeUserServer(params.userId);
   if (!liveUser || !canUserReceiveNotification(liveUser, params.eventType)) {
     return { queued: false, sent: false, skipped: true };
   }
 
-  const queueId = `pq-${params.notificationId}-${params.userId}`;
+  const rawEventId = params.eventId || params.tag || null;
+  const eventId = rawEventId ? String(rawEventId).trim().slice(0, 200) : null;
+  const queueId = eventId
+    ? `pq-${crypto.createHash('sha256').update(`${params.userId}::${eventId}`).digest('hex').slice(0, 24)}`
+    : `pq-${params.notificationId}-${params.userId}`;
   const safeUrl = sanitizeRelativePushUrlServer(params.url, '/');
-  const tag = params.tag || `notif-${params.notificationId}`;
+  const tag = eventId || params.tag || `notif-${params.notificationId}`;
   const ts = params.timestamp || Date.now();
 
   if (pgPool) {
     try {
-      await pgPool.query(
-        `INSERT INTO push_delivery_queue (id, notification_id, user_id, event_type, title, body, url, tag, status, attempts, next_retry_at, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-         ON CONFLICT (id) DO NOTHING`,
-        [queueId, params.notificationId, params.userId, params.eventType, params.title, params.body, safeUrl, tag]
+      const ins = await pgPool.query(
+        `INSERT INTO push_delivery_queue (id, notification_id, user_id, event_type, event_id, title, body, url, tag, status, attempts, next_retry_at, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+         ON CONFLICT DO NOTHING
+         RETURNING id`,
+        [queueId, params.notificationId, params.userId, params.eventType, eventId, params.title, params.body, safeUrl, tag]
       );
+      if (!ins.rows || ins.rows.length === 0) {
+        return { queued: true, sent: false, duplicate: true };
+      }
     } catch (qErr: any) {
       console.warn('[PushQueue] Insert warning:', qErr?.message || qErr);
     }
@@ -3878,17 +3892,19 @@ async function enqueueAndSendPushForUserServer(params: {
   const payload = JSON.stringify({
     id: params.notificationId,
     notificationId: params.notificationId,
+    eventId: eventId || tag,
     eventType: params.eventType,
     title: params.title,
     body: params.body,
     icon: '/pwa-192x192.png',
     badge: '/pwa-192x192.png',
-    tag: `notif-${params.notificationId}`,
+    tag,
     url: safeUrl,
     timestamp: ts,
     data: {
       id: params.notificationId,
       notificationId: params.notificationId,
+      eventId: eventId || tag,
       url: safeUrl,
       eventType: params.eventType
     }
@@ -3991,6 +4007,7 @@ async function createAndDispatchNotification(event: {
 
   const safeUrl = sanitizeRelativePushUrlServer(event.url, '/');
   const notificationIds: string[] = [];
+  const deterministicEventId = (event.tag || event.referenceId || '').trim() || undefined;
   for (const notif of created) {
     notificationIds.push(notif.id);
     void enqueueAndSendPushForUserServer({
@@ -4000,7 +4017,8 @@ async function createAndDispatchNotification(event: {
       title: notif.title,
       body: notif.message,
       url: safeUrl,
-      tag: event.tag || `notif-${notif.id}`,
+      tag: deterministicEventId || `notif-${notif.id}`,
+      eventId: deterministicEventId,
       excludeEndpoint: event.excludeEndpoint
     }).catch(() => {});
   }
@@ -4022,6 +4040,7 @@ async function dispatchPushNotificationServer(params: {
   icon?: string;
   badge?: string;
   tag?: string;
+  eventId?: string;
   url?: string;
   data?: any;
   excludeUserId?: string;
@@ -4037,6 +4056,7 @@ async function dispatchPushNotificationServer(params: {
     title,
     body,
     tag,
+    eventId,
     url,
     data,
     excludeUserId,
@@ -4048,6 +4068,7 @@ async function dispatchPushNotificationServer(params: {
   const store = getCachedData();
   const safeUrl = sanitizeRelativePushUrlServer(url, '/');
   const notifTimestamp = typeof timestamp === 'number' && !isNaN(timestamp) ? timestamp : Date.now();
+  const effectiveTag = String(eventId || tag || '').trim() || undefined;
   const notifId = `notif-${notifTimestamp}-${Math.random().toString(36).substr(2, 6)}`;
   const finalTitle = title || 'Mantenimiento Hotelero';
   const finalBody = body || 'Nueva actualización del sistema';
@@ -4055,6 +4076,7 @@ async function dispatchPushNotificationServer(params: {
     ...(data && typeof data === 'object' ? data : {}),
     url: safeUrl,
     notificationId: notifId,
+    ...(effectiveTag ? { eventId: effectiveTag, tag: effectiveTag } : {}),
     timestamp: notifTimestamp,
     ...(adminOnly ? { targetRole: 'admin' } : {}),
     ...(excludeUserId ? { excludeUserId } : {}),
@@ -4066,7 +4088,7 @@ async function dispatchPushNotificationServer(params: {
     title: finalTitle,
     body: finalBody,
     url: safeUrl,
-    tag: tag || notifId,
+    tag: effectiveTag || notifId,
     data: enrichedData,
     targetUserId: targetUserId || null,
     excludeUserId: excludeUserId || null,
@@ -4230,8 +4252,8 @@ async function dispatchPushNotificationServer(params: {
     title: finalTitle,
     body: finalBody,
     url: safeUrl,
-    referenceId: tag || notifId,
-    tag: tag || `push-${notifTimestamp}`,
+    referenceId: effectiveTag || notifId,
+    tag: effectiveTag || `push-${notifTimestamp}`,
     excludeEndpoint
   });
 
@@ -4431,7 +4453,7 @@ async function handleGetPendingPushNotifications(req: express.Request, res: expr
   if (pgPool) {
     try {
       const q = await pgPool.query(
-        `SELECT notification_id, event_type, title, body, url, tag, status, created_at
+        `SELECT notification_id, event_type, event_id, title, body, url, tag, status, created_at
          FROM push_delivery_queue
          WHERE user_id = $1
            AND status IN ('pending', 'sent')
@@ -4442,13 +4464,15 @@ async function handleGetPendingPushNotifications(req: express.Request, res: expr
       );
       for (const r of q.rows || []) {
         if (!canUserReceiveNotification(actor, String(r.event_type || ''))) continue;
+        const resolvedTag = r.event_id || r.tag || `notif-${r.notification_id}`;
         results.push({
           id: r.notification_id,
+          eventId: resolvedTag,
           category: r.event_type,
           title: r.title,
           body: r.body,
           url: sanitizeRelativePushUrlServer(r.url, '/'),
-          tag: `notif-${r.notification_id}`,
+          tag: resolvedTag,
           timestamp: r.created_at ? new Date(r.created_at).getTime() : Date.now(),
           createdAt: r.created_at
         });
@@ -8126,7 +8150,8 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
       const dbQ = await pgPool.query(
         `SELECT db.file_id, db.file_data, db.mime_type, db.size_bytes, db.sha256, db.original_filename, db.version, db.updated_at,
                 u.id AS doc_id, u.stored_file_id AS doc_sf_id, u.data->>'name' AS doc_name, u.data->>'type' AS doc_type,
-                u.data->>'originalExtension' AS doc_orig_ext, u.last_saved_at AS doc_last_saved_at, u.last_save_error AS doc_last_save_error
+                u.data->>'originalExtension' AS doc_orig_ext, u.document_key AS doc_key,
+                u.last_saved_at AS doc_last_saved_at, u.last_save_error AS doc_last_save_error
          FROM document_blobs db
          LEFT JOIN uploaded_documents u ON (u.id = db.file_id OR u.stored_file_id = db.file_id)
          WHERE db.file_id = $1 OR db.file_id = ('sf-' || $1)
@@ -8152,6 +8177,7 @@ async function resolveStoredDocumentBinary(id: string): Promise<{
               id: row.doc_id || row.file_id,
               name: row.doc_name || row.original_filename,
               version: Number(row.version || 1),
+              documentKey: row.doc_key || null,
               updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : undefined,
               lastSavedAt: row.doc_last_saved_at ? new Date(row.doc_last_saved_at).toISOString() : (row.updated_at ? new Date(row.updated_at).toISOString() : undefined),
               lastSaveError: row.doc_last_save_error || null
@@ -9283,8 +9309,9 @@ app.get("/api/onlyoffice/config/:fileId", async (req, res) => {
   const docVersion = Number(resolved.doc?.version || 1);
   const updatedMs = resolved.doc?.updatedAt ? new Date(resolved.doc.updatedAt).getTime() : Date.now();
   const checksumShort = String(resolved.checksum || '').slice(0, 12);
+  const persistedKey = typeof resolved.doc?.documentKey === 'string' ? resolved.doc.documentKey.trim() : '';
   const keyStamp = `v${docVersion}_${Number.isFinite(updatedMs) ? updatedMs : Date.now()}_${checksumShort || resolved.buffer.length}`;
-  const documentKey = sanitizeOnlyOfficeKey(fileId, keyStamp);
+  const documentKey = persistedKey || sanitizeOnlyOfficeKey(fileId, keyStamp);
 
   onlyOfficeStatusMap.set(fileId, {
     status: 'saved',
@@ -9496,6 +9523,7 @@ app.post("/api/onlyoffice/forcesave/:fileId", async (req, res) => {
 app.get("/api/onlyoffice/file/:fileId", async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
   const fileId = String(req.params.fileId || '').trim();
   const queryToken = String(req.query.token || '').trim();
   const { jwtSecret } = getOnlyOfficeEnv(req);
@@ -9670,6 +9698,10 @@ app.post("/api/onlyoffice/callback/:fileId", async (req, res) => {
             { entityType: 'onlyoffice_master', entityId: docId }
           );
         }
+        const nextDocumentKey = sanitizeOnlyOfficeKey(
+          docId,
+          `v${nextVersion}_${Date.now()}_${String(savedBin.checksum || '').slice(0, 10)}`
+        );
         updatedDoc = {
           ...(existingDoc || { id: docId }),
           id: docId,
@@ -9681,6 +9713,7 @@ app.post("/api/onlyoffice/callback/:fileId", async (req, res) => {
           sheetsModifiedAfterRaw: false,
           sha256: savedBin.checksum,
           version: nextVersion,
+          documentKey: nextDocumentKey,
           updatedAt: savedAtIso,
           lastSavedAt: savedAtIso
         };
@@ -9695,11 +9728,12 @@ app.post("/api/onlyoffice/callback/:fileId", async (req, res) => {
                  original_xlsx_buffer = $4,
                  sha256 = $5,
                  version = $6,
+                 document_key = $7,
                  last_saved_at = CURRENT_TIMESTAMP,
                  last_save_error = NULL,
                  updated_at = CURRENT_TIMESTAMP
              WHERE id = $1`,
-            [docId, JSON.stringify(updatedDoc), targetSfId, isSpreadsheet ? updatedBuffer : null, savedBin.checksum, nextVersion]
+            [docId, JSON.stringify(updatedDoc), targetSfId, isSpreadsheet ? updatedBuffer : null, savedBin.checksum, nextVersion, nextDocumentKey]
           );
         }
 
@@ -9709,11 +9743,12 @@ app.post("/api/onlyoffice/callback/:fileId", async (req, res) => {
 
       if (client) await client.query('COMMIT');
 
+      const committedKey = updatedDoc?.documentKey || incomingKey || null;
       const statusPayload = {
         status: 'saved' as const,
         lastSavedAt: savedAtIso,
         lastError: null,
-        lastKey: incomingKey || null,
+        lastKey: committedKey,
         version: nextVersion,
         sha256: savedBin.checksum
       };

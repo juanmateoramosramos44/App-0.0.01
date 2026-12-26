@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import JSZip from 'jszip';
 import DOMPurify from 'dompurify';
 import { useMaintenance } from '../../context/MaintenanceContext';
+import { acquireScrollLock } from '../../utils/scrollLock';
 import { DoubleConfirmDeleteModal } from '../common/DoubleConfirmDeleteModal';
 import { isAdminUserRecord } from '../../utils/taskVisibility';
 import {
@@ -1138,15 +1139,11 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     };
   }, []);
 
-  // Lock background scroll & support Escape close while any viewer modal is open
+  // Ref-counted scroll lock & Escape close while any viewer modal is open
   const hasViewerDoc = Boolean(draftDoc || storeDoc);
   useEffect(() => {
     if (!isViewerModalOpen || !hasViewerDoc) return;
-    const prevBodyOverflow = document.body.style.overflow;
-    const scrollContainer = document.getElementById('app-scroll-container');
-    const prevContainerOverflow = scrollContainer ? scrollContainer.style.overflow : '';
-    document.body.style.overflow = 'hidden';
-    if (scrollContainer) scrollContainer.style.overflow = 'hidden';
+    const releaseScrollLock = acquireScrollLock();
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setIsFullscreen(false);
@@ -1157,8 +1154,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
     document.addEventListener('keydown', onKeyDown);
     return () => {
       document.removeEventListener('keydown', onKeyDown);
-      document.body.style.overflow = prevBodyOverflow;
-      if (scrollContainer) scrollContainer.style.overflow = prevContainerOverflow;
+      releaseScrollLock();
     };
   }, [isViewerModalOpen, hasViewerDoc]);
 

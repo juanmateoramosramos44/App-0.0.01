@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Download, ExternalLink, Eye, FileText, Loader2, X } from 'lucide-react';
+import { acquireScrollLock } from '../../utils/scrollLock';
 
 const PdfCanvasViewer = lazy(() =>
   import('../hojasvida/PdfCanvasViewer').then((m) => ({ default: m.PdfCanvasViewer }))
@@ -65,17 +66,9 @@ export const UniversalPdfViewer: React.FC<UniversalPdfViewerProps> = ({
     setIframeReady(false);
   }, [inlineUrl, viewerMode]);
 
-  // Lock background scroll of both document.body and inner app scroll container while viewer is open
+  // Ref-counted scroll lock while fullscreen PDF viewer is open
   useEffect(() => {
-    const prevBodyOverflow = document.body.style.overflow;
-    const scrollContainer = document.getElementById('app-scroll-container');
-    const prevContainerOverflow = scrollContainer ? scrollContainer.style.overflow : '';
-    document.body.style.overflow = 'hidden';
-    if (scrollContainer) scrollContainer.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = prevBodyOverflow;
-      if (scrollContainer) scrollContainer.style.overflow = prevContainerOverflow;
-    };
+    return acquireScrollLock();
   }, []);
 
   useEffect(() => {

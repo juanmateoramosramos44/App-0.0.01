@@ -56,7 +56,7 @@ const AVAILABLE_MODULES = [
 ];
 
 export const UsersView: React.FC = () => {
-  const { users, addUser, updateUser, deleteUser, isCloudSynced, currentUser, isAdmin, canManageUsers, notify } = useMaintenance();
+  const { users, addUser, updateUser, deleteUser, isCloudSynced, isInitialSyncDone, currentUser, isAdmin, canManageUsers, notify } = useMaintenance();
 
   const [searchTerm, setSearchTerm] = useState('');
   const [roleFilter, setRoleFilter] = useState<'all' | UserRole>('all');
@@ -891,7 +891,22 @@ export const UsersView: React.FC = () => {
         })}
       </div>
 
-      {filteredUsers.length === 0 && (
+      {!isInitialSyncDone && users.length === 0 ? (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {[1, 2, 3, 4, 5, 6].map((idx) => (
+            <div key={idx} className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-xs space-y-3 animate-pulse">
+              <div className="flex items-center space-x-3">
+                <div className="w-11 h-11 rounded-2xl bg-slate-200 shrink-0" />
+                <div className="flex-1 space-y-2">
+                  <div className="h-3.5 bg-slate-200 rounded w-2/3" />
+                  <div className="h-2.5 bg-slate-100 rounded w-1/2" />
+                </div>
+              </div>
+              <div className="h-6 bg-slate-100 rounded-lg w-full" />
+            </div>
+          ))}
+        </div>
+      ) : filteredUsers.length === 0 && (
         <div className="bg-white rounded-3xl p-12 text-center border border-slate-200/90 shadow-xs space-y-3">
           <Users className="w-12 h-12 text-slate-300 mx-auto" />
           <h3 className="text-base font-bold text-slate-800">No se encontraron usuarios</h3>

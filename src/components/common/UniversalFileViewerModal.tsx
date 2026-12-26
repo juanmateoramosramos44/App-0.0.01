@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { acquireScrollLock } from '../../utils/scrollLock';
 import {
   X,
   Download,
@@ -164,18 +165,10 @@ export const UniversalFileViewerModal: React.FC<UniversalFileViewerModalProps> =
     setTextContent('');
   }, [file?.id, file?.url, file?.name]);
 
-  // Lock background scroll while any viewer modal is open
+  // Ref-counted scroll lock while any viewer modal is open
   useEffect(() => {
     if (!isOpen) return;
-    const prevBodyOverflow = document.body.style.overflow;
-    const scrollContainer = document.getElementById('app-scroll-container');
-    const prevContainerOverflow = scrollContainer ? scrollContainer.style.overflow : '';
-    document.body.style.overflow = 'hidden';
-    if (scrollContainer) scrollContainer.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = prevBodyOverflow;
-      if (scrollContainer) scrollContainer.style.overflow = prevContainerOverflow;
-    };
+    return acquireScrollLock();
   }, [isOpen]);
 
   // Keyboard shortcuts

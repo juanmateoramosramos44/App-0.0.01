@@ -1,7 +1,7 @@
 // public/sw.js
 // Service Worker para instalación PWA en Teléfono y Computador, soporte Offline y Notificaciones Push
 
-const CACHE_NAME = 'wake-maintenance-pwa-v13';
+const CACHE_NAME = 'wake-maintenance-pwa-v14';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -164,8 +164,14 @@ self.addEventListener('push', (event) => {
     }
 
     const notifId = data.id || (data.data && data.data.notificationId) || ('push-' + Date.now());
-    const dedupeKey = data.id || (data.data && data.data.notificationId) || data.tag;
-    if (dedupeKey && await isPushAlreadyDelivered(dedupeKey)) {
+    const eventTag = String(
+      data.eventId ||
+      data.event_id ||
+      (data.data && (data.data.eventId || data.data.event_id)) ||
+      data.tag ||
+      ('notif-' + String(notifId).replace(/^notif-/, ''))
+    );
+    if (eventTag && await isPushAlreadyDelivered(eventTag)) {
       return;
     }
 
@@ -177,13 +183,14 @@ self.addEventListener('push', (event) => {
       badge: data.badge || '/pwa-192x192.png',
       image: data.image || undefined,
       vibrate: [400, 120, 400, 120, 400],
-      tag: 'notif-' + String(notifId).replace(/^notif-/, ''),
+      tag: eventTag,
       data: {
         ...data,
         id: notifId,
+        eventId: eventTag,
         url: targetUrl
       },
-      renotify: true,
+      renotify: false,
       requireInteraction: true,
       silent: false,
       dir: 'auto',

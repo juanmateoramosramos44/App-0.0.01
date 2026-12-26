@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertCircle, CheckCircle2, Download, Loader2, RefreshCw, Save, X } from 'lucide-react';
+import { acquireScrollLock } from '../../utils/scrollLock';
 
 declare global {
   interface Window {
@@ -180,12 +181,14 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
   const [saveErrorText, setSaveErrorText] = useState<string>('');
   const [isDirty, setIsDirty] = useState<boolean>(false);
+  const [closeOverlayState, setCloseOverlayState] = useState<'idle' | 'saving' | 'error'>('idle');
 
   const editorInstanceRef = useRef<{ destroyEditor?: () => void } | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const hostContainerRef = useRef<HTMLDivElement | null>(null);
   const documentKeyRef = useRef<string>('');
   const lastVersionRef = useRef<number>(0);
+  const saveInFlightRef = useRef<Promise<boolean> | null>(null);
   const dirtyDebounceRef = useRef<number | null>(null);
 
   const effectiveDownloadUrl =
@@ -231,50 +234,67 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
 
   const triggerForceSave = useCallback(async (opts?: { forDownload?: boolean }): Promise<boolean> => {
     if (mode !== 'edit' || !fileId) return true;
-    const baseVersion = lastVersionRef.current;
-    setSaveErrorText('');
-    setSaveState(opts?.forDownload ? 'syncing_download' : 'saving');
-    try {
-      const resp = await fetch(`/api/onlyoffice/forcesave/${encodeURIComponent(fileId)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify({ key: documentKeyRef.current || undefined })
-      });
-      const json = await resp.json().catch(() => ({}));
-      if (!resp.ok || json.ok === false) {
-        setSaveState('error');
-        setSaveErrorText(json?.error || 'Error al guardar en BD');
-        return false;
-      }
-      if (json.noChanges) {
+    if (saveInFlightRef.current) {
+      return saveInFlightRef.current;
+    }
+
+    const runSave = async (): Promise<boolean> => {
+      const baseVersion = lastVersionRef.current;
+      setSaveErrorText('');
+      setSaveState(opts?.forDownload ? 'syncing_download' : 'saving');
+      try {
+        const resp = await fetch(`/api/onlyoffice/forcesave/${encodeURIComponent(fileId)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({ key: documentKeyRef.current || undefined })
+        });
+        const json = await resp.json().catch(() => ({}));
+        if (!resp.ok || json.ok === false) {
+          setSaveState('error');
+          setSaveErrorText(json?.error || 'Error al guardar cambios en la base de datos.');
+          return false;
+        }
+        if (json.noChanges) {
+          setIsDirty(false);
+          setSaveState('saved');
+          setLastSavedAt((prev) => prev || new Date().toISOString());
+          return true;
+        }
+        const committed = await pollCommitStatus(baseVersion, 12000);
+        if (committed === null) {
+          setSaveState('error');
+          setSaveErrorText('No se confirmó el guardado en la base de datos (tiempo agotado). Verifica la conexión e inténtalo de nuevo.');
+          return false;
+        }
+        if (committed.status === 'error') {
+          setSaveState('error');
+          setSaveErrorText(committed.lastError || 'Error al guardar cambios en la base de datos.');
+          return false;
+        }
+        if (committed.version && Number(committed.version) > baseVersion) {
+          lastVersionRef.current = Number(committed.version);
+        }
+        if (committed.lastSavedAt) {
+          setLastSavedAt(committed.lastSavedAt);
+        } else {
+          setLastSavedAt(new Date().toISOString());
+        }
         setIsDirty(false);
         setSaveState('saved');
-        setLastSavedAt((prev) => prev || new Date().toISOString());
         return true;
-      }
-      const committed = await pollCommitStatus(baseVersion, 9500);
-      if (committed?.status === 'error') {
+      } catch (err: any) {
         setSaveState('error');
-        setSaveErrorText(committed.lastError || 'Error al guardar en BD');
+        setSaveErrorText(err?.message || 'Error de red al guardar en la base de datos.');
         return false;
       }
-      if (committed?.version) {
-        lastVersionRef.current = committed.version;
-      }
-      if (committed?.lastSavedAt) {
-        setLastSavedAt(committed.lastSavedAt);
-      } else {
-        setLastSavedAt(new Date().toISOString());
-      }
-      setIsDirty(false);
-      setSaveState('saved');
-      return true;
-    } catch (err: any) {
-      setSaveState('error');
-      setSaveErrorText(err?.message || 'Error al guardar en BD');
-      return false;
-    }
+    };
+
+    const promise = runSave().finally(() => {
+      saveInFlightRef.current = null;
+    });
+    saveInFlightRef.current = promise;
+    return promise;
   }, [fileId, mode, pollCommitStatus]);
 
   // Keep iframe strictly matched to the flex viewport on every resize
@@ -293,17 +313,9 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
     };
   }, [syncIframeSize, status]);
 
-  // Lock background scroll while fullscreen viewer is mounted
+  // Ref-counted scroll lock while fullscreen viewer is mounted
   useEffect(() => {
-    const prevOverflow = document.body.style.overflow;
-    const scrollContainer = document.getElementById('app-scroll-container');
-    const prevContainerOverflow = scrollContainer ? scrollContainer.style.overflow : '';
-    document.body.style.overflow = 'hidden';
-    if (scrollContainer) scrollContainer.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = prevOverflow;
-      if (scrollContainer) scrollContainer.style.overflow = prevContainerOverflow;
-    };
+    return acquireScrollLock();
   }, []);
 
   // Periodic background forcesave when changes were detected while editing
@@ -490,9 +502,13 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
     };
   }, [fileId, mode, retrySeed, reactId]);
 
-  const handleDownload = async () => {
-    if (mode === 'edit' && isDirty) {
-      await triggerForceSave({ forDownload: true });
+  const handleDownload = useCallback(async () => {
+    if (mode === 'edit' && (isDirty || saveState === 'saving' || saveState === 'error')) {
+      const ok = await triggerForceSave({ forDownload: true });
+      if (!ok) {
+        setCloseOverlayState('error');
+        return;
+      }
     }
     if (onDownloadOriginal) {
       onDownloadOriginal();
@@ -506,14 +522,36 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
     document.body.appendChild(a);
     a.click();
     a.remove();
-  };
+  }, [effectiveDownloadUrl, fileName, isDirty, mode, onDownloadOriginal, saveState, triggerForceSave]);
 
-  const handleClose = async () => {
-    if (mode === 'edit' && isDirty) {
-      await triggerForceSave();
+  const handleClose = useCallback(async () => {
+    if (mode === 'edit' && (isDirty || saveState === 'saving' || saveState === 'error' || saveInFlightRef.current)) {
+      if (dirtyDebounceRef.current) {
+        window.clearTimeout(dirtyDebounceRef.current);
+        dirtyDebounceRef.current = null;
+      }
+      setCloseOverlayState('saving');
+      const ok = await triggerForceSave();
+      if (!ok) {
+        setCloseOverlayState('error');
+        return;
+      }
+      setCloseOverlayState('idle');
     }
     if (onClose) onClose();
-  };
+  }, [isDirty, mode, onClose, saveState, triggerForceSave]);
+
+  useEffect(() => {
+    if (!onClose) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        void handleClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleClose, onClose]);
 
   const savedClock = formatSaveTime(lastSavedAt);
 
@@ -625,6 +663,59 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-slate-100/95 text-slate-700 text-xs font-semibold z-10">
             <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
             <span>Cargando "{fileName}"...</span>
+          </div>
+        )}
+
+        {closeOverlayState !== 'idle' && (
+          <div className="absolute inset-0 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs z-30">
+            <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-md w-full p-6 text-center space-y-4">
+              {closeOverlayState === 'saving' ? (
+                <>
+                  <div className="w-12 h-12 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-center mx-auto">
+                    <Loader2 className="w-6 h-6 animate-spin text-emerald-600" />
+                  </div>
+                  <div className="space-y-1">
+                    <h5 className="text-sm font-extrabold text-slate-900">
+                      Guardando cambios en la base de datos...
+                    </h5>
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      Espera un momento mientras confirmamos la última versión de "{fileName}" en PostgreSQL antes de cerrar.
+                    </p>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="w-12 h-12 rounded-2xl bg-rose-50 border border-rose-200 flex items-center justify-center mx-auto">
+                    <AlertCircle className="w-6 h-6 text-rose-600" />
+                  </div>
+                  <div className="space-y-1">
+                    <h5 className="text-sm font-extrabold text-slate-900">
+                      No se pudo confirmar el guardado
+                    </h5>
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      {saveErrorText || 'Ocurrió un problema de red o el servidor aún no confirmó los cambios en la base de datos.'}
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleClose()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm cursor-pointer transition-colors"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Reintentar guardado</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCloseOverlayState('idle')}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer transition-colors"
+                    >
+                      <span>Seguir editando</span>
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         )}
 

@@ -239,18 +239,21 @@ export async function syncPendingPushNotificationsForUser(user: any): Promise<nu
     for (const item of list) {
       const id = String(item?.id || '').trim();
       if (!id) continue;
+      const eventTag = String(item?.eventId || item?.tag || `notif-${id}`).trim();
       ackIds.push(id);
-      if (deliveredIds.has(id)) continue;
+      if (deliveredIds.has(id) || deliveredIds.has(eventTag)) continue;
       markNotificationDelivered(id);
+      markNotificationDelivered(eventTag);
       if (Notification.permission === 'granted' && reg && typeof reg.showNotification === 'function') {
         try {
           await reg.showNotification(item.title || 'MantePro', {
             body: item.body || '',
             icon: '/pwa-192x192.png',
             badge: '/pwa-192x192.png',
-            tag: `notif-${id}`,
-            data: { id, url: item.url || '/' }
-          });
+            tag: eventTag,
+            renotify: false,
+            data: { id, eventId: eventTag, url: item.url || '/' }
+          } as NotificationOptions);
         } catch {}
       }
     }
@@ -364,6 +367,7 @@ export async function broadcastServerPushNotification(payload: {
   body: string;
   url?: string;
   tag?: string;
+  eventId?: string;
   icon?: string;
   excludeUserId?: string;
   excludeEmail?: string;
@@ -373,12 +377,15 @@ export async function broadcastServerPushNotification(payload: {
 }) {
   try {
     const excludeEndpoint = await getActivePushEndpoint();
+    const deterministicEventId = (payload.eventId || payload.tag || '').trim() || undefined;
 
     await fetch('/api/push/send', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         ...payload,
+        eventId: deterministicEventId,
+        tag: deterministicEventId || payload.tag,
         timestamp: Date.now(),
         excludeEndpoint
       })
@@ -484,11 +491,11 @@ export async function sendSystemNotification(title: string, options?: Notificati
       badge: '/pwa-192x192.png',
       vibrate: [300, 100, 300, 100, 300],
       requireInteraction: true,
-      renotify: true,
+      renotify: false,
       dir: 'auto',
       lang: 'es',
       silent: false,
-      tag: options?.tag || `maint-notify-${Date.now()}`,
+      tag: options?.data?.eventId || options?.tag || `maint-notify-${Date.now()}`,
       ...options
     };
 

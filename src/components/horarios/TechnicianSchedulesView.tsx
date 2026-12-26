@@ -206,6 +206,191 @@ export const getShiftPreset = (shiftType: string | undefined | null): ShiftPrese
   return SHIFT_PRESETS.personalizado || SHIFT_PRESETS.descanso;
 };
 
+interface ShiftCardTheme {
+  cardBg: string;
+  border: string;
+  accentBar: string;
+  avatarBg: string;
+  avatarText: string;
+  nameText: string;
+  subText: string;
+  badgeBg: string;
+  badgeText: string;
+  badgeBorder: string;
+  areaBg: string;
+  areaText: string;
+  areaBorder: string;
+  dotColor: string;
+}
+
+const SHIFT_CARD_THEMES: Record<string, ShiftCardTheme> = {
+  amber: {
+    cardBg: 'bg-amber-50/95 hover:bg-amber-50',
+    border: 'border-amber-300/90',
+    accentBar: 'border-l-amber-500',
+    avatarBg: 'bg-amber-500',
+    avatarText: 'text-white',
+    nameText: 'text-amber-950',
+    subText: 'text-amber-900/80',
+    badgeBg: 'bg-amber-200/80',
+    badgeText: 'text-amber-950',
+    badgeBorder: 'border-amber-400/70',
+    areaBg: 'bg-amber-100',
+    areaText: 'text-amber-900',
+    areaBorder: 'border-amber-300',
+    dotColor: 'bg-emerald-500'
+  },
+  blue: {
+    cardBg: 'bg-blue-50/95 hover:bg-blue-50',
+    border: 'border-blue-300/90',
+    accentBar: 'border-l-blue-600',
+    avatarBg: 'bg-blue-600',
+    avatarText: 'text-white',
+    nameText: 'text-blue-950',
+    subText: 'text-blue-900/80',
+    badgeBg: 'bg-blue-200/80',
+    badgeText: 'text-blue-950',
+    badgeBorder: 'border-blue-400/70',
+    areaBg: 'bg-blue-100',
+    areaText: 'text-blue-900',
+    areaBorder: 'border-blue-300',
+    dotColor: 'bg-emerald-500'
+  },
+  purple: {
+    cardBg: 'bg-purple-50/95 hover:bg-purple-50',
+    border: 'border-purple-300/90',
+    accentBar: 'border-l-purple-600',
+    avatarBg: 'bg-purple-600',
+    avatarText: 'text-white',
+    nameText: 'text-purple-950',
+    subText: 'text-purple-900/80',
+    badgeBg: 'bg-purple-200/80',
+    badgeText: 'text-purple-950',
+    badgeBorder: 'border-purple-400/70',
+    areaBg: 'bg-purple-100',
+    areaText: 'text-purple-900',
+    areaBorder: 'border-purple-300',
+    dotColor: 'bg-emerald-500'
+  },
+  emerald: {
+    cardBg: 'bg-emerald-50/95 hover:bg-emerald-50',
+    border: 'border-emerald-300/90',
+    accentBar: 'border-l-emerald-600',
+    avatarBg: 'bg-emerald-600',
+    avatarText: 'text-white',
+    nameText: 'text-emerald-950',
+    subText: 'text-emerald-900/80',
+    badgeBg: 'bg-emerald-200/80',
+    badgeText: 'text-emerald-950',
+    badgeBorder: 'border-emerald-400/70',
+    areaBg: 'bg-emerald-100',
+    areaText: 'text-emerald-900',
+    areaBorder: 'border-emerald-300',
+    dotColor: 'bg-emerald-500'
+  },
+  teal: {
+    cardBg: 'bg-teal-50/95 hover:bg-teal-50',
+    border: 'border-teal-300/90',
+    accentBar: 'border-l-teal-600',
+    avatarBg: 'bg-teal-600',
+    avatarText: 'text-white',
+    nameText: 'text-teal-950',
+    subText: 'text-teal-900/80',
+    badgeBg: 'bg-teal-200/80',
+    badgeText: 'text-teal-950',
+    badgeBorder: 'border-teal-400/70',
+    areaBg: 'bg-teal-100',
+    areaText: 'text-teal-900',
+    areaBorder: 'border-teal-300',
+    dotColor: 'bg-emerald-500'
+  },
+  cyan: {
+    cardBg: 'bg-cyan-50/95 hover:bg-cyan-50',
+    border: 'border-cyan-300/90',
+    accentBar: 'border-l-cyan-600',
+    avatarBg: 'bg-cyan-600',
+    avatarText: 'text-white',
+    nameText: 'text-cyan-950',
+    subText: 'text-cyan-900/80',
+    badgeBg: 'bg-cyan-200/80',
+    badgeText: 'text-cyan-950',
+    badgeBorder: 'border-cyan-400/70',
+    areaBg: 'bg-cyan-100',
+    areaText: 'text-cyan-900',
+    areaBorder: 'border-cyan-300',
+    dotColor: 'bg-emerald-500'
+  },
+  violet: {
+    cardBg: 'bg-violet-50/95 hover:bg-violet-50',
+    border: 'border-violet-300/90',
+    accentBar: 'border-l-violet-600',
+    avatarBg: 'bg-violet-600',
+    avatarText: 'text-white',
+    nameText: 'text-violet-950',
+    subText: 'text-violet-900/80',
+    badgeBg: 'bg-violet-200/80',
+    badgeText: 'text-violet-950',
+    badgeBorder: 'border-violet-400/70',
+    areaBg: 'bg-violet-100',
+    areaText: 'text-violet-900',
+    areaBorder: 'border-violet-300',
+    dotColor: 'bg-emerald-500'
+  },
+  pink: {
+    cardBg: 'bg-pink-50/95 hover:bg-pink-50',
+    border: 'border-pink-300/90',
+    accentBar: 'border-l-pink-600',
+    avatarBg: 'bg-pink-600',
+    avatarText: 'text-white',
+    nameText: 'text-pink-950',
+    subText: 'text-pink-900/80',
+    badgeBg: 'bg-pink-200/80',
+    badgeText: 'text-pink-950',
+    badgeBorder: 'border-pink-400/70',
+    areaBg: 'bg-pink-100',
+    areaText: 'text-pink-900',
+    areaBorder: 'border-pink-300',
+    dotColor: 'bg-emerald-500'
+  },
+  slate: {
+    cardBg: 'bg-slate-50/95 hover:bg-slate-50',
+    border: 'border-slate-300/90',
+    accentBar: 'border-l-slate-600',
+    avatarBg: 'bg-slate-600',
+    avatarText: 'text-white',
+    nameText: 'text-slate-900',
+    subText: 'text-slate-700',
+    badgeBg: 'bg-slate-200/80',
+    badgeText: 'text-slate-900',
+    badgeBorder: 'border-slate-300',
+    areaBg: 'bg-slate-100',
+    areaText: 'text-slate-800',
+    areaBorder: 'border-slate-300',
+    dotColor: 'bg-emerald-500'
+  },
+  indigo: {
+    cardBg: 'bg-indigo-50/95 hover:bg-indigo-50',
+    border: 'border-indigo-300/90',
+    accentBar: 'border-l-indigo-600',
+    avatarBg: 'bg-indigo-600',
+    avatarText: 'text-white',
+    nameText: 'text-indigo-950',
+    subText: 'text-indigo-900/80',
+    badgeBg: 'bg-indigo-200/80',
+    badgeText: 'text-indigo-950',
+    badgeBorder: 'border-indigo-400/70',
+    areaBg: 'bg-indigo-100',
+    areaText: 'text-indigo-900',
+    areaBorder: 'border-indigo-300',
+    dotColor: 'bg-emerald-500'
+  }
+};
+
+const getShiftCardTheme = (shiftType: string | undefined | null): ShiftCardTheme => {
+  const color = getShiftPreset(shiftType)?.color || 'indigo';
+  return SHIFT_CARD_THEMES[color] || SHIFT_CARD_THEMES.indigo;
+};
+
 export const getShiftWorkedHours = (sched: { shiftType?: ShiftType | string; startTime?: string; endTime?: string } | undefined | null): number => {
   if (!sched || !sched.shiftType || sched.shiftType === 'descanso' || sched.shiftType === 'vacaciones' || sched.shiftType === 'cumpleanos') return 0;
   if (sched.shiftType === 'stay' && (!sched.startTime || sched.startTime === '00:00') && (!sched.endTime || sched.endTime === '00:00')) return 0;
@@ -1788,7 +1973,33 @@ export const TechnicianSchedulesView: React.FC = () => {
         }
       }
     }
-    return Array.from(categoryMap.values());
+
+    const getShiftSortMinutes = (item: TechnicianSchedule): number => {
+      const cat = classifyShift(item);
+      const preset = getShiftPreset(cat) || getShiftPreset(item.shiftType);
+      let rawStart = (item.startTime || preset?.startTime || '08:00').trim();
+      if (cat === 'noche' && (rawStart === '09:00' || rawStart === '9:00')) {
+        rawStart = '21:00';
+      }
+      const mins = toMinutes(rawStart);
+      // Guardias 24h siempre van al inicio o después del primer turno según hora configurada
+      if (item.shiftType === 'guardia_24h' && (!item.startTime || item.startTime === '00:00')) {
+        return 0;
+      }
+      // Si es turno nocturno con hora de entrada temprano (ej. 00:00-04:59), ordenar tras el cierre del día (24h+)
+      if (cat === 'noche' && mins < 300) {
+        return mins + 1440;
+      }
+      return mins;
+    };
+
+    return Array.from(categoryMap.values()).sort((a, b) => {
+      const diff = getShiftSortMinutes(a) - getShiftSortMinutes(b);
+      if (diff !== 0) return diff;
+      const nameA = (a.technicianName || '').trim();
+      const nameB = (b.technicianName || '').trim();
+      return nameA.localeCompare(nameB, 'es', { sensitivity: 'base' });
+    });
   }, [schedules]);
 
   // Stats Counters for technicians currently on shift right now in real time
@@ -2124,37 +2335,64 @@ export const TechnicianSchedulesView: React.FC = () => {
             ))}
           </div>
         ) : activeTechniciansNow.length > 0 ? (
-          <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 pt-3 border-t border-slate-800">
-            {activeTechniciansNow.map(tech => (
-              <div 
-                key={tech.id} 
-                className="bg-slate-800/95 border border-slate-700/80 p-3 rounded-xl flex items-center justify-between gap-3 shadow-sm hover:border-indigo-500/50 transition-all"
-              >
-                <div className="flex items-center space-x-3 min-w-0">
-                  <div className="w-9 h-9 rounded-full bg-indigo-600 text-white font-bold flex items-center justify-center shrink-0 text-xs shadow-md ring-2 ring-emerald-500/50">
-                    {tech.technicianName.substring(0, 2).toUpperCase()}
-                  </div>
-                  <div className="min-w-0">
-                    <h4 className="text-xs font-bold text-white truncate flex items-center gap-1.5">
-                      <span>{tech.technicianName}</span>
-                      {tech.isOnCall && (
-                        <span className="px-1.5 py-0.2 text-[10px] bg-emerald-500/20 text-emerald-300 rounded border border-emerald-500/30">Turno Intermedio</span>
-                      )}
-                    </h4>
-                    <p className="text-[11px] text-slate-300 truncate">
-                      {tech.startTime} - {tech.endTime} • {getShiftPreset(tech.shiftType)?.label || tech.shiftType}
-                    </p>
-                  </div>
-                </div>
+          <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 pt-3 border-t border-slate-800/90">
+            {activeTechniciansNow.map(tech => {
+              const shiftKey = classifyShift(tech);
+              const preset = getShiftPreset(tech.shiftType || shiftKey);
+              const theme = getShiftCardTheme(tech.shiftType || shiftKey);
+              const shiftDisplayLabel = preset?.label || tech.shiftType || 'Turno';
+              const shiftShortLabel = shiftDisplayLabel.replace(/^Turno\s+/i, '').replace(/^Horario\s+/i, '');
+              const startLabel = tech.startTime || preset?.startTime || '--:--';
+              const endLabel = tech.endTime || preset?.endTime || '--:--';
+              const initials = (tech.technicianName || 'TC')
+                .trim()
+                .split(/\s+/)
+                .slice(0, 2)
+                .map(p => p.charAt(0).toUpperCase())
+                .join('') || 'TC';
 
-                <div className="text-right shrink-0">
-                  <span className="text-[10px] text-slate-400 block">Áreas:</span>
-                  <span className="text-[10px] font-semibold text-emerald-400 bg-emerald-950/60 px-2 py-0.5 rounded border border-emerald-500/30 inline-block max-w-[110px] truncate">
-                    {(tech.assignedAreas || ['General'])[0]}
-                  </span>
+              return (
+                <div
+                  key={tech.id}
+                  className={`${theme.cardBg} border ${theme.border} border-l-4 ${theme.accentBar} p-3 rounded-xl flex items-center justify-between gap-3 shadow-sm transition-all`}
+                >
+                  <div className="flex items-center space-x-3 min-w-0">
+                    <div className="relative shrink-0">
+                      <div className={`w-10 h-10 rounded-full ${theme.avatarBg} ${theme.avatarText} font-extrabold flex items-center justify-center text-xs shadow-sm ring-2 ring-white`}>
+                        {initials}
+                      </div>
+                      <span
+                        className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full ${theme.dotColor} ring-2 ring-white`}
+                        title="En turno ahora"
+                      />
+                    </div>
+                    <div className="min-w-0">
+                      <h4 className={`text-xs font-extrabold ${theme.nameText} truncate flex items-center gap-1.5`}>
+                        <span className="truncate">{tech.technicianName}</span>
+                        {tech.isOnCall && (
+                          <span className={`px-1.5 py-0.5 text-[10px] font-bold rounded border shrink-0 ${theme.badgeBg} ${theme.badgeText} ${theme.badgeBorder}`}>
+                            Apoyo
+                          </span>
+                        )}
+                      </h4>
+                      <div className="mt-1 flex items-center flex-wrap gap-1.5">
+                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold leading-tight ${theme.badgeBg} ${theme.badgeText} ${theme.badgeBorder}`}>
+                          <span>{preset?.icon || '🕒'}</span>
+                          <span>{shiftShortLabel} · {startLabel} - {endLabel}</span>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="text-right shrink-0">
+                    <span className={`text-[10px] font-semibold block ${theme.subText}`}>Áreas:</span>
+                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded border inline-block max-w-[105px] truncate ${theme.areaBg} ${theme.areaText} ${theme.areaBorder}`}>
+                      {(tech.assignedAreas || ['General'])[0]}
+                    </span>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         ) : (
           <div className="mt-3 p-3 bg-amber-500/10 border border-amber-500/20 rounded-xl text-xs text-amber-300 flex items-center space-x-2">

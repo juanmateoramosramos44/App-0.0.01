@@ -5939,7 +5939,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           notify(`🔄 📋 Ronda Iniciada: ${techName} ha iniciado la ronda (${shiftLabel})`);
           sendSystemNotification(`🔄 Ronda de Inspección Iniciada`, {
             body: `${techName} inició la ronda técnica de cuartos de máquinas y bombas (${shiftLabel}).`,
-            tag: `round-started-${newRound.id}`,
+            tag: `round-start-${newRound.id}`,
             icon: '/pwa-192x192.png'
           });
           playAlertSound();
@@ -5968,7 +5968,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           notify(`📋 ✅ Ronda Guardada: ${techName} finalizó y cargó la ronda (${shiftLabel})`);
           sendSystemNotification(`📋 ✅ Ronda Técnica Guardada`, {
             body: `Ronda finalizada por ${techName}\n• Turno: ${shiftLabel}\n• Cumplimiento: ${newRound.compliancePercentage || 100}%\n• Anomalías detectadas: ${anomaliesCount}`,
-            tag: `round-completed-${newRound.id}`,
+            tag: `round-close-${newRound.id}`,
             icon: '/pwa-192x192.png'
           });
           playAlertSound();
@@ -8240,6 +8240,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       title: `⚠️ Nueva Avería / Incidencia Reportada`,
       body: `${newIncident.title}\nÁrea: ${newIncident.area || 'Hotel'}\nPrioridad: ${newIncident.severity || 'media'}`,
       url: '/?tab=averias',
+      eventId: `incident-${newIncident.id}`,
       tag: `incident-${newIncident.id}`,
       excludeUserId: currentUser?.id,
       excludeEmail: currentUser?.email
@@ -8271,11 +8272,6 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     notify('Estado del inconveniente actualizado');
 
     if ((data.status as string) === 'solucionado' || (data.status as string) === 'resuelto') {
-      sendSystemNotification('✅ 👏 Inconveniente Solucionado', {
-        body: `"${targetInc?.title || 'Inconveniente'}" en ${targetInc?.area || 'Hotel'} fue marcado como solucionado.\n• Resuelto por: ${data.resolvedBy || currentUserRef.current?.displayName || 'Técnico'}`,
-        tag: `inc-solved-${id}`,
-        icon: '/pwa-192x192.png'
-      });
       playAlertSound();
 
       broadcastServerPushNotification({
@@ -8283,6 +8279,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         title: '✅ 👏 Avería / Inconveniente Solucionado',
         body: `"${targetInc?.title || 'Inconveniente'}" en ${targetInc?.area || 'Hotel'} fue marcado como solucionado por ${data.resolvedBy || currentUserRef.current?.displayName || 'un compañero'}.`,
         url: '/?tab=averias',
+        eventId: `inc-solved-${id}`,
         tag: `inc-solved-${id}`,
         excludeUserId: currentUser?.id,
         excludeEmail: currentUser?.email
@@ -11461,7 +11458,8 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       title: '🔄 Ronda de Inspección Iniciada',
       body: `${techName} inició la ronda técnica de cuartos de máquinas y bombas (${shiftLabel}).`,
       url: '/?tab=rondas',
-      tag: `round-started-${newRound.id}`,
+      eventId: `round-start-${newRound.id}`,
+      tag: `round-start-${newRound.id}`,
       excludeUserId: currentUser?.id,
       excludeEmail: currentUser?.email
     });
@@ -12470,17 +12468,13 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         const compShift = authoritativeRound.shift === 'manana' ? 'Turno Mañana' : authoritativeRound.shift === 'tarde' ? 'Turno Tarde' : 'Turno Noche';
         const anomaliesCount = authoritativeRound.anomaliesCount || (authoritativeRound.anomalies ? authoritativeRound.anomalies.length : 0);
 
-        sendSystemNotification('📋 ✅ Ronda Guardada en Base de Datos', {
-          body: `Ronda finalizada por ${signature || currentActive.technicianName}.\n• Turno: ${compShift}\n• Puntos confirmados: ${savedCheckpointsCount}/${authoritativeRound.checkpoints.length}`,
-          tag: `round-saved-${authoritativeRound.id}`,
-          icon: '/pwa-192x192.png'
-        });
         broadcastServerPushNotification({
           category: 'rondas',
           title: '📋 ✅ Ronda Técnica Guardada',
           body: `Ronda finalizada por ${signature || currentActive.technicianName} (${compShift})\n• Cumplimiento: 100%\n• Anomalías detectadas: ${anomaliesCount}`,
           url: '/?tab=rondas',
-          tag: `round-completed-${authoritativeRound.id}`,
+          eventId: `round-close-${authoritativeRound.id}`,
+          tag: `round-close-${authoritativeRound.id}`,
           excludeUserId: currentUser?.id,
           excludeEmail: currentUser?.email
         });
