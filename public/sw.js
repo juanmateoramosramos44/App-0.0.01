@@ -1,7 +1,7 @@
 // public/sw.js
 // Service Worker para instalación PWA en Teléfono y Computador, soporte Offline y Notificaciones Push
 
-const CACHE_NAME = 'wake-maintenance-pwa-v14';
+const CACHE_NAME = 'wake-maintenance-pwa-v15';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -430,7 +430,7 @@ self.addEventListener('sync', (event) => {
   }
 });
 
-function sanitizeSwRelativeUrl(rawUrl, fallbackTaskId) {
+function sanitizeSwRelativeUrl(rawUrl, fallbackParams = {}) {
   let candidate = typeof rawUrl === 'string' ? rawUrl.trim() : '/';
   if (!candidate.startsWith('/') || candidate.startsWith('//')) {
     candidate = '/';
@@ -440,11 +440,18 @@ function sanitizeSwRelativeUrl(rawUrl, fallbackTaskId) {
     if (parsed.origin !== self.location.origin) {
       return '/';
     }
-    if (fallbackTaskId && !parsed.searchParams.get('taskId')) {
-      if (!parsed.searchParams.get('tab')) {
-        parsed.searchParams.set('tab', 'tareas');
-      }
-      parsed.searchParams.set('taskId', String(fallbackTaskId));
+    const { taskId, requestId, roundId } = fallbackParams || {};
+    if (taskId && !parsed.searchParams.get('taskId')) {
+      if (!parsed.searchParams.get('tab')) parsed.searchParams.set('tab', 'tareas');
+      parsed.searchParams.set('taskId', String(taskId));
+    }
+    if (requestId && !parsed.searchParams.get('requestId')) {
+      if (!parsed.searchParams.get('tab')) parsed.searchParams.set('tab', 'solicitudes');
+      parsed.searchParams.set('requestId', String(requestId));
+    }
+    if (roundId && !parsed.searchParams.get('roundId')) {
+      if (!parsed.searchParams.get('tab')) parsed.searchParams.set('tab', 'rondas');
+      parsed.searchParams.set('roundId', String(roundId));
     }
     return parsed.pathname + parsed.search;
   } catch (e) {
@@ -457,14 +464,28 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const rawData = event.notification.data || {};
   const nestedData = (rawData.data && typeof rawData.data === 'object') ? rawData.data : {};
-  const fallbackTaskId = rawData.taskId || nestedData.taskId || (String(rawData.url || '').includes('tab=tareas') ? nestedData.id : null) || null;
-  const targetUrl = sanitizeSwRelativeUrl(rawData.url || nestedData.url || '/', fallbackTaskId);
+  const rawUrlStr = String(rawData.url || nestedData.url || '');
+  const entityType = String(rawData.entityType || nestedData.entityType || rawData.type || nestedData.type || '').toLowerCase();
+  const entityId = rawData.entityId || nestedData.entityId || nestedData.id || null;
+
+  const fallbackTaskId = rawData.taskId || nestedData.taskId || (rawUrlStr.includes('tab=tareas') || entityType.includes('task') || entityType.includes('tarea') ? entityId : null) || null;
+  const fallbackRequestId = rawData.requestId || nestedData.requestId || (rawUrlStr.includes('tab=solicitudes') || entityType.includes('request') || entityType.includes('solicitud') ? entityId : null) || null;
+  const fallbackRoundId = rawData.roundId || nestedData.roundId || (rawUrlStr.includes('tab=rondas') || entityType.includes('round') || entityType.includes('ronda') ? entityId : null) || null;
+
+  const targetUrl = sanitizeSwRelativeUrl(rawData.url || nestedData.url || '/', {
+    taskId: fallbackTaskId,
+    requestId: fallbackRequestId,
+    roundId: fallbackRoundId
+  });
+
   let resolvedTaskId = fallbackTaskId;
+  let resolvedRequestId = fallbackRequestId;
+  let resolvedRoundId = fallbackRoundId;
   try {
     const parsedTarget = new URL(targetUrl, self.location.origin);
-    if (parsedTarget.searchParams.get('taskId')) {
-      resolvedTaskId = parsedTarget.searchParams.get('taskId');
-    }
+    if (parsedTarget.searchParams.get('taskId')) resolvedTaskId = parsedTarget.searchParams.get('taskId');
+    if (parsedTarget.searchParams.get('requestId')) resolvedRequestId = parsedTarget.searchParams.get('requestId');
+    if (parsedTarget.searchParams.get('roundId')) resolvedRoundId = parsedTarget.searchParams.get('roundId');
   } catch (e) {}
 
   event.waitUntil(
@@ -472,7 +493,13 @@ self.addEventListener('notificationclick', (event) => {
       for (let i = 0; i < clientList.length; i++) {
         const client = clientList[i];
         if ('focus' in client) {
-          client.postMessage({ type: 'NAVIGATE_TAB', url: targetUrl, taskId: resolvedTaskId || null });
+          client.postMessage({
+            type: 'NAVIGATE_TAB',
+            url: targetUrl,
+            taskId: resolvedTaskId || null,
+            requestId: resolvedRequestId || null,
+            roundId: resolvedRoundId || null
+          });
           return client.focus();
         }
       }

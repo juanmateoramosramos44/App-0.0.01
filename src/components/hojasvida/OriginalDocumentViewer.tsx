@@ -110,6 +110,7 @@ interface OriginalDocumentViewerProps {
   activeFolderId: string | null;
   onSelectFolder: (folderId: string | null) => void;
   canDeleteRecords?: boolean;
+  canEditDocuments?: boolean;
 }
 
 const FOLDER_COLOR_STYLES: Record<string, { bg: string; text: string; border: string; badge: string }> = {
@@ -541,7 +542,8 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
   onDeleteFolder,
   activeFolderId,
   onSelectFolder,
-  canDeleteRecords = true
+  canDeleteRecords = true,
+  canEditDocuments = true
 }) => {
   const {
     notify,
@@ -2034,59 +2036,55 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
           }
         }}
       />
-      {/* Top Action Header */}
-      <div className="bg-white rounded-2xl p-4 border border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
-            <FileSpreadsheet className="w-5 h-5" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <h3 className="text-sm font-bold text-slate-900">
-                Archivero de Carpetas y Visor Interno
-              </h3>
-              <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 tabular-nums">
-                {documents.length} {documents.length === 1 ? 'archivo' : 'archivos'} • PostgreSQL
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Sube archivos Excel, PDF, Word, imágenes o cualquier documento. Haz clic en cualquier archivo para abrirlo dentro de la aplicación.
-            </p>
-          </div>
+      {/* Compact Single-Row Action Bar right above folders */}
+      <div className="bg-white rounded-xl px-3 py-2 border border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0" />
+          <h3 className="text-sm font-bold text-slate-900 truncate">Hojas de Vida</h3>
+          <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-600 tabular-nums whitespace-nowrap">
+            {documents.length}
+          </span>
+          {!canEditDocuments && (
+            <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200 whitespace-nowrap">
+              Solo lectura
+            </span>
+          )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-
-          {strictCanDelete && documents.length > 0 && onClearAllDocuments && (
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {strictCanDelete && canEditDocuments && documents.length > 0 && onClearAllDocuments && (
             <button
               type="button"
               onClick={() => setPendingDeleteAction({ kind: 'clear_all', count: documents.length })}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="Vaciar archivos"
             >
-              <Trash2 className="w-3.5 h-3.5 text-rose-600" />
-              <span>Vaciar ({documents.length})</span>
+              <Trash2 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Vaciar</span>
             </button>
           )}
 
-          {onTriggerCreateExcel && (
+          {canEditDocuments && onTriggerCreateExcel && (
             <button
               type="button"
               onClick={onTriggerCreateExcel}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <FilePlus2 className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Nuevo Excel</span>
+              <span>Crear Excel</span>
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={onTriggerUpload}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-colors bg-emerald-600 hover:bg-emerald-700 text-white whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Upload className="w-3.5 h-3.5" />
-            <span>Subir Archivo {activeFolder ? `a "${activeFolder.name}"` : ''}</span>
-          </button>
+          {canEditDocuments && (
+            <button
+              type="button"
+              onClick={onTriggerUpload}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors bg-emerald-600 hover:bg-emerald-700 text-white whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>Subir</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -2142,14 +2140,16 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
             <span className="text-xs text-slate-500 font-medium tabular-nums">
               {childFolders.length} {childFolders.length === 1 ? 'subcarpeta' : 'subcarpetas'} • {currentFolderDocuments.length} {currentFolderDocuments.length === 1 ? 'archivo' : 'archivos'}
             </span>
-            <button
-              type="button"
-              onClick={() => openNewFolderModal(activeFolderId)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <FolderPlus className="w-3.5 h-3.5" />
-              <span>+ Nueva Subcarpeta</span>
-            </button>
+            {canEditDocuments && (
+              <button
+                type="button"
+                onClick={() => openNewFolderModal(activeFolderId)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                <span>+ Nueva Subcarpeta</span>
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -2490,14 +2490,16 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                 )}
               </div>
 
-              <button
-                type="button"
-                onClick={() => openNewFolderModal(activeFolderId || null)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <FolderPlus className="w-3.5 h-3.5" />
-                <span>{activeFolder ? 'Nueva Subcarpeta' : 'Nueva Carpeta'}</span>
-              </button>
+              {canEditDocuments && (
+                <button
+                  type="button"
+                  onClick={() => openNewFolderModal(activeFolderId || null)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <FolderPlus className="w-3.5 h-3.5" />
+                  <span>{activeFolder ? 'Nueva Subcarpeta' : 'Nueva Carpeta'}</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -3230,7 +3232,7 @@ export const OriginalDocumentViewer: React.FC<OriginalDocumentViewerProps> = ({
                           if (vType === 'image' && doc.rawBase64) {
                             return (
                               <div className="rounded-xl bg-white border border-slate-200 p-2 flex justify-center">
-                                <img src={doc.rawBase64} alt={doc.name} className="max-h-44 object-contain rounded-lg" />
+                                <img src={doc.rawBase64} alt={doc.name} loading="lazy" decoding="async" className="max-h-44 object-contain rounded-lg" />
                               </div>
                             );
                           }

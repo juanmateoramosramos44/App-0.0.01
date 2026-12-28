@@ -38,6 +38,7 @@ import {
   BookOpen
 } from 'lucide-react';
 import { DoubleConfirmDeleteModal } from '../common/DoubleConfirmDeleteModal';
+import { formatPresenceStatus, isPrincipalAdminUser, normalizeModuleId } from '../../utils/modulePermissions';
 
 const safeLower = (val: unknown): string => String(val ?? '').toLowerCase().trim();
 
@@ -120,6 +121,7 @@ export const UsersView: React.FC = () => {
     notifyRoundInProgress: false,
     notificaciones_activas: true
   });
+  const [formModulePermissions, setFormModulePermissions] = useState<Record<string, 'view' | 'edit'>>({});
   const [formStatus, setFormStatus] = useState<'active' | 'inactive'>('active');
   const [formError, setFormError] = useState('');
 
@@ -155,6 +157,19 @@ export const UsersView: React.FC = () => {
       notifyTasks: true,
       notifyIncidents: true,
       notificaciones_activas: true
+    });
+    setFormModulePermissions({
+      dashboard: 'edit',
+      rondas: 'edit',
+      bitacora: 'edit',
+      contadores: 'edit',
+      hojas_vida: 'edit',
+      incidencias: 'edit',
+      solicitudes: 'edit',
+      tareas: 'edit',
+      horarios: 'view',
+      usuarios: 'view',
+      configuraciones: 'view'
     });
     setFormStatus('active');
     setFormError('');
@@ -213,6 +228,25 @@ export const UsersView: React.FC = () => {
         : (user.notifyIncidents !== undefined ? !!user.notifyIncidents : true),
       notificaciones_activas: isMasterNotifyOn
     });
+    const existingModPerms = user.modulePermissions || user.permissions?.modulePermissions || {};
+    const hydratedModPerms: Record<string, 'view' | 'edit'> = {};
+    for (const m of AVAILABLE_MODULES) {
+      const explicitVal = existingModPerms[m.id] || existingModPerms[normalizeModuleId(m.id)];
+      if (m.id === 'usuarios' && isPrincipalAdminUser(user)) {
+        hydratedModPerms[m.id] = 'edit';
+      } else if (explicitVal === 'view' || explicitVal === 'edit') {
+        hydratedModPerms[m.id] = explicitVal;
+      } else if (m.id === 'horarios') {
+        hydratedModPerms[m.id] = user.role === 'admin' ? 'edit' : 'view';
+      } else if (m.id === 'configuraciones') {
+        hydratedModPerms[m.id] = user.permissions?.canEditSettings ? 'edit' : (user.role === 'admin' ? 'edit' : 'view');
+      } else if (m.id === 'usuarios') {
+        hydratedModPerms[m.id] = user.permissions?.canManageUsers ? 'edit' : (user.role === 'admin' ? 'edit' : 'view');
+      } else {
+        hydratedModPerms[m.id] = 'edit';
+      }
+    }
+    setFormModulePermissions(hydratedModPerms);
     setFormStatus(user.status);
     setFormError('');
     setIsCreateModalOpen(true);
@@ -292,6 +326,34 @@ export const UsersView: React.FC = () => {
         notificaciones_activas: true
       });
     }
+    const nextModPerms: Record<string, 'view' | 'edit'> = {};
+    for (const m of AVAILABLE_MODULES) {
+      if (role === 'admin') {
+        nextModPerms[m.id] = 'edit';
+      } else if (m.id === 'horarios' || m.id === 'usuarios' || m.id === 'configuraciones') {
+        nextModPerms[m.id] = 'view';
+      } else {
+        nextModPerms[m.id] = 'edit';
+      }
+    }
+    setFormModulePermissions(nextModPerms);
+  };
+
+  const setModuleAccessLevel = (moduleId: string, level: 'view' | 'edit') => {
+    if (moduleId === 'usuarios' && editingUser && isPrincipalAdminUser(editingUser)) {
+      notify('🔒 El administrador principal siempre conserva permiso de edición en Usuarios.');
+      return;
+    }
+    setFormModulePermissions(prev => ({ ...prev, [moduleId]: level }));
+    if (moduleId === 'configuraciones') {
+      setFormPermissions(p => ({ ...p, canEditSettings: level === 'edit' }));
+    }
+    if (moduleId === 'usuarios') {
+      setFormPermissions(p => ({ ...p, canManageUsers: level === 'edit' }));
+    }
+    if (moduleId === 'rondas') {
+      setFormPermissions(p => ({ ...p, canStartRounds: level === 'edit' }));
+    }
   };
 
   const toggleSection = (sectionId: string) => {
@@ -346,6 +408,15 @@ export const UsersView: React.FC = () => {
       return;
     }
 
+    const cleanModulePermissions: Record<string, 'view' | 'edit'> = {};
+    for (const m of AVAILABLE_MODULES) {
+      const val = formModulePermissions[m.id];
+      cleanModulePermissions[m.id] = val === 'view' ? 'view' : 'edit';
+    }
+    if (editingUser && isPrincipalAdminUser(editingUser)) {
+      cleanModulePermissions.usuarios = 'edit';
+    }
+
     const finalPermissions: UserPermissions = {
       canEditSettings: Boolean(formPermissions.canEditSettings),
       canDeleteRecords: Boolean(formPermissions.canDeleteRecords),
@@ -356,7 +427,8 @@ export const UsersView: React.FC = () => {
       notifyRequests: formPermissions.notifyRequests !== undefined ? Boolean(formPermissions.notifyRequests) : true,
       notifyTasks: formPermissions.notifyTasks !== undefined ? Boolean(formPermissions.notifyTasks) : true,
       notifyIncidents: formPermissions.notifyIncidents !== undefined ? Boolean(formPermissions.notifyIncidents) : true,
-      notificaciones_activas: Boolean(formNotifyActive)
+      notificaciones_activas: Boolean(formNotifyActive),
+      modulePermissions: cleanModulePermissions
     };
 
     const finalSections = [...formSections];
@@ -373,6 +445,7 @@ export const UsersView: React.FC = () => {
           visibleSections: finalSections,
           bitacoraPermissionExplicit: true,
           permissions: finalPermissions,
+          modulePermissions: cleanModulePermissions,
           canStartRounds: finalPermissions.canStartRounds,
           notifyRoundInProgress: finalPermissions.notifyRoundInProgress,
           notifyRounds: finalPermissions.notifyRounds,
@@ -393,6 +466,7 @@ export const UsersView: React.FC = () => {
           visibleSections: finalSections,
           bitacoraPermissionExplicit: true,
           permissions: finalPermissions,
+          modulePermissions: cleanModulePermissions,
           canStartRounds: finalPermissions.canStartRounds,
           notifyRoundInProgress: finalPermissions.notifyRoundInProgress,
           notifyRounds: finalPermissions.notifyRounds,
@@ -446,46 +520,15 @@ export const UsersView: React.FC = () => {
     }
   };
 
-  // Helper para verificar el estado de conexión en vivo del usuario (umbral estricto de 45s)
+  // Helper para verificar el estado de conexión en vivo del usuario (umbral estricto de 90s y hora America/Bogota)
   const checkIsUserOnline = (u: User): { isOnline: boolean; label: string; timeText: string } => {
-    const isMe = currentUser && (u.id === currentUser.id || (safeLower(u.email) && safeLower(u.email) === safeLower(currentUser.email)));
-    if (isMe) {
-      return { isOnline: true, label: 'Conectado (Tu sesión actual)', timeText: 'Activo ahora' };
-    }
-
+    const isMe = Boolean(
+      currentUser && (u.id === currentUser.id || (safeLower(u.email) && safeLower(u.email) === safeLower(currentUser.email)))
+    );
     const livePresence = presenceMap[u.id];
     const effectiveLastSeen = livePresence?.lastSeenAt ?? u.lastSeenAt;
     const effectiveOnlineFlag = livePresence !== undefined ? livePresence.isOnline : u.isOnline;
-
-    if (!effectiveLastSeen) {
-      return { isOnline: false, label: 'Desconectado', timeText: 'Sin conexión reciente' };
-    }
-
-    const lastTime = new Date(effectiveLastSeen).getTime();
-    if (isNaN(lastTime)) {
-      return { isOnline: false, label: 'Desconectado', timeText: 'Sin conexión reciente' };
-    }
-
-    const diffMs = Math.max(0, nowTick - lastTime);
-    if (effectiveOnlineFlag === true && diffMs <= 45000) {
-      return { isOnline: true, label: 'Conectado', timeText: 'Activo ahora' };
-    }
-
-    const diffMins = Math.floor(diffMs / 60000);
-    if (diffMins < 1) {
-      return { isOnline: false, label: 'Desconectado', timeText: 'Desconectado hace menos de 1 min' };
-    }
-    if (diffMins < 60) {
-      return { isOnline: false, label: 'Desconectado', timeText: `Desconectado hace ${diffMins} min` };
-    }
-    if (diffMins < 1440) {
-      const hours = Math.floor(diffMins / 60);
-      const mins = diffMins % 60;
-      const formatted = mins > 0 ? `Hace ${hours} h ${mins} min` : `Hace ${hours} h`;
-      return { isOnline: false, label: 'Desconectado', timeText: formatted };
-    }
-    const days = Math.floor(diffMins / 1440);
-    return { isOnline: false, label: 'Desconectado', timeText: days === 1 ? 'Hace 1 día' : `Hace ${days} días` };
+    return formatPresenceStatus(effectiveOnlineFlag, effectiveLastSeen, nowTick, isMe);
   };
 
   const totalUsers = users.length;
@@ -1122,28 +1165,73 @@ export const UsersView: React.FC = () => {
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-3 rounded-2xl border border-slate-200 bg-slate-50">
                     {AVAILABLE_MODULES.map(mod => {
                       const isChecked = formSections.includes(mod.id);
+                      const isLockedPrincipalUsers = Boolean(
+                        mod.id === 'usuarios' && editingUser && isPrincipalAdminUser(editingUser)
+                      );
+                      const accessLevel: 'view' | 'edit' = isLockedPrincipalUsers
+                        ? 'edit'
+                        : (formModulePermissions[mod.id] === 'view' ? 'view' : 'edit');
 
                       return (
                         <div
                           key={mod.id}
-                          onClick={() => toggleSection(mod.id)}
-                          className={`p-2.5 rounded-xl border flex items-center space-x-3 cursor-pointer transition-all ${
-                            isChecked 
-                              ? 'bg-white border-blue-300 shadow-xs ring-1 ring-blue-500/20' 
+                          onClick={() => {
+                            if (isLockedPrincipalUsers) return;
+                            toggleSection(mod.id);
+                          }}
+                          className={`p-2.5 rounded-xl border flex flex-col gap-2 transition-all ${
+                            isLockedPrincipalUsers ? 'cursor-default' : 'cursor-pointer'
+                          } ${
+                            isChecked
+                              ? 'bg-white border-blue-300 shadow-xs ring-1 ring-blue-500/20'
                               : 'bg-slate-100/60 border-slate-200 text-slate-400'
                           }`}
                         >
-                          <div className={`w-4 h-4 rounded-md flex items-center justify-center border transition-all ${
-                            isChecked ? 'bg-blue-600 border-blue-600 text-white' : 'border-slate-300 bg-white'
-                          }`}>
-                            {isChecked && <Check className="w-3 h-3" />}
+                          <div className="flex items-center space-x-2.5">
+                            <div className={`w-4 h-4 rounded-md flex items-center justify-center border transition-all shrink-0 ${
+                              isChecked ? 'bg-blue-600 border-blue-600 text-white' : 'border-slate-300 bg-white'
+                            }`}>
+                              {isChecked && <Check className="w-3 h-3" />}
+                            </div>
+                            <div className="flex-1 min-w-0">
+                              <p className={`text-xs font-bold truncate flex items-center gap-1 ${isChecked ? 'text-slate-900' : 'text-slate-500'}`}>
+                                <span className="truncate">{mod.label}</span>
+                                {isLockedPrincipalUsers && <Lock className="w-3 h-3 text-purple-600 shrink-0" />}
+                              </p>
+                              <p className="text-[10px] text-slate-400 truncate">{mod.desc}</p>
+                            </div>
                           </div>
-                          <div className="flex-1 min-w-0">
-                            <p className={`text-xs font-bold truncate ${isChecked ? 'text-slate-900' : 'text-slate-500'}`}>
-                              {mod.label}
-                            </p>
-                            <p className="text-[10px] text-slate-400 truncate">{mod.desc}</p>
-                          </div>
+
+                          {isChecked && (
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className="grid grid-cols-2 gap-1 bg-slate-100 p-0.5 rounded-lg border border-slate-200"
+                            >
+                              <button
+                                type="button"
+                                disabled={isLockedPrincipalUsers}
+                                onClick={() => setModuleAccessLevel(mod.id, 'view')}
+                                className={`py-1 px-1.5 rounded-md text-[10px] font-bold transition-colors ${
+                                  accessLevel === 'view'
+                                    ? 'bg-amber-500 text-white shadow-2xs'
+                                    : 'text-slate-600 hover:bg-white/70'
+                                } ${isLockedPrincipalUsers ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'}`}
+                              >
+                                Solo ver
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setModuleAccessLevel(mod.id, 'edit')}
+                                className={`py-1 px-1.5 rounded-md text-[10px] font-bold transition-colors cursor-pointer ${
+                                  accessLevel === 'edit'
+                                    ? 'bg-emerald-600 text-white shadow-2xs'
+                                    : 'text-slate-600 hover:bg-white/70'
+                                }`}
+                              >
+                                Editar
+                              </button>
+                            </div>
+                          )}
                         </div>
                       );
                     })}

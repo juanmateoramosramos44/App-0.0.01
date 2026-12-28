@@ -39,8 +39,10 @@ export const EquipmentResumeView: React.FC = () => {
     isAdmin,
     currentUser,
     notify,
-    canDeleteRecords
+    canDeleteRecords,
+    canEditModule
   } = useMaintenance();
+  const canEditHojasVida = canEditModule('hojas_vida');
 
   const [activeDocId, setActiveDocId] = useState<string>('');
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
@@ -178,6 +180,10 @@ export const EquipmentResumeView: React.FC = () => {
 
   // Controlled sequential drag-and-drop upload with natural order, persistent sortOrder & retries
   const handleQuickUploadFiles = async (files: File[]) => {
+    if (!canEditHojasVida) {
+      notify('🔒 Tienes permiso de solo visualización en Hojas de Vida.');
+      return;
+    }
     if (!files || files.length === 0) return;
     const orderedFiles = [...files].sort((a, b) => naturalCollator.compare(a.name, b.name));
     const uploader = currentUser?.displayName || (isAdmin ? 'Administrador' : 'Equipo Mantenimiento');
@@ -315,63 +321,8 @@ export const EquipmentResumeView: React.FC = () => {
   };
 
   return (
-    <div className="space-y-6 pb-12">
-      {/* HEADER PRINCIPAL */}
-      <div className="bg-white rounded-2xl p-5 sm:p-6 border border-slate-200/90 shadow-xs flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center space-x-2.5">
-            <div className="w-10 h-10 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-600 shadow-2xs">
-              <FileSpreadsheet className="w-5 h-5" />
-            </div>
-            <div>
-              <h1 className="text-xl font-bold text-slate-900 tracking-tight flex items-center space-x-2">
-                <span>Hojas de Vida & Documentos</span>
-                <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-blue-100 text-blue-800 border border-blue-200">
-                  {uploadedDocuments.length} {uploadedDocuments.length === 1 ? 'Archivo' : 'Archivos'}
-                </span>
-              </h1>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Archivero de carpetas, visor interno de documentos y editor Excel con guardado automático en PostgreSQL
-              </p>
-            </div>
-          </div>
-        </div>
-
-        {/* BOTONES DE ACCIÓN RÁPIDA */}
-        <div className="flex flex-wrap items-center gap-2.5 w-full md:w-auto">
-          {/* Botón Importar Excel / Documento */}
-          <button
-            id="btn-import-excel-hdv"
-            onClick={() => {
-              setUploadTargetFolderId(activeFolderId || '');
-              setParsedUploadedDocs([]);
-              setExcelFileName('');
-              setImportError(null);
-              setIsExcelModalOpen(true);
-            }}
-            className="flex-1 sm:flex-none inline-flex items-center justify-center space-x-2 px-3.5 py-2.5 rounded-xl text-xs font-bold transition-all shadow-sm active:scale-98 bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer"
-          >
-            <Upload className="w-4 h-4" />
-            <span>Subir Archivo / Excel</span>
-          </button>
-
-          {/* Botón Crear Nuevo Excel desde Plantilla */}
-          <button
-            type="button"
-            onClick={() => {
-              setNewExcelFolderId(activeFolderId || '');
-              setNewExcelFileName('');
-              setIsCreateExcelModalOpen(true);
-            }}
-            className="flex-1 sm:flex-none inline-flex items-center justify-center space-x-2 px-3.5 py-2.5 rounded-xl text-xs font-bold transition-all shadow-sm active:scale-98 bg-slate-900 hover:bg-slate-800 text-white cursor-pointer"
-          >
-            <FilePlus2 className="w-4 h-4 text-emerald-400" />
-            <span>Crear Excel</span>
-          </button>
-        </div>
-      </div>
-
-      {/* ARCHIVERO Y VISOR INTERNO DE DOCUMENTOS */}
+    <div className="space-y-3 pb-10">
+      {/* ARCHIVERO Y VISOR INTERNO DE DOCUMENTOS (Toolbar compacto único arriba de las carpetas) */}
       <OriginalDocumentViewer
         documents={uploadedDocuments}
         activeDocId={activeDocId}
@@ -388,6 +339,10 @@ export const EquipmentResumeView: React.FC = () => {
           await clearAllUploadedDocuments();
         }}
         onTriggerUpload={() => {
+          if (!canEditHojasVida) {
+            notify('🔒 Tienes permiso de solo visualización en Hojas de Vida.');
+            return;
+          }
           setUploadTargetFolderId(activeFolderId || '');
           setParsedUploadedDocs([]);
           setExcelFileName('');
@@ -395,6 +350,10 @@ export const EquipmentResumeView: React.FC = () => {
           setIsExcelModalOpen(true);
         }}
         onTriggerCreateExcel={() => {
+          if (!canEditHojasVida) {
+            notify('🔒 Tienes permiso de solo visualización en Hojas de Vida.');
+            return;
+          }
           setNewExcelFolderId(activeFolderId || '');
           setNewExcelFileName('');
           setIsCreateExcelModalOpen(true);
@@ -406,7 +365,8 @@ export const EquipmentResumeView: React.FC = () => {
         onDeleteFolder={handleDeleteFolder}
         activeFolderId={activeFolderId}
         onSelectFolder={setActiveFolderId}
-        canDeleteRecords={canDeleteRecords}
+        canDeleteRecords={canDeleteRecords && canEditHojasVida}
+        canEditDocuments={canEditHojasVida}
       />
 
       {/* MODAL PARA IMPORTAR CUALQUIER ARCHIVO (EXCEL, PDF, WORD, IMÁGENES, ETC.) */}

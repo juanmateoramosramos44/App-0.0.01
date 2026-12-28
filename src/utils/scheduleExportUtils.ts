@@ -134,6 +134,15 @@ export function getShiftCellInfo(schedule?: TechnicianSchedule | null): {
         textColor: [190, 24, 93], // pink-700
         isOff: true
       };
+    case 'no_remunerado':
+      return {
+        code: 'NR',
+        label: 'Día No Remunerado',
+        hours: 'No remun.',
+        bgColor: [255, 228, 230], // rose-100
+        textColor: [159, 18, 57], // rose-800
+        isOff: true
+      };
     case 'descanso':
     default:
       return {
@@ -148,7 +157,7 @@ export function getShiftCellInfo(schedule?: TechnicianSchedule | null): {
 }
 
 export function getExportShiftHours(schedule?: TechnicianSchedule | null): number {
-  if (!schedule || !schedule.shiftType || schedule.shiftType === 'descanso' || schedule.shiftType === 'vacaciones' || schedule.shiftType === 'cumpleanos') return 0;
+  if (!schedule || !schedule.shiftType || schedule.shiftType === 'descanso' || schedule.shiftType === 'vacaciones' || schedule.shiftType === 'cumpleanos' || schedule.shiftType === 'no_remunerado') return 0;
   let start = schedule.startTime;
   let end = schedule.endTime;
   if (schedule.shiftType === 'manana') {
@@ -383,6 +392,9 @@ export function downloadSchedulePdf(params: ScheduleExportParams): void {
             break;
           case 'cumpleanos':
             pdfCellText = `CUMP\nCumpleaños`;
+            break;
+          case 'no_remunerado':
+            pdfCellText = `NR\nNo remun.\nDía No Rem.`;
             break;
           case 'descanso':
           default:

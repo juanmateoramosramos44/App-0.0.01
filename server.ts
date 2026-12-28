@@ -429,6 +429,7 @@ async function initPostgresSchema() {
           ALTER TABLE users ADD COLUMN IF NOT EXISTS notificaciones_activas BOOLEAN DEFAULT TRUE;
           ALTER TABLE users ADD COLUMN IF NOT EXISTS is_online BOOLEAN NOT NULL DEFAULT FALSE;
           ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
+          ALTER TABLE users ADD COLUMN IF NOT EXISTS module_permissions JSONB;
           UPDATE tasks
           SET assigned_to_ids = CASE
                 WHEN jsonb_typeof(data->'assignedToIds') = 'array' THEN data->'assignedToIds'
@@ -528,6 +529,7 @@ async function initPostgresSchema() {
           ALTER TABLE push_delivery_queue ADD COLUMN IF NOT EXISTS event_id TEXT;
           CREATE UNIQUE INDEX IF NOT EXISTS idx_push_queue_user_event_uniq ON push_delivery_queue(user_id, event_id) WHERE event_id IS NOT NULL;
           CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications(user_id, created_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_schedules_date ON schedules(date);
           ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS id TEXT;
           ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS p256dh TEXT;
           ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS auth TEXT;
@@ -1580,6 +1582,78 @@ async function requireStrictAdminActorServer(req: express.Request, res: express.
     return null;
   }
   return actor;
+}
+
+function normalizeModuleIdServer(moduleId: string): string {
+  const clean = String(moduleId || '').trim().toLowerCase();
+  if (clean === 'hojasvida') return 'hojas_vida';
+  if (clean === 'ajustes' || clean === 'settings') return 'configuraciones';
+  if (clean === 'averias' || clean === 'inconvenientes') return 'incidencias';
+  return clean;
+}
+
+function isPrincipalAdminServer(user: any): boolean {
+  if (!user) return false;
+  const email = String(user.email || '').trim().toLowerCase();
+  const id = String(user.id || '').trim();
+  return email === 'juanmateoramosramos44@gmail.com' || id === 'usr-1789230683226';
+}
+
+function mergeModulePermissionsFromRow(row: any): Record<string, 'view' | 'edit'> | undefined {
+  const colMap = row?.module_permissions && typeof row.module_permissions === 'object' ? row.module_permissions : null;
+  const dataMap = row?.data?.modulePermissions && typeof row.data.modulePermissions === 'object' ? row.data.modulePermissions : null;
+  const permMap = row?.data?.permissions?.modulePermissions && typeof row.data.permissions.modulePermissions === 'object' ? row.data.permissions.modulePermissions : null;
+  const merged = colMap || dataMap || permMap;
+  if (!merged || typeof merged !== 'object') return undefined;
+  const clean: Record<string, 'view' | 'edit'> = {};
+  for (const [k, v] of Object.entries(merged)) {
+    if (v === 'view' || v === 'edit') {
+      clean[normalizeModuleIdServer(k)] = v;
+    }
+  }
+  return Object.keys(clean).length > 0 ? clean : undefined;
+}
+
+function sanitizeIncomingModulePermissions(raw: any, targetUser: any): Record<string, 'view' | 'edit'> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const clean: Record<string, 'view' | 'edit'> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (v === 'view' || v === 'edit') {
+      clean[normalizeModuleIdServer(k)] = v;
+    }
+  }
+  if (isPrincipalAdminServer(targetUser)) {
+    clean.usuarios = 'edit';
+  }
+  return clean;
+}
+
+function canUserEditModuleServer(user: any, moduleId: string): boolean {
+  if (!user) return true;
+  const mod = normalizeModuleIdServer(moduleId);
+  if (mod === 'usuarios' && isPrincipalAdminServer(user)) return true;
+  const map = user.modulePermissions || user.permissions?.modulePermissions || user.module_permissions;
+  if (map && typeof map === 'object' && map[mod] === 'view') {
+    return false;
+  }
+  return true;
+}
+
+async function ensureModuleEditAllowedServer(
+  req: express.Request,
+  res: express.Response,
+  moduleId: string,
+  label: string
+): Promise<boolean> {
+  const actor = await resolveRequestActorServer(req);
+  if (!actor) return true; // Keep backward compatibility when request carries no x-user-id header
+  if (!canUserEditModuleServer(actor, moduleId)) {
+    res.status(403).json({
+      error: `Permiso denegado: tu cuenta tiene acceso de solo visualización en ${label}.`
+    });
+    return false;
+  }
+  return true;
 }
 
 function normalizeRoundDateIsoServer(rawDate?: any): string {
@@ -10296,6 +10370,7 @@ app.get("/api/uploaded-documents/:id/view", async (req, res) => {
 });
 
 const handleUpsertUploadedDocument = async (req: express.Request, res: express.Response) => {
+  if (!(await ensureModuleEditAllowedServer(req, res, 'hojas_vida', 'Hojas de Vida'))) return;
   const paramId = req.params?.id;
   const item = req.body || {};
   const docId = paramId || item.id;
@@ -10558,6 +10633,7 @@ function wouldCreateFolderCycleServer(folders: any[], folderId: string, candidat
 }
 
 app.post("/api/document-folders", async (req, res) => {
+  if (!(await ensureModuleEditAllowedServer(req, res, 'hojas_vida', 'Hojas de Vida'))) return;
   const item = req.body;
   if (!item || !item.id) return res.status(400).json({ error: "Invalid folder data" });
   if (await isIdDeletedInServer(item.id) && !item.forceRestore) {
@@ -10595,6 +10671,7 @@ app.post("/api/document-folders", async (req, res) => {
   res.json({ status: "success", folder: savedFolder });
 });
 const handleUpdateDocumentFolderRoute = async (req: express.Request, res: express.Response) => {
+  if (!(await ensureModuleEditAllowedServer(req, res, 'hojas_vida', 'Hojas de Vida'))) return;
   const { id } = req.params;
   if (!id) return res.status(400).json({ error: "Folder ID is required" });
   if (await isIdDeletedInServer(id)) return res.status(410).json({ error: "Deleted", id });
@@ -12351,6 +12428,7 @@ async function executeTaskMutationServer(params: {
 }
 
 const handleUpdateTaskRoute = async (req: express.Request, res: express.Response) => {
+  if (!(await ensureModuleEditAllowedServer(req, res, 'tareas', 'Tareas'))) return;
   const { id } = req.params;
   if (!id) return res.status(400).json({ error: "Task ID is required" });
   const r = await executeTaskMutationServer({
@@ -13152,6 +13230,7 @@ app.get("/api/schedules", async (_req, res) => {
   res.json((store.schedules || []).filter((s: any) => s && s.id && !deletedSet.has(s.id)));
 });
 app.post("/api/schedules", async (req, res) => {
+  if (!(await ensureModuleEditAllowedServer(req, res, 'horarios', 'Horarios'))) return;
   const rawList = Array.isArray(req.body) ? req.body : [req.body];
   const store = getCachedData();
   if (!Array.isArray(store.schedules)) store.schedules = [];
@@ -13236,6 +13315,7 @@ app.post("/api/schedules", async (req, res) => {
   res.json({ status: "success", count: savedItems.length, schedules: savedItems, schedule: savedItems[0] || null });
 });
 const handleUpdateScheduleRoute = async (req: express.Request, res: express.Response) => {
+  if (!(await ensureModuleEditAllowedServer(req, res, 'horarios', 'Horarios'))) return;
   const { id } = req.params;
   if (!id) return res.status(400).json({ error: "Schedule ID is required" });
   const forceRestore = req.body?.forceRestore !== false;
@@ -13309,7 +13389,7 @@ app.put("/api/schedules/:id", handleUpdateScheduleRoute);
 app.patch("/api/schedules/:id", handleUpdateScheduleRoute);
 
 // 6. Users & Real-Time Presence (Direct PostgreSQL queries with DATABASE_URL)
-const PRESENCE_ONLINE_THRESHOLD_MS = 45000;
+const PRESENCE_ONLINE_THRESHOLD_MS = 90000;
 const presenceLastBroadcastMap = new Map<string, { isOnline: boolean; at: number }>();
 
 function computePresenceServer(isOnlineRaw: any, lastSeenAtRaw: any): { isOnline: boolean; lastSeenAt: string | null } {
@@ -13438,14 +13518,16 @@ app.get("/api/users", async (_req, res) => {
   const store = getCachedData();
   if (pgPool) {
     try {
-      const q = await pgPool.query('SELECT id, data, notificaciones_activas, is_online, last_seen_at FROM users ORDER BY updated_at DESC');
+      const q = await pgPool.query('SELECT id, data, notificaciones_activas, is_online, last_seen_at, module_permissions FROM users ORDER BY updated_at DESC');
       const pgUsers = (q.rows || [])
         .map((r: any) => {
           if (!r || !r.data || typeof r.data !== 'object') return null;
           const presence = computePresenceServer(r.is_online, r.last_seen_at ?? r.data.lastSeenAt);
+          const mergedModPerms = mergeModulePermissionsFromRow(r);
           return {
             ...r.data,
             id: r.data.id || r.id,
+            ...(mergedModPerms ? { modulePermissions: mergedModPerms, permissions: { ...(r.data.permissions || {}), modulePermissions: mergedModPerms } } : {}),
             notificaciones_activas: r.notificaciones_activas !== undefined ? r.notificaciones_activas : (r.data.notificaciones_activas !== false),
             isOnline: presence.isOnline,
             lastSeenAt: presence.lastSeenAt || r.data.lastSeenAt
@@ -13474,15 +13556,17 @@ app.get("/api/auth/me", async (req, res) => {
   if (pgPool) {
     try {
       const q = await pgPool.query(
-        `SELECT data, notificaciones_activas, is_online, last_seen_at FROM users WHERE id = $1 OR (email IS NOT NULL AND LOWER(email) = LOWER($2)) LIMIT 1`,
+        `SELECT data, notificaciones_activas, is_online, last_seen_at, module_permissions FROM users WHERE id = $1 OR (email IS NOT NULL AND LOWER(email) = LOWER($2)) LIMIT 1`,
         [idQuery || '', emailQuery || '']
       );
       if (q && q.rows && q.rows.length > 0 && q.rows[0].data) {
         const presence = computePresenceServer(q.rows[0].is_online, q.rows[0].last_seen_at ?? q.rows[0].data.lastSeenAt);
+        const mergedModPerms = mergeModulePermissionsFromRow(q.rows[0]);
         return res.json({
           status: "success",
           user: {
             ...q.rows[0].data,
+            ...(mergedModPerms ? { modulePermissions: mergedModPerms, permissions: { ...(q.rows[0].data.permissions || {}), modulePermissions: mergedModPerms } } : {}),
             notificaciones_activas: q.rows[0].notificaciones_activas !== undefined
               ? q.rows[0].notificaciones_activas
               : (q.rows[0].data.notificaciones_activas !== false),
@@ -13514,13 +13598,15 @@ app.get("/api/users/:id", async (req, res) => {
 
   if (pgPool) {
     try {
-      const q = await pgPool.query('SELECT data, notificaciones_activas, is_online, last_seen_at FROM users WHERE id = $1 LIMIT 1', [id]);
+      const q = await pgPool.query('SELECT data, notificaciones_activas, is_online, last_seen_at, module_permissions FROM users WHERE id = $1 LIMIT 1', [id]);
       if (q && q.rows && q.rows.length > 0 && q.rows[0].data) {
         const presence = computePresenceServer(q.rows[0].is_online, q.rows[0].last_seen_at ?? q.rows[0].data.lastSeenAt);
+        const mergedModPerms = mergeModulePermissionsFromRow(q.rows[0]);
         return res.json({
           status: "success",
           user: {
             ...q.rows[0].data,
+            ...(mergedModPerms ? { modulePermissions: mergedModPerms, permissions: { ...(q.rows[0].data.permissions || {}), modulePermissions: mergedModPerms } } : {}),
             notificaciones_activas: q.rows[0].notificaciones_activas !== undefined
               ? q.rows[0].notificaciones_activas
               : (q.rows[0].data.notificaciones_activas !== false),
@@ -13561,20 +13647,28 @@ app.post("/api/users", async (req, res) => {
   const store = getCachedData();
   if (!Array.isArray(store.users)) store.users = [];
 
+  const rawModPermsPost = item.modulePermissions ?? item.permissions?.modulePermissions;
+  const cleanModPermsPost = sanitizeIncomingModulePermissions(rawModPermsPost, item);
+  if (cleanModPermsPost) {
+    item.modulePermissions = cleanModPermsPost;
+    item.permissions = { ...(item.permissions || {}), modulePermissions: cleanModPermsPost };
+  }
+
   // Direct SQL execution on PostgreSQL BEFORE committing to memory cache
   if (pgPool) {
     try {
       await pgPool.query(
-        `INSERT INTO users (id, data, email, role, notificaciones_activas, updated_at) 
-         VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP) 
+        `INSERT INTO users (id, data, email, role, notificaciones_activas, module_permissions, updated_at) 
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, CURRENT_TIMESTAMP) 
          ON CONFLICT (id) 
-         DO UPDATE SET data = EXCLUDED.data, email = EXCLUDED.email, role = EXCLUDED.role, notificaciones_activas = EXCLUDED.notificaciones_activas, updated_at = CURRENT_TIMESTAMP`,
+         DO UPDATE SET data = EXCLUDED.data, email = EXCLUDED.email, role = EXCLUDED.role, notificaciones_activas = EXCLUDED.notificaciones_activas, module_permissions = COALESCE(EXCLUDED.module_permissions, users.module_permissions), updated_at = CURRENT_TIMESTAMP`,
         [
           item.id,
           JSON.stringify(item),
           item.email ? String(item.email).toLowerCase().trim() : null,
           item.role || 'técnico',
-          item.notificaciones_activas !== false
+          item.notificaciones_activas !== false,
+          cleanModPermsPost ? JSON.stringify(cleanModPermsPost) : null
         ]
       );
       if (item.forceRestore) {
@@ -13633,35 +13727,43 @@ const handleUpdateUserRoute = async (req: express.Request, res: express.Response
   if (finalUser.notificaciones_activas === undefined) {
     finalUser.notificaciones_activas = finalUser.permissions?.notificaciones_activas !== false;
   }
+  const rawModPermsUpdate = updates?.modulePermissions ?? updates?.permissions?.modulePermissions ?? existingUser?.modulePermissions ?? existingUser?.permissions?.modulePermissions;
+  const cleanModPermsUpdate = sanitizeIncomingModulePermissions(rawModPermsUpdate, finalUser);
+  if (cleanModPermsUpdate) {
+    finalUser.modulePermissions = cleanModPermsUpdate;
+    finalUser.permissions = { ...(finalUser.permissions || {}), modulePermissions: cleanModPermsUpdate };
+  }
 
   // Direct SQL execution on PostgreSQL BEFORE committing to memory cache
   if (pgPool) {
     try {
       const updateResult = await pgPool.query(
         `UPDATE users 
-         SET data = $1, email = $2, role = $3, notificaciones_activas = $4, updated_at = CURRENT_TIMESTAMP 
-         WHERE id = $5`,
+         SET data = $1, email = $2, role = $3, notificaciones_activas = $4, module_permissions = COALESCE($5::jsonb, module_permissions), updated_at = CURRENT_TIMESTAMP 
+         WHERE id = $6`,
         [
           JSON.stringify(finalUser),
           finalUser.email ? String(finalUser.email).toLowerCase().trim() : null,
           finalUser.role || 'técnico',
           finalUser.notificaciones_activas !== false,
+          cleanModPermsUpdate ? JSON.stringify(cleanModPermsUpdate) : null,
           id
         ]
       );
 
       if (updateResult.rowCount === 0) {
         await pgPool.query(
-          `INSERT INTO users (id, data, email, role, notificaciones_activas, updated_at) 
-           VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP) 
+          `INSERT INTO users (id, data, email, role, notificaciones_activas, module_permissions, updated_at) 
+           VALUES ($1, $2, $3, $4, $5, $6::jsonb, CURRENT_TIMESTAMP) 
            ON CONFLICT (id) 
-           DO UPDATE SET data = EXCLUDED.data, email = EXCLUDED.email, role = EXCLUDED.role, notificaciones_activas = EXCLUDED.notificaciones_activas, updated_at = CURRENT_TIMESTAMP`,
+           DO UPDATE SET data = EXCLUDED.data, email = EXCLUDED.email, role = EXCLUDED.role, notificaciones_activas = EXCLUDED.notificaciones_activas, module_permissions = COALESCE(EXCLUDED.module_permissions, users.module_permissions), updated_at = CURRENT_TIMESTAMP`,
           [
             id,
             JSON.stringify(finalUser),
             finalUser.email ? String(finalUser.email).toLowerCase().trim() : null,
             finalUser.role || 'técnico',
-            finalUser.notificaciones_activas !== false
+            finalUser.notificaciones_activas !== false,
+            cleanModPermsUpdate ? JSON.stringify(cleanModPermsUpdate) : null
           ]
         );
       }

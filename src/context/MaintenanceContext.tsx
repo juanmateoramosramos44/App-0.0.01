@@ -50,6 +50,11 @@ import {
 } from '../utils/taskVisibility';
 import { base64ToUint8Array, inferMimeFromFile } from '../utils/excelEngine';
 import { compareRoundsChronoDesc, parseBogotaRoundTimestampMs } from '../utils/dateUtils';
+import {
+  ModuleAccessLevel,
+  canEditModule as canEditModuleHelper,
+  getModuleAccessLevel
+} from '../utils/modulePermissions';
 const resolveApiEndpoint = (collectionName: string, id?: string): string => {
   const norm = collectionName.toLowerCase().replace(/_/g, '-');
   if (norm === 'rounds') return id ? `/api/rounds/${encodeURIComponent(id)}` : '/api/rounds';
@@ -295,6 +300,8 @@ interface MaintenanceContextType {
   currentUser: User | null;
   setCurrentUser: (user: User | null) => void;
   isSectionAllowed: (sectionId: string) => boolean;
+  getModuleAccess: (moduleId: string) => ModuleAccessLevel;
+  canEditModule: (moduleId: string) => boolean;
   canDeleteRecords: boolean;
   canEditSettings: boolean;
   canManageUsers: boolean;
@@ -305,6 +312,10 @@ interface MaintenanceContextType {
   setSelectedTab: (tab: NavigationTab) => void;
   deepLinkTaskId: string | null;
   clearDeepLinkTaskId: () => void;
+  deepLinkRequestId: string | null;
+  clearDeepLinkRequestId: () => void;
+  deepLinkRoundId: string | null;
+  clearDeepLinkRoundId: () => void;
   
   // Real-time Cloud Sync
   isCloudSynced: boolean;
@@ -2794,6 +2805,12 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         if (urlParams.get('taskId')) {
           return 'tareas';
         }
+        if (urlParams.get('requestId')) {
+          return 'solicitudes';
+        }
+        if (urlParams.get('roundId')) {
+          return 'rondas';
+        }
       }
       const saved = sessionStorage.getItem('hotel_maint_active_tab') || localStorage.getItem('hotel_maint_active_tab');
       if (saved && VALID_NAVIGATION_TABS.includes(saved as NavigationTab)) return saved as NavigationTab;
@@ -2814,18 +2831,54 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     return null;
   });
 
-  const clearDeepLinkTaskId = useCallback(() => {
-    setDeepLinkTaskId(null);
+  const [deepLinkRequestId, setDeepLinkRequestId] = useState<string | null>(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        const urlParams = new URLSearchParams(window.location.search);
+        const qReq = urlParams.get('requestId');
+        return qReq ? qReq.trim() : null;
+      }
+    } catch {}
+    return null;
+  });
+
+  const [deepLinkRoundId, setDeepLinkRoundId] = useState<string | null>(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        const urlParams = new URLSearchParams(window.location.search);
+        const qRound = urlParams.get('roundId');
+        return qRound ? qRound.trim() : null;
+      }
+    } catch {}
+    return null;
+  });
+
+  const clearQueryParam = useCallback((key: string) => {
     try {
       if (typeof window !== 'undefined' && window.history?.replaceState) {
         const url = new URL(window.location.href);
-        if (url.searchParams.has('taskId')) {
-          url.searchParams.delete('taskId');
+        if (url.searchParams.has(key)) {
+          url.searchParams.delete(key);
           window.history.replaceState({}, '', url.toString());
         }
       }
     } catch {}
   }, []);
+
+  const clearDeepLinkTaskId = useCallback(() => {
+    setDeepLinkTaskId(null);
+    clearQueryParam('taskId');
+  }, [clearQueryParam]);
+
+  const clearDeepLinkRequestId = useCallback(() => {
+    setDeepLinkRequestId(null);
+    clearQueryParam('requestId');
+  }, [clearQueryParam]);
+
+  const clearDeepLinkRoundId = useCallback(() => {
+    setDeepLinkRoundId(null);
+    clearQueryParam('roundId');
+  }, [clearQueryParam]);
 
   const setSelectedTab = useCallback((tab: NavigationTab) => {
     setSelectedTabState(tab);
@@ -2846,14 +2899,20 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         const urlParams = new URLSearchParams(window.location.search);
         const queryTab = urlParams.get('tab') as NavigationTab | null;
         const queryTaskId = urlParams.get('taskId');
-        if (queryTab && ['dashboard', 'rondas', 'bitacora', 'contadores', 'hojas_vida', 'incidencias', 'solicitudes', 'tareas', 'horarios', 'usuarios', 'configuraciones'].includes(queryTab)) {
+        const queryRequestId = urlParams.get('requestId');
+        const queryRoundId = urlParams.get('roundId');
+        if (queryTab && VALID_NAVIGATION_TABS.includes(queryTab)) {
           setSelectedTab(queryTab);
         } else if (queryTaskId) {
           setSelectedTab('tareas');
+        } else if (queryRequestId) {
+          setSelectedTab('solicitudes');
+        } else if (queryRoundId) {
+          setSelectedTab('rondas');
         }
-        if (queryTaskId) {
-          setDeepLinkTaskId(queryTaskId.trim());
-        }
+        if (queryTaskId) setDeepLinkTaskId(queryTaskId.trim());
+        if (queryRequestId) setDeepLinkRequestId(queryRequestId.trim());
+        if (queryRoundId) setDeepLinkRoundId(queryRoundId.trim());
       } catch (e) {}
     };
 
@@ -2863,23 +2922,36 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       if (event.data?.type === 'NAVIGATE_TAB') {
         const targetUrl = event.data.url || '';
         const explicitTaskId = event.data.taskId ? String(event.data.taskId).trim() : '';
+        const explicitRequestId = event.data.requestId ? String(event.data.requestId).trim() : '';
+        const explicitRoundId = event.data.roundId ? String(event.data.roundId).trim() : '';
         try {
           const urlObj = new URL(targetUrl, window.location.origin);
           const tab = urlObj.searchParams.get('tab') as NavigationTab | null;
-          const urlTaskId = urlObj.searchParams.get('taskId') ? String(urlObj.searchParams.get('taskId')).trim() : '';
-          const resolvedTaskId = explicitTaskId || urlTaskId;
-          if (tab && ['dashboard', 'rondas', 'bitacora', 'contadores', 'hojas_vida', 'incidencias', 'solicitudes', 'tareas', 'horarios', 'usuarios', 'configuraciones'].includes(tab)) {
+          const resolvedTaskId = explicitTaskId || (urlObj.searchParams.get('taskId') || '').trim();
+          const resolvedRequestId = explicitRequestId || (urlObj.searchParams.get('requestId') || '').trim();
+          const resolvedRoundId = explicitRoundId || (urlObj.searchParams.get('roundId') || '').trim();
+          if (tab && VALID_NAVIGATION_TABS.includes(tab)) {
             setSelectedTab(tab);
           } else if (resolvedTaskId) {
             setSelectedTab('tareas');
+          } else if (resolvedRequestId) {
+            setSelectedTab('solicitudes');
+          } else if (resolvedRoundId) {
+            setSelectedTab('rondas');
           }
-          if (resolvedTaskId) {
-            setDeepLinkTaskId(resolvedTaskId);
-          }
+          if (resolvedTaskId) setDeepLinkTaskId(resolvedTaskId);
+          if (resolvedRequestId) setDeepLinkRequestId(resolvedRequestId);
+          if (resolvedRoundId) setDeepLinkRoundId(resolvedRoundId);
         } catch (e) {
           if (explicitTaskId) {
             setSelectedTab('tareas');
             setDeepLinkTaskId(explicitTaskId);
+          } else if (explicitRequestId) {
+            setSelectedTab('solicitudes');
+            setDeepLinkRequestId(explicitRequestId);
+          } else if (explicitRoundId) {
+            setSelectedTab('rondas');
+            setDeepLinkRoundId(explicitRoundId);
           }
         }
       } else if (event.data?.type === 'TRIGGER_FLUSH_PENDING_ROUNDS' || event.data?.type === 'ROUND_SYNCED_IN_BG') {
@@ -3349,7 +3421,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     };
 
     sendHeartbeat();
-    const intervalId = window.setInterval(sendHeartbeat, 22000);
+    const intervalId = window.setInterval(sendHeartbeat, 35000);
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
@@ -3371,6 +3443,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       window.removeEventListener('beforeunload', sendOfflineBeacon);
     };
   }, [currentUser?.id]);
+
+  const getModuleAccess = useCallback((moduleId: string): ModuleAccessLevel => {
+    return getModuleAccessLevel(currentUser, moduleId);
+  }, [currentUser]);
+
+  const canEditModule = useCallback((moduleId: string): boolean => {
+    return canEditModuleHelper(currentUser, moduleId);
+  }, [currentUser]);
 
   const isSectionAllowed = useCallback((sectionId: string): boolean => {
     if (!currentUser) return false;
@@ -13155,12 +13235,18 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
                 ? Boolean(currentUser.canStartRounds)
                 : (currentUser.role === 'técnico' || (currentUser.role === 'admin' && currentUser.id !== 'usr-1790639954575-671'))))
         ) : true,
+        getModuleAccess,
+        canEditModule,
         setRole,
         verifyAdminPin: () => true,
         selectedTab,
         setSelectedTab,
         deepLinkTaskId,
         clearDeepLinkTaskId,
+        deepLinkRequestId,
+        clearDeepLinkRequestId,
+        deepLinkRoundId,
+        clearDeepLinkRoundId,
         isCloudSynced,
         dbSyncStatus,
         isInitialSyncDone,

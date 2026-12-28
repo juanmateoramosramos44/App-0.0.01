@@ -452,9 +452,11 @@ export const TasksView: React.FC = () => {
     notify,
     isAdmin: ctxIsAdmin,
     canDeleteRecords,
+    canEditModule,
     deepLinkTaskId,
     clearDeepLinkTaskId
   } = useMaintenance();
+  const canEditTasks = canEditModule('tareas');
 
   const normalizeTechName = normalizeExactFullName;
 
@@ -973,6 +975,10 @@ export const TasksView: React.FC = () => {
   };
 
   const openCreateModal = (defaultMode?: 'tareas' | 'proveedores') => {
+    if (!canEditTasks) {
+      notify('🔒 Tienes permiso de solo visualización en Tareas.');
+      return;
+    }
     setEditingTask(null);
     setCreationModalMode(
       defaultMode || (workspaceSection === 'proveedores' ? 'proveedores' : 'tareas')
@@ -1100,6 +1106,10 @@ export const TasksView: React.FC = () => {
 
   const handleSaveTask = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canEditTasks) {
+      notify('🔒 Tienes permiso de solo visualización en Tareas.');
+      return;
+    }
     if (!formTitle.trim()) {
       setFormError('Por favor ingresa el título de la tarea.');
       return;
@@ -1587,15 +1597,21 @@ export const TasksView: React.FC = () => {
               </button>
             </div>
 
-            <button
-              id="btn-create-task"
-              type="button"
-              onClick={() => openCreateModal()}
-              className="inline-flex items-center space-x-2 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-xl shadow-md hover:shadow-lg transition-all active:scale-95 cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              <span>{workspaceSection === 'proveedores' ? '+ Nueva Orden / Proveedor' : '+ Nueva Tarea para Compañero'}</span>
-            </button>
+            {canEditTasks ? (
+              <button
+                id="btn-create-task"
+                type="button"
+                onClick={() => openCreateModal()}
+                className="inline-flex items-center space-x-2 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-xl shadow-md hover:shadow-lg transition-all active:scale-95 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                <span>{workspaceSection === 'proveedores' ? '+ Nueva Orden / Proveedor' : '+ Nueva Tarea para Compañero'}</span>
+              </button>
+            ) : (
+              <span className="inline-flex items-center px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold">
+                Solo lectura
+              </span>
+            )}
           </div>
         </div>
 

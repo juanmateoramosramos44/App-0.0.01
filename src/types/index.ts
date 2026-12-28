@@ -217,6 +217,7 @@ export interface UserPermissions {
   notifyRequests?: boolean;        // Recibir notificaciones de Solicitudes
   notifyTasks?: boolean;           // Recibir notificaciones de Tareas
   notifyIncidents?: boolean;       // Recibir notificaciones de Inconvenientes / Averías
+  modulePermissions?: Record<string, 'view' | 'edit'>; // Permiso granular por módulo ('view' = solo ver, 'edit' = gestionar), incluso para admins
 }
 
 export interface User {
@@ -229,6 +230,7 @@ export interface User {
   password?: string;
   department?: string;
   permissions: UserPermissions;
+  modulePermissions?: Record<string, 'view' | 'edit'>;
   status: UserStatus;
   visibleSections: string[];
   notificaciones_activas?: boolean;
@@ -536,7 +538,7 @@ export interface AuditLogEntry {
   }[];
 }
 
-export type ShiftType = 'manana' | 'tarde' | 'noche' | 'diurno' | 'supervisor' | 'descanso' | 'guardia_24h' | 'personalizado' | 'vacaciones' | 'stay' | 'cumpleanos';
+export type ShiftType = 'manana' | 'tarde' | 'noche' | 'diurno' | 'supervisor' | 'descanso' | 'no_remunerado' | 'guardia_24h' | 'personalizado' | 'vacaciones' | 'stay' | 'cumpleanos';
 
 export interface TechnicianSchedule {
   id: string;

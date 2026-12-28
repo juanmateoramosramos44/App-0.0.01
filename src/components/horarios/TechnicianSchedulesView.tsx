@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
 import { useMaintenance } from '../../context/MaintenanceContext';
@@ -165,6 +166,16 @@ export const SHIFT_PRESETS: Record<string, ShiftPresetInfo> = {
     badgeBg: 'bg-pink-500/10 dark:bg-pink-500/20',
     badgeText: 'text-pink-700 dark:text-pink-300',
     border: 'border-pink-300 dark:border-pink-700/50'
+  },
+  no_remunerado: {
+    label: 'Día No Remunerado',
+    icon: '⛔',
+    startTime: '00:00',
+    endTime: '00:00',
+    color: 'rose',
+    badgeBg: 'bg-rose-100 dark:bg-rose-950/60',
+    badgeText: 'text-rose-800 dark:text-rose-200',
+    border: 'border-rose-400 dark:border-rose-600'
   },
   descanso: {
     label: 'Día de Descanso / Franco',
@@ -352,6 +363,22 @@ const SHIFT_CARD_THEMES: Record<string, ShiftCardTheme> = {
     areaBorder: 'border-pink-300',
     dotColor: 'bg-emerald-500'
   },
+  rose: {
+    cardBg: 'bg-rose-50/95 hover:bg-rose-50',
+    border: 'border-rose-400/90',
+    accentBar: 'border-l-rose-700',
+    avatarBg: 'bg-rose-700',
+    avatarText: 'text-white',
+    nameText: 'text-rose-950',
+    subText: 'text-rose-900/80',
+    badgeBg: 'bg-rose-200/80',
+    badgeText: 'text-rose-950',
+    badgeBorder: 'border-rose-400/70',
+    areaBg: 'bg-rose-100',
+    areaText: 'text-rose-900',
+    areaBorder: 'border-rose-300',
+    dotColor: 'bg-rose-500'
+  },
   slate: {
     cardBg: 'bg-slate-50/95 hover:bg-slate-50',
     border: 'border-slate-300/90',
@@ -392,7 +419,7 @@ const getShiftCardTheme = (shiftType: string | undefined | null): ShiftCardTheme
 };
 
 export const getShiftWorkedHours = (sched: { shiftType?: ShiftType | string; startTime?: string; endTime?: string } | undefined | null): number => {
-  if (!sched || !sched.shiftType || sched.shiftType === 'descanso' || sched.shiftType === 'vacaciones' || sched.shiftType === 'cumpleanos') return 0;
+  if (!sched || !sched.shiftType || sched.shiftType === 'descanso' || sched.shiftType === 'vacaciones' || sched.shiftType === 'cumpleanos' || sched.shiftType === 'no_remunerado') return 0;
   if (sched.shiftType === 'stay' && (!sched.startTime || sched.startTime === '00:00') && (!sched.endTime || sched.endTime === '00:00')) return 0;
   
   const preset = getShiftPreset(sched.shiftType);
@@ -545,6 +572,8 @@ const ScheduleShiftCell = React.memo<ScheduleShiftCellProps>(({
                 ? 'Stay'
                 : daySched.shiftType === 'cumpleanos'
                 ? 'Cumpleaños'
+                : daySched.shiftType === 'no_remunerado'
+                ? 'No remun.'
                 : daySched.shiftType === 'manana'
                 ? 'Mañana'
                 : daySched.shiftType === 'tarde'
@@ -557,7 +586,7 @@ const ScheduleShiftCell = React.memo<ScheduleShiftCellProps>(({
             </span>
           </div>
 
-          {(daySched.shiftType !== 'descanso' && daySched.shiftType !== 'vacaciones' && daySched.shiftType !== 'cumpleanos' && (daySched.shiftType !== 'stay' || (daySched.startTime !== '00:00' && daySched.endTime !== '00:00'))) ? (
+          {(daySched.shiftType !== 'descanso' && daySched.shiftType !== 'vacaciones' && daySched.shiftType !== 'cumpleanos' && daySched.shiftType !== 'no_remunerado' && (daySched.shiftType !== 'stay' || (daySched.startTime !== '00:00' && daySched.endTime !== '00:00'))) ? (
             <div className="flex items-center justify-center gap-1 text-[9px] font-semibold opacity-90 mt-0.5 tracking-tighter">
               <span>{daySched.startTime}</span>
               <span className="font-black px-1 py-0.2 bg-black/10 dark:bg-white/10 rounded text-[8px] text-slate-700 dark:text-slate-200">
@@ -565,7 +594,7 @@ const ScheduleShiftCell = React.memo<ScheduleShiftCellProps>(({
               </span>
             </div>
           ) : (
-            <div className="text-[8px] font-bold text-slate-400 dark:text-slate-500 mt-0.5">
+            <div className={`text-[8px] font-bold mt-0.5 ${daySched.shiftType === 'no_remunerado' ? 'text-rose-700 dark:text-rose-300' : 'text-slate-400 dark:text-slate-500'}`}>
               0h
             </div>
           )}
@@ -882,7 +911,8 @@ export const TechnicianSchedulesView: React.FC = () => {
     currentUser, 
     settings,
     notify,
-    isInitialSyncDone
+    isInitialSyncDone,
+    canEditModule
   } = useMaintenance();
   const [pendingScheduleDelete, setPendingScheduleDelete] = useState<
     | { kind: 'schedule'; id: string; label: string }
@@ -1655,6 +1685,21 @@ export const TechnicianSchedulesView: React.FC = () => {
     }
   }, [isEndTimeOpen]);
 
+  // Close centered picker portals on Escape without locking page scroll
+  useEffect(() => {
+    if (!isDateOpen && !isStartTimeOpen && !isEndTimeOpen) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setIsDateOpen(false);
+        setIsStartTimeOpen(false);
+        setIsEndTimeOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [isDateOpen, isStartTimeOpen, isEndTimeOpen]);
+
   // Bulk Generator State
   const [bulkData, setBulkData] = useState<BulkScheduleParams>(() => {
     const now = new Date();
@@ -1683,9 +1728,8 @@ export const TechnicianSchedulesView: React.FC = () => {
     reason: ''
   });
 
-  const isAdmin = currentUser?.role === 'admin' || 
-                  currentUser?.email?.toLowerCase() === 'juanmateoramosramos44@gmail.com' ||
-                  Boolean(currentUser?.permissions?.canManageUsers);
+  const canEditHorarios = canEditModule('horarios');
+  const isAdmin = canEditHorarios;
 
   // Independent personnel list for schedules (completely decoupled from system users)
   const technicianUsers = useMemo(() => {
@@ -1887,63 +1931,75 @@ export const TechnicianSchedulesView: React.FC = () => {
     return 'manana';
   }
 
-  // Technicians currently on shift right now in real time (evaluated in Hotel Colombia Time and Local Time)
+  // Technicians currently on shift right now in real time — STRICT 24h America/Bogota (UTC-5) evaluation
   const activeTechniciansNow = useMemo(() => {
     const now = new Date();
     const hotelDateIso = getHotelCurrentDateIso(now);
-    const localDateIso = getLocalDateString(now);
-    const utcDateIso = now.toISOString().split('T')[0];
-
+    const prevHotelDateIso = getHotelCurrentDateIso(new Date(now.getTime() - 24 * 60 * 60 * 1000));
     const hotelTime = getHotelCurrentTimeStr(now);
-    const localTime = getLocalTimeString(now);
 
-    const toMinutes = (timeStr: string): number => {
-      if (!timeStr) return 0;
-      const clean = timeStr.trim().toUpperCase();
-      let hours = 0;
-      let minutes = 0;
-      if (clean.includes('AM') || clean.includes('PM')) {
-        const parts = clean.split(' ');
-        const timeParts = parts[0].split(':');
-        hours = parseInt(timeParts[0] || '0', 10);
-        minutes = parseInt(timeParts[1] || '0', 10);
-        if (clean.includes('PM') && hours < 12) hours += 12;
-        if (clean.includes('AM') && hours === 12) hours = 0;
-      } else {
-        const parts = clean.split(':');
-        hours = parseInt(parts[0] || '0', 10);
-        minutes = parseInt(parts[1] || '0', 10);
-      }
+    const toMinutesStrict24h = (timeStr?: string): number => {
+      if (!timeStr) return -1;
+      const clean = String(timeStr).trim().toUpperCase();
+      const match = /^(\d{1,2}):(\d{2})/.exec(clean);
+      if (!match) return -1;
+      let hours = parseInt(match[1], 10);
+      const minutes = parseInt(match[2], 10);
+      if (Number.isNaN(hours) || Number.isNaN(minutes) || minutes < 0 || minutes > 59) return -1;
+      if (clean.includes('PM') && hours < 12) hours += 12;
+      else if (clean.includes('AM') && hours === 12) hours = 0;
+      if (hours === 24 && minutes === 0) hours = 0;
+      if (hours < 0 || hours > 23) return -1;
       return hours * 60 + minutes;
     };
 
-    const checkTimeInRange = (currentTime: string, start?: string, end?: string): boolean => {
-      if (!start || !end) return false;
-      if (start === '00:00' && end === '00:00') return false;
-      
-      const curM = toMinutes(currentTime);
-      const startM = toMinutes(start);
-      const endM = toMinutes(end);
-
-      if (startM > endM) {
-        // Overnight shift (e.g. 21:00 to 06:00)
-        return curM >= startM || curM <= endM;
-      }
-      return curM >= startM && curM <= endM;
-    };
+    const curM = toMinutesStrict24h(hotelTime);
+    const toMinutes = (timeStr: string): number => Math.max(0, toMinutesStrict24h(timeStr));
 
     const matching = (schedules || []).filter(s => {
-      if (!s || s.shiftType === 'descanso') return false;
-      if (s.shiftType === 'guardia_24h') return true;
+      if (!s || !s.shiftType) return false;
+      if (
+        s.shiftType === 'descanso' ||
+        s.shiftType === 'no_remunerado' ||
+        s.shiftType === 'vacaciones' ||
+        s.shiftType === 'cumpleanos'
+      ) {
+        return false;
+      }
+      if (s.shiftType === 'guardia_24h') {
+        return s.date === hotelDateIso;
+      }
+      if (curM < 0) return false;
 
-      const matchesDate = s.date === hotelDateIso || s.date === localDateIso || s.date === utcDateIso;
-      if (!matchesDate) return false;
+      const preset = getShiftPreset(s.shiftType);
+      let rawStart = s.startTime || preset?.startTime || '';
+      let rawEnd = s.endTime || preset?.endTime || '';
+      if (!rawStart || !rawEnd) return false;
+      if (rawStart === '00:00' && rawEnd === '00:00') return false;
 
-      // Handle shift hour range matching either in official hotel Colombia time or local device time
-      const isHotelTimeActive = checkTimeInRange(hotelTime, s.startTime, s.endTime);
-      const isLocalTimeActive = checkTimeInRange(localTime, s.startTime, s.endTime);
+      // Normalizar errores heredados de 12h solo en turno noche
+      if (s.shiftType === 'noche' && (rawStart === '09:00' || rawStart === '9:00')) {
+        rawStart = '21:00';
+      }
 
-      return isHotelTimeActive || isLocalTimeActive;
+      const startM = toMinutesStrict24h(rawStart);
+      const endM = toMinutesStrict24h(rawEnd);
+      if (startM < 0 || endM < 0) return false;
+
+      // Turno nocturno o que cruza medianoche (horaInicio > horaFin)
+      if (startM > endM) {
+        return (s.date === hotelDateIso && curM >= startM) || (s.date === prevHotelDateIso && curM <= endM);
+      }
+
+      // Turnos diurnos (manana, diurno/intermedia, supervisor, tarde, personalizado): estrictamente hoy en America/Bogota
+      if (s.date !== hotelDateIso) return false;
+
+      // Guard adicional AM: manana/diurno/supervisor jamás se reactivan en la noche (ej. 20:00+) si su fin es diurno
+      if ((s.shiftType === 'manana' || s.shiftType === 'diurno' || s.shiftType === 'supervisor') && startM >= 12 * 60) {
+        return false;
+      }
+
+      return curM >= startM && curM <= endM;
     });
 
     // Deduplicate by technician name/id and ensure at most one primary technician per active shift category right now
@@ -2106,6 +2162,10 @@ export const TechnicianSchedulesView: React.FC = () => {
 
   const handleSaveSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canEditHorarios) {
+      notify('🔒 Tienes permiso de solo visualización en Horarios.');
+      return;
+    }
     if (!formData.technicianName.trim() || !formData.date) {
       notify('⚠️ Por favor selecciona el técnico y la fecha.');
       return;
@@ -2131,6 +2191,10 @@ export const TechnicianSchedulesView: React.FC = () => {
 
   const handleRunBulkGenerator = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canEditHorarios) {
+      notify('🔒 Tienes permiso de solo visualización en Horarios.');
+      return;
+    }
     if (bulkData.technicianIds.length === 0) {
       notify('⚠️ Selecciona al menos un técnico para la programación quincenal.');
       return;
@@ -3135,6 +3199,8 @@ export const TechnicianSchedulesView: React.FC = () => {
                                         ? 'Stay'
                                         : daySched.shiftType === 'cumpleanos'
                                         ? 'Cumpleaños'
+                                        : daySched.shiftType === 'no_remunerado'
+                                        ? 'No remun.'
                                         : daySched.shiftType === 'manana'
                                         ? 'Mañana'
                                         : daySched.shiftType === 'tarde'
@@ -3147,7 +3213,7 @@ export const TechnicianSchedulesView: React.FC = () => {
                                     </span>
                                   </div>
 
-                                  {(daySched.shiftType !== 'descanso' && daySched.shiftType !== 'vacaciones' && daySched.shiftType !== 'cumpleanos' && (daySched.shiftType !== 'stay' || (daySched.startTime !== '00:00' && daySched.endTime !== '00:00'))) ? (
+                                  {(daySched.shiftType !== 'descanso' && daySched.shiftType !== 'vacaciones' && daySched.shiftType !== 'cumpleanos' && daySched.shiftType !== 'no_remunerado' && (daySched.shiftType !== 'stay' || (daySched.startTime !== '00:00' && daySched.endTime !== '00:00'))) ? (
                                     <div className="flex items-center justify-center gap-1 text-[9px] font-semibold opacity-90 mt-0.5 tracking-tighter">
                                       <span>{daySched.startTime}</span>
                                       <span className="font-black px-1 py-0.2 bg-black/10 dark:bg-white/10 rounded text-[8px] text-slate-700 dark:text-slate-200">
@@ -3155,7 +3221,7 @@ export const TechnicianSchedulesView: React.FC = () => {
                                       </span>
                                     </div>
                                   ) : (
-                                    <div className="text-[8px] font-bold text-slate-400 dark:text-slate-500 mt-0.5">
+                                    <div className={`text-[8px] font-bold mt-0.5 ${daySched.shiftType === 'no_remunerado' ? 'text-rose-700 dark:text-rose-300' : 'text-slate-400 dark:text-slate-500'}`}>
                                       0h
                                     </div>
                                   )}
@@ -3384,7 +3450,7 @@ export const TechnicianSchedulesView: React.FC = () => {
                                     <span>{preset?.icon}</span>
                                     <span className="truncate">{preset?.label.replace('Turno ', '')}</span>
                                   </div>
-                                  {(daySched.shiftType !== 'descanso' && daySched.shiftType !== 'vacaciones' && daySched.shiftType !== 'cumpleanos' && (daySched.shiftType !== 'stay' || (daySched.startTime !== '00:00' && daySched.endTime !== '00:00'))) ? (
+                                  {(daySched.shiftType !== 'descanso' && daySched.shiftType !== 'vacaciones' && daySched.shiftType !== 'cumpleanos' && daySched.shiftType !== 'no_remunerado' && (daySched.shiftType !== 'stay' || (daySched.startTime !== '00:00' && daySched.endTime !== '00:00'))) ? (
                                     <div className="text-[10px] font-medium opacity-90 flex items-center justify-center gap-1">
                                       <span>{daySched.startTime} - {daySched.endTime}</span>
                                       <span className="font-extrabold px-1 rounded bg-black/10 dark:bg-white/10 text-[9px]">
@@ -3392,7 +3458,7 @@ export const TechnicianSchedulesView: React.FC = () => {
                                       </span>
                                     </div>
                                   ) : (
-                                    <div className="text-[9px] font-bold text-slate-400 dark:text-slate-500">
+                                    <div className={`text-[9px] font-bold ${daySched.shiftType === 'no_remunerado' ? 'text-rose-700 dark:text-rose-300' : 'text-slate-400 dark:text-slate-500'}`}>
                                       0h ({preset?.label.replace('Turno ', '') || 'Libre'})
                                     </div>
                                   )}
@@ -3944,7 +4010,15 @@ export const TechnicianSchedulesView: React.FC = () => {
                             {preset.label.replace('Turno ', '')}
                           </div>
                           <div className="text-[10px] font-medium opacity-80 mt-0.5">
-                            {preset.startTime} - {preset.endTime}
+                            {preset.startTime === '00:00' && preset.endTime === '00:00'
+                              ? 'Sin horas (0h)'
+                              : (() => {
+                                  const fmt = (t: string) => {
+                                    const p = parseTime12h(t);
+                                    return `${p.hour}:${p.minute} ${p.period}`;
+                                  };
+                                  return `${fmt(preset.startTime)} - ${fmt(preset.endTime)}`;
+                                })()}
                           </div>
                         </div>
                       </button>
@@ -3995,9 +4069,16 @@ export const TechnicianSchedulesView: React.FC = () => {
                     </div>
                   )}
 
-                  {/* Popover Dropdown Panel - Custom Cyberpunk Calendar */}
-                  {isDateOpen && (
-                    <div className="absolute z-50 left-0 right-0 sm:-left-4 sm:w-[310px] mt-1.5 p-3.5 bg-slate-950/98 border border-indigo-500/60 rounded-3xl shadow-2xl shadow-indigo-950/90 backdrop-blur-2xl animate-in fade-in zoom-in-95 space-y-3">
+                  {/* Centered Portal Picker - Custom Calendar */}
+                  {isDateOpen && typeof document !== 'undefined' && createPortal(
+                    <div
+                      className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/40 p-4"
+                      onClick={() => setIsDateOpen(false)}
+                    >
+                      <div
+                        className="w-full max-w-[340px] sm:w-[340px] max-h-[85vh] overflow-y-auto p-4 bg-slate-950/98 border border-indigo-500/60 rounded-3xl shadow-2xl shadow-indigo-950/90 space-y-3"
+                        onClick={(e) => e.stopPropagation()}
+                      >
                       
                       {/* Calendar Navigation Header */}
                       <div className="flex items-center justify-between border-b border-indigo-500/20 pb-2">
@@ -4141,7 +4222,9 @@ export const TechnicianSchedulesView: React.FC = () => {
                         </button>
                       </div>
 
-                    </div>
+                      </div>
+                    </div>,
+                    document.body
                   )}
                 </div>
 
@@ -4171,9 +4254,16 @@ export const TechnicianSchedulesView: React.FC = () => {
                     <ChevronDown className={`w-4 h-4 text-amber-400 transition-transform duration-200 ${isStartTimeOpen ? 'rotate-180' : ''}`} />
                   </button>
 
-                  {/* Popover Dropdown Panel */}
-                  {isStartTimeOpen && (
-                    <div className="absolute z-50 left-0 right-0 mt-1.5 p-3 bg-slate-900/95 border border-amber-500/50 rounded-2xl shadow-2xl backdrop-blur-xl animate-in fade-in zoom-in-95 space-y-2.5 min-w-[220px]">
+                  {/* Centered Portal Picker - Hora Inicio */}
+                  {isStartTimeOpen && typeof document !== 'undefined' && createPortal(
+                    <div
+                      className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/40 p-4"
+                      onClick={() => setIsStartTimeOpen(false)}
+                    >
+                      <div
+                        className="w-full max-w-[340px] sm:w-[340px] max-h-[85vh] overflow-y-auto p-4 bg-slate-900/98 border border-amber-500/50 rounded-2xl shadow-2xl space-y-2.5"
+                        onClick={(e) => e.stopPropagation()}
+                      >
                       <div className="text-[10px] font-bold uppercase tracking-wider text-amber-400 flex items-center justify-between">
                         <span>Horarios de Inicio Comunes:</span>
                         <button 
@@ -4321,7 +4411,9 @@ export const TechnicianSchedulesView: React.FC = () => {
                           ✓ Listo
                         </button>
                       </div>
-                    </div>
+                      </div>
+                    </div>,
+                    document.body
                   )}
                 </div>
 
@@ -4351,9 +4443,16 @@ export const TechnicianSchedulesView: React.FC = () => {
                     <ChevronDown className={`w-4 h-4 text-blue-400 transition-transform duration-200 ${isEndTimeOpen ? 'rotate-180' : ''}`} />
                   </button>
 
-                  {/* Popover Dropdown Panel */}
-                  {isEndTimeOpen && (
-                    <div className="absolute z-50 left-0 right-0 mt-1.5 p-3 bg-slate-900/95 border border-blue-500/50 rounded-2xl shadow-2xl backdrop-blur-xl animate-in fade-in zoom-in-95 space-y-2.5 min-w-[220px]">
+                  {/* Centered Portal Picker - Hora Fin */}
+                  {isEndTimeOpen && typeof document !== 'undefined' && createPortal(
+                    <div
+                      className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/40 p-4"
+                      onClick={() => setIsEndTimeOpen(false)}
+                    >
+                      <div
+                        className="w-full max-w-[340px] sm:w-[340px] max-h-[85vh] overflow-y-auto p-4 bg-slate-900/98 border border-blue-500/50 rounded-2xl shadow-2xl space-y-2.5"
+                        onClick={(e) => e.stopPropagation()}
+                      >
                       <div className="text-[10px] font-bold uppercase tracking-wider text-blue-400 flex items-center justify-between">
                         <span>Horarios de Fin Comunes:</span>
                         <button 
@@ -4501,7 +4600,9 @@ export const TechnicianSchedulesView: React.FC = () => {
                           ✓ Listo
                         </button>
                       </div>
-                    </div>
+                      </div>
+                    </div>,
+                    document.body
                   )}
                 </div>
 
