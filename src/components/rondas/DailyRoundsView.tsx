@@ -890,6 +890,14 @@ export const DailyRoundsView: React.FC = () => {
   useEffect(() => {
     if (isStartingRound) {
       setSelectedShift(getCurrentShift());
+      fetch(`/api/app-data/round_template?_t=${Date.now()}`, { cache: 'no-store' })
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          if (data && Array.isArray(data.items) && data.items.length !== (roundTemplate?.length || 0)) {
+            void refreshRoundTemplateFromCloud();
+          }
+        })
+        .catch(() => {});
     }
   }, [isStartingRound]);
 
@@ -2215,7 +2223,12 @@ export const DailyRoundsView: React.FC = () => {
               </div>
 
               <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs text-slate-600 space-y-1">
-                <p className="font-semibold text-slate-800">Puntos a inspeccionar durante la ronda:</p>
+                <p className="font-semibold text-slate-800 flex items-center justify-between gap-2">
+                  <span>Puntos a inspeccionar durante la ronda:</span>
+                  <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#2A7B88]/10 text-[#1F5E68] tabular-nums shrink-0">
+                    {roundTemplate.length} {roundTemplate.length === 1 ? 'punto' : 'puntos'}
+                  </span>
+                </p>
                 <ul className="list-disc pl-4 text-[11px] text-slate-500 space-y-0.5">
                   {uniqueTemplateAreas.length > 0 ? (
                     uniqueTemplateAreas.map((area, idx) => (

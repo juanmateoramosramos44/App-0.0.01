@@ -13,6 +13,7 @@ declare global {
         destroyEditor?: () => void;
       };
     };
+    __onlyOfficeOpenCount?: number;
   }
 }
 
@@ -51,6 +52,47 @@ const OnlyOfficeEditorHost = React.memo<{
   />
 ));
 OnlyOfficeEditorHost.displayName = 'OnlyOfficeEditorHost';
+
+const OnlyOfficeSaveStatus = React.memo<{
+  mode: 'view' | 'edit';
+  saveState: 'idle' | 'saving' | 'saved' | 'error' | 'syncing_download';
+  savedClock: string;
+  saveErrorText: string;
+  onRetry: () => void;
+}>(({ mode, saveState, savedClock, saveErrorText, onRetry }) => {
+  if (mode !== 'edit') return null;
+  return (
+    <div className="hidden sm:flex items-center gap-1.5 text-[11px] font-medium whitespace-nowrap shrink-0">
+      {saveState === 'syncing_download' ? (
+        <span className="inline-flex items-center gap-1 text-slate-600">
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+          <span>Sincronizando cambios antes de descargar...</span>
+        </span>
+      ) : saveState === 'saving' ? (
+        <span className="inline-flex items-center gap-1 text-slate-600">
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+          <span>Guardando en BD...</span>
+        </span>
+      ) : saveState === 'error' ? (
+        <button
+          type="button"
+          onClick={onRetry}
+          className="inline-flex items-center gap-1 text-rose-700 hover:text-rose-800 cursor-pointer"
+          title={saveErrorText || 'Reintentar guardado en BD'}
+        >
+          <AlertCircle className="w-3.5 h-3.5" />
+          <span>Error al guardar • Reintentar</span>
+        </button>
+      ) : saveState === 'saved' && savedClock ? (
+        <span className="inline-flex items-center gap-1 text-emerald-700">
+          <CheckCircle2 className="w-3.5 h-3.5" />
+          <span>Guardado en BD • {savedClock}</span>
+        </span>
+      ) : null}
+    </div>
+  );
+});
+OnlyOfficeSaveStatus.displayName = 'OnlyOfficeSaveStatus';
 
 export interface OnlyOfficeExcelViewerProps {
   fileId: string;
@@ -313,21 +355,18 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
     };
   }, [syncIframeSize, status]);
 
-  // Ref-counted scroll lock while fullscreen viewer is mounted
+  // Ref-counted scroll lock + global active-editor flag so background polling pauses while editing
   useEffect(() => {
-    return acquireScrollLock();
+    window.__onlyOfficeOpenCount = (window.__onlyOfficeOpenCount || 0) + 1;
+    window.dispatchEvent(new CustomEvent('onlyoffice-visibility-change', { detail: { open: true } }));
+    const releaseScroll = acquireScrollLock();
+    return () => {
+      releaseScroll();
+      const next = Math.max(0, (window.__onlyOfficeOpenCount || 1) - 1);
+      window.__onlyOfficeOpenCount = next;
+      window.dispatchEvent(new CustomEvent('onlyoffice-visibility-change', { detail: { open: next > 0 } }));
+    };
   }, []);
-
-  // Periodic background forcesave when changes were detected while editing
-  useEffect(() => {
-    if (mode !== 'edit' || status !== 'ready') return;
-    const interval = window.setInterval(() => {
-      if (isDirty) {
-        void triggerForceSave();
-      }
-    }, 25000);
-    return () => window.clearInterval(interval);
-  }, [isDirty, mode, status, triggerForceSave]);
 
   // Initialize ONLYOFFICE Docs editor directly fullscreen
   // Refs estables para que cambios de estado de guardado o props del padre jamás desmonten ni reinicien ONLYOFFICE
@@ -459,7 +498,7 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
               if (dirtyDebounceRef.current) window.clearTimeout(dirtyDebounceRef.current);
               dirtyDebounceRef.current = window.setTimeout(() => {
                 void triggerForceSaveRef.current();
-              }, 8000);
+              }, 9500);
             } else {
               void pollCommitStatusRef.current(undefined, 4000).then((st) => {
                 if (!cancelled && st?.lastSavedAt) {
@@ -555,10 +594,14 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
 
   const savedClock = formatSaveTime(lastSavedAt);
 
+  const handleRetrySave = useCallback(() => {
+    void triggerForceSave();
+  }, [triggerForceSave]);
+
   const content = (
     <div
-      className="fixed inset-0 z-[2300] flex flex-col bg-slate-100 overflow-hidden box-border"
-      style={{ width: '100vw', height: '100dvh' }}
+      className="fixed inset-0 z-[2300] flex flex-col bg-[#E4ECE8] overflow-hidden box-border"
+      style={{ width: '100vw', height: '100dvh', contain: 'layout style' }}
     >
       {/* Clean compact ~44px header: filename | DB save status | Guardar ahora | Descargar | Cerrar */}
       <div
@@ -570,36 +613,13 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
             {fileName}
           </h4>
 
-          {mode === 'edit' && (
-            <div className="hidden sm:flex items-center gap-1.5 text-[11px] font-medium whitespace-nowrap shrink-0">
-              {saveState === 'syncing_download' ? (
-                <span className="inline-flex items-center gap-1 text-slate-600">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
-                  <span>Sincronizando cambios antes de descargar...</span>
-                </span>
-              ) : saveState === 'saving' ? (
-                <span className="inline-flex items-center gap-1 text-slate-600">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
-                  <span>Guardando en BD...</span>
-                </span>
-              ) : saveState === 'error' ? (
-                <button
-                  type="button"
-                  onClick={() => void triggerForceSave()}
-                  className="inline-flex items-center gap-1 text-rose-700 hover:text-rose-800 cursor-pointer"
-                  title={saveErrorText || 'Reintentar guardado en BD'}
-                >
-                  <AlertCircle className="w-3.5 h-3.5" />
-                  <span>Error al guardar • Reintentar</span>
-                </button>
-              ) : saveState === 'saved' && savedClock ? (
-                <span className="inline-flex items-center gap-1 text-emerald-700">
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>Guardado en BD • {savedClock}</span>
-                </span>
-              ) : null}
-            </div>
-          )}
+          <OnlyOfficeSaveStatus
+            mode={mode}
+            saveState={saveState}
+            savedClock={savedClock}
+            saveErrorText={saveErrorText}
+            onRetry={handleRetrySave}
+          />
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
@@ -667,7 +687,7 @@ export const OnlyOfficeExcelViewer: React.FC<OnlyOfficeExcelViewerProps> = ({
         )}
 
         {closeOverlayState !== 'idle' && (
-          <div className="absolute inset-0 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs z-30">
+          <div className="absolute inset-0 flex items-center justify-center p-4 bg-slate-950/65 z-30">
             <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-md w-full p-6 text-center space-y-4">
               {closeOverlayState === 'saving' ? (
                 <>

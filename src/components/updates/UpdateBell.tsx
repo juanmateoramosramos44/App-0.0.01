@@ -41,6 +41,7 @@ export const UpdateBell: React.FC = () => {
   useEffect(() => {
     // 1. Consultar la versión del sistema en /api/app-data/app_version
     const checkVersion = () => {
+      if ((window as any).__onlyOfficeOpenCount > 0) return;
       fetch('/api/app-data/app_version')
         .then(res => res.json())
         .then(data => {
@@ -128,12 +129,12 @@ export const UpdateBell: React.FC = () => {
     <>
       <button 
         onClick={handleOpenModal}
-        className="relative p-2 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
+        className="relative p-2 rounded-xl text-[#2C3A34] hover:text-[#1E2B26] hover:bg-[#E8EFEA] transition-colors cursor-pointer"
         title={hasUpdate ? "¡Nueva actualización disponible!" : `Sistema al día (${CURRENT_CHANGELOG.version})`}
       >
         <Bell className="w-5 h-5" />
         {hasUpdate && (
-          <span className="absolute top-1.5 right-1.5 w-2.5 h-2.5 bg-red-500 border-2 border-slate-900 rounded-full animate-pulse shadow-[0_0_8px_rgba(239,68,68,0.8)]" />
+          <span className="absolute top-1.5 right-1.5 w-2.5 h-2.5 bg-[#D94E41] border-2 border-[#F4F7F5] rounded-full animate-pulse" />
         )}
       </button>
 

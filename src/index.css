@@ -23,13 +23,32 @@ body {
   flex-direction: column;
 }
 
+:root {
+  --bio-header-bg: #F4F7F5;
+  --bio-header-border: #D5DFDA;
+  --bio-main-bg: #E4ECE8;
+  --bio-surface: #FFFFFF;
+  --bio-pill-bg: #ECF2EE;
+  --bio-pill-border: #D0DBD5;
+  --bio-ink: #1E2B26;
+  --bio-muted: #5A6B64;
+  --bio-icon: #2C3A34;
+  --bio-emerald-1: #2E8F7F;
+  --bio-emerald-2: #24786A;
+  --bio-emerald-border: #237365;
+  --bio-terracotta: #C85E3B;
+  --bio-alert: #C94A4A;
+  --bio-olive: #6B7C59;
+  --module-accent: #4C7C6B;
+}
+
 /* Scrollbar global siempre visible, estable y accesible en el contenedor principal */
 #app-scroll-container {
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-gutter: stable;
   scrollbar-width: auto;
-  scrollbar-color: #94a3b8 #e2e8f0;
+  scrollbar-color: #93A89E #DCE5E0;
   -webkit-overflow-scrolling: touch;
 }
 
@@ -38,22 +57,68 @@ body {
 }
 
 #app-scroll-container::-webkit-scrollbar-track {
-  background-color: #e2e8f0;
+  background-color: #DCE5E0;
 }
 
 #app-scroll-container::-webkit-scrollbar-thumb {
-  background-color: #94a3b8;
+  background-color: #93A89E;
   border-radius: 9999px;
-  border: 2px solid #e2e8f0;
+  border: 2px solid #DCE5E0;
   min-height: 36px;
 }
 
 #app-scroll-container::-webkit-scrollbar-thumb:hover {
-  background-color: #64748b;
+  background-color: #6E877B;
 }
 
 #app-scroll-container::-webkit-scrollbar-thumb:active {
-  background-color: #475569;
+  background-color: #50695D;
+}
+
+/* Transición suave tipo barrido descendente (GPU-only, 60 FPS, sin bloquear scroll vertical) */
+@keyframes moduleWipeDown {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -14px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.module-wipe-active {
+  animation: moduleWipeDown 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .module-wipe-active {
+    animation: none;
+  }
+}
+
+/* Franja superior fija de 3px + velo ambiental del 7% fundido hacia el fondo Bio-Esmeralda */
+.module-ambient-shell {
+  position: relative;
+  background-image: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--module-accent) 7%, transparent) 0px,
+    transparent 168px
+  );
+  background-repeat: no-repeat;
+  background-size: 100% 168px;
+}
+
+.module-accent-bar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  height: 3px;
+  width: 100%;
+  background-color: var(--module-accent);
+  flex-shrink: 0;
+  transition: background-color 240ms ease;
 }
 
 /* Permite el desplazamiento horizontal suave únicamente en las tablas o planillas que lo requieren */

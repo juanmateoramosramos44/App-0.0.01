@@ -49,6 +49,20 @@ const MODULE_PRELOADERS: Record<string, () => Promise<unknown>> = {
   configuraciones: () => import('./components/configuracion/SettingsView')
 };
 
+const MODULE_ACCENTS: Record<string, string> = {
+  dashboard: '#4C7C6B',
+  rondas: '#2A7B88',
+  bitacora: '#2B8A78',
+  contadores: '#3E6B89',
+  incidencias: '#C85E3B',
+  solicitudes: '#B78338',
+  tareas: '#637A4F',
+  horarios: '#4F638A',
+  hojas_vida: '#2F7D6D',
+  usuarios: '#5C6F82',
+  configuraciones: '#6E7D68'
+};
+
 function AppContent() {
   const { 
     selectedTab, 
@@ -121,8 +135,13 @@ function AppContent() {
     setSelectedTab('rondas');
   };
 
+  const activeModuleAccent = MODULE_ACCENTS[effectiveTab] || '#4C7C6B';
+
   return (
-    <div className="h-dvh max-h-dvh bg-slate-100 flex flex-col overflow-hidden selection:bg-blue-600 selection:text-white relative">
+    <div
+      className="h-dvh max-h-dvh bg-[#E4ECE8] flex flex-col overflow-hidden selection:bg-[#24786A] selection:text-white relative"
+      style={{ '--module-accent': activeModuleAccent } as React.CSSProperties}
+    >
       {/* Fixed Header with Hotel Identity, Shift & Admin Switcher (never invaded by content scrollbar) */}
       <div className="shrink-0 relative z-[45]">
         <Navbar />
@@ -131,8 +150,11 @@ function AppContent() {
       {/* Dedicated Scrollable Inner Content Area (min-height: 0 so scrollbar never climbs over header/modules) */}
       <div
         id="app-scroll-container"
-        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex flex-col overscroll-contain"
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex flex-col overscroll-contain module-ambient-shell"
       >
+        {/* Franja fija superior de 3px con el color de acento del módulo activo */}
+        <div className="module-accent-bar" aria-hidden="true" />
+
         {/* Banner para activar alertas en dispositivos donde aún no se hayan concedido permisos */}
         <NotificationPermissionBanner />
 
@@ -182,7 +204,7 @@ function AppContent() {
         {/* Main Content Area: módulos visitados permanecen montados en el DOM ocultos por CSS para transición instantánea */}
         <main id="app-main-container" className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
         {(effectiveTab === 'dashboard' || visitedTabs['dashboard']) && isSectionAllowed('dashboard') && (
-          <div className={effectiveTab === 'dashboard' ? 'block' : 'hidden'}>
+          <div className={effectiveTab === 'dashboard' ? 'block module-wipe-active' : 'hidden'}>
             <ErrorBoundary sectionTitle="el Panel Principal">
               <DashboardOverview
                 onStartRound={handleStartRoundFromDashboard}
@@ -192,7 +214,7 @@ function AppContent() {
         )}
 
         {(effectiveTab === 'horarios' || visitedTabs['horarios']) && isSectionAllowed('horarios') && (
-          <div className={effectiveTab === 'horarios' ? 'block' : 'hidden'}>
+          <div className={effectiveTab === 'horarios' ? 'block module-wipe-active' : 'hidden'}>
             <ErrorBoundary sectionTitle="Horarios">
               <TechnicianSchedulesView />
             </ErrorBoundary>
@@ -200,9 +222,9 @@ function AppContent() {
         )}
 
         {(effectiveTab === 'rondas' || visitedTabs['rondas']) && isSectionAllowed('rondas') && (
-          <div className={effectiveTab === 'rondas' ? 'block' : 'hidden'}>
+          <div className={effectiveTab === 'rondas' ? 'block module-wipe-active' : 'hidden'}>
             <ErrorBoundary sectionTitle="Rondas Diarias">
-              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-slate-200 animate-pulse" />}>
+              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-[#D5DFDA] animate-pulse" />}>
                 <DailyRoundsView />
               </Suspense>
             </ErrorBoundary>
@@ -210,9 +232,9 @@ function AppContent() {
         )}
 
         {(effectiveTab === 'bitacora' || visitedTabs['bitacora']) && isSectionAllowed('bitacora') && (
-          <div className={effectiveTab === 'bitacora' ? 'block' : 'hidden'}>
+          <div className={effectiveTab === 'bitacora' ? 'block module-wipe-active' : 'hidden'}>
             <ErrorBoundary sectionTitle="Bitácoras">
-              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-slate-200 animate-pulse" />}>
+              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-[#D5DFDA] animate-pulse" />}>
                 <BitacoraTecnicaView />
               </Suspense>
             </ErrorBoundary>
@@ -220,9 +242,9 @@ function AppContent() {
         )}
 
         {(effectiveTab === 'contadores' || visitedTabs['contadores']) && isSectionAllowed('contadores') && (
-          <div className={effectiveTab === 'contadores' ? 'block' : 'hidden'}>
+          <div className={effectiveTab === 'contadores' ? 'block module-wipe-active' : 'hidden'}>
             <ErrorBoundary sectionTitle="Contadores">
-              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-slate-200 animate-pulse" />}>
+              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-[#D5DFDA] animate-pulse" />}>
                 <MetersView />
               </Suspense>
             </ErrorBoundary>
@@ -230,9 +252,9 @@ function AppContent() {
         )}
 
         {(effectiveTab === 'hojas_vida' || visitedTabs['hojas_vida']) && isSectionAllowed('hojas_vida') && (
-          <div className={effectiveTab === 'hojas_vida' ? 'block' : 'hidden'}>
+          <div className={effectiveTab === 'hojas_vida' ? 'block module-wipe-active' : 'hidden'}>
             <ErrorBoundary sectionTitle="Hojas de Equipos">
-              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-slate-200 animate-pulse" />}>
+              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-[#D5DFDA] animate-pulse" />}>
                 <EquipmentResumeView />
               </Suspense>
             </ErrorBoundary>
@@ -240,9 +262,9 @@ function AppContent() {
         )}
 
         {(effectiveTab === 'incidencias' || visitedTabs['incidencias']) && isSectionAllowed('incidencias') && (
-          <div className={effectiveTab === 'incidencias' ? 'block' : 'hidden'}>
+          <div className={effectiveTab === 'incidencias' ? 'block module-wipe-active' : 'hidden'}>
             <ErrorBoundary sectionTitle="Incidencias">
-              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-slate-200 animate-pulse" />}>
+              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-[#D5DFDA] animate-pulse" />}>
                 <IncidentsLiveView />
               </Suspense>
             </ErrorBoundary>
@@ -250,9 +272,9 @@ function AppContent() {
         )}
 
         {(effectiveTab === 'solicitudes' || visitedTabs['solicitudes']) && isSectionAllowed('solicitudes') && (
-          <div className={effectiveTab === 'solicitudes' ? 'block' : 'hidden'}>
+          <div className={effectiveTab === 'solicitudes' ? 'block module-wipe-active' : 'hidden'}>
             <ErrorBoundary sectionTitle="Solicitudes">
-              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-slate-200 animate-pulse" />}>
+              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-[#D5DFDA] animate-pulse" />}>
                 <RequestsView />
               </Suspense>
             </ErrorBoundary>
@@ -260,9 +282,9 @@ function AppContent() {
         )}
 
         {(effectiveTab === 'tareas' || visitedTabs['tareas']) && isSectionAllowed('tareas') && (
-          <div className={effectiveTab === 'tareas' ? 'block' : 'hidden'}>
+          <div className={effectiveTab === 'tareas' ? 'block module-wipe-active' : 'hidden'}>
             <ErrorBoundary sectionTitle="Tareas">
-              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-slate-200 animate-pulse" />}>
+              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-[#D5DFDA] animate-pulse" />}>
                 <TasksView />
               </Suspense>
             </ErrorBoundary>
@@ -270,9 +292,9 @@ function AppContent() {
         )}
 
         {(effectiveTab === 'usuarios' || visitedTabs['usuarios']) && isSectionAllowed('usuarios') && (
-          <div className={effectiveTab === 'usuarios' ? 'block' : 'hidden'}>
+          <div className={effectiveTab === 'usuarios' ? 'block module-wipe-active' : 'hidden'}>
             <ErrorBoundary sectionTitle="Usuarios">
-              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-slate-200 animate-pulse" />}>
+              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-[#D5DFDA] animate-pulse" />}>
                 <UsersView />
               </Suspense>
             </ErrorBoundary>
@@ -280,9 +302,9 @@ function AppContent() {
         )}
 
         {(effectiveTab === 'configuraciones' || visitedTabs['configuraciones']) && isSectionAllowed('configuraciones') && (
-          <div className={effectiveTab === 'configuraciones' ? 'block' : 'hidden'}>
+          <div className={effectiveTab === 'configuraciones' ? 'block module-wipe-active' : 'hidden'}>
             <ErrorBoundary sectionTitle="Configuraciones">
-              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-slate-200 animate-pulse" />}>
+              <Suspense fallback={<div className="h-48 rounded-2xl bg-white/80 border border-[#D5DFDA] animate-pulse" />}>
                 <SettingsView />
               </Suspense>
             </ErrorBoundary>
@@ -294,12 +316,12 @@ function AppContent() {
       <ReportIncidentModal />
 
         {/* Footer */}
-        <footer className="bg-slate-900 border-t border-slate-800 text-slate-400 text-xs py-4 shrink-0">
+        <footer className="bg-[#F4F7F5] border-t border-[#D5DFDA] text-[#5A6B64] text-xs py-4 shrink-0">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-2">
-            <p>
-              {settings?.hotelInfo?.hotelName && !settings.hotelInfo.hotelName.includes('Grand Horizon') ? settings.hotelInfo.hotelName : 'WAKE BIO HOTEL'} — Departamento de Ingeniería y Mantenimiento Hotelero.
+            <p className="font-medium text-[#1E2B26]">
+              {settings?.hotelInfo?.hotelName && !settings.hotelInfo.hotelName.includes('Grand Horizon') ? settings.hotelInfo.hotelName : 'WAKE BIO HOTEL'} <span className="font-normal text-[#5A6B64]">— Departamento de Ingeniería y Mantenimiento Hotelero.</span>
             </p>
-            <div className="flex items-center space-x-4 text-slate-500">
+            <div className="flex items-center space-x-4 text-[#5A6B64]">
               <span>Rondas Técnicas Diarias</span>
               <span>•</span>
               <span>Control de Medidores</span>

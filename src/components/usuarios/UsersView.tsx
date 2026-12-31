@@ -72,6 +72,7 @@ export const UsersView: React.FC = () => {
   useEffect(() => {
     let active = true;
     const fetchPresence = async () => {
+      if ((window as any).__onlyOfficeOpenCount > 0) return;
       try {
         const res = await fetch(`/api/users/presence?_t=${Date.now()}`, { cache: 'no-store' });
         if (!res.ok) return;

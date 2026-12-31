@@ -576,6 +576,8 @@ async function initPostgresSchema() {
           CREATE UNIQUE INDEX IF NOT EXISTS idx_rounds_client_mutation_uniq ON rounds(client_mutation_id) WHERE client_mutation_id IS NOT NULL;
           CREATE INDEX IF NOT EXISTS idx_rounds_status_updated ON rounds(status, updated_at DESC);
           CREATE INDEX IF NOT EXISTS idx_rounds_date_shift ON rounds(date, shift);
+          CREATE INDEX IF NOT EXISTS idx_rounds_user_id ON rounds((data->>'userId'));
+          CREATE INDEX IF NOT EXISTS idx_tasks_status_due_date ON tasks(status, due_date);
           CREATE INDEX IF NOT EXISTS idx_schedules_updated ON schedules(updated_at DESC);
           CREATE INDEX IF NOT EXISTS idx_meters_updated ON meters(updated_at DESC);
           CREATE INDEX IF NOT EXISTS idx_meter_readings_updated ON meter_readings_log(updated_at DESC);
@@ -9412,6 +9414,10 @@ app.get("/api/onlyoffice/config/:fileId", async (req, res) => {
     mode: modeParam,
     lang: 'es',
     region: 'es-CO',
+    coEditing: {
+      mode: 'fast',
+      change: false
+    },
     user: {
       id: requestedUserId,
       name: requestedUserName

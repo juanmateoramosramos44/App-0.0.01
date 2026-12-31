@@ -246,8 +246,8 @@ export const Navbar: React.FC = () => {
       drawerLabel: 'Panel General',
       icon: Activity,
       badge: null as any,
-      color: 'text-blue-400',
-      badgeColor: 'bg-blue-500/30 text-blue-200'
+      color: 'text-[#4C7C6B]',
+      badgeColor: 'bg-[#E8EFEA] text-[#24332D]'
     },
     {
       id: 'rondas',
@@ -261,8 +261,8 @@ export const Navbar: React.FC = () => {
                 ? `${inProgressRounds.length} en curso` 
                 : null))
         : null,
-      color: 'text-cyan-400',
-      badgeColor: 'bg-amber-400 text-slate-950'
+      color: 'text-[#2A7B88]',
+      badgeColor: 'bg-[#6B7C59] text-white'
     },
     {
       id: 'bitacora',
@@ -270,8 +270,8 @@ export const Navbar: React.FC = () => {
       drawerLabel: 'Bitácora Técnica de Turno',
       icon: BookOpen,
       badge: (bitacora && bitacora.length > 0) ? bitacora.length : null,
-      color: 'text-teal-400',
-      badgeColor: 'bg-teal-500/30 text-teal-200'
+      color: 'text-[#2B8A78]',
+      badgeColor: 'bg-[#6B7C59] text-white'
     },
     {
       id: 'contadores',
@@ -279,8 +279,8 @@ export const Navbar: React.FC = () => {
       drawerLabel: 'Lectura de Contadores',
       icon: Gauge,
       badge: null as any,
-      color: 'text-cyan-400',
-      badgeColor: 'bg-cyan-500/30 text-cyan-200'
+      color: 'text-[#3E6B89]',
+      badgeColor: 'bg-[#DCE6EC] text-[#24332D]'
     },
     {
       id: 'hojas_vida',
@@ -288,8 +288,8 @@ export const Navbar: React.FC = () => {
       drawerLabel: 'Hoja de Vida de Equipos',
       icon: FileSpreadsheet,
       badge: null as any,
-      color: 'text-emerald-400',
-      badgeColor: 'bg-emerald-500/30 text-emerald-200'
+      color: 'text-[#2F7D6D]',
+      badgeColor: 'bg-[#DCEBE6] text-[#24332D]'
     },
     {
       id: 'incidencias',
@@ -297,9 +297,8 @@ export const Navbar: React.FC = () => {
       drawerLabel: 'Inconvenientes en Vivo',
       icon: AlertTriangle,
       badge: pendingIncidentsCount > 0 ? pendingIncidentsCount : null,
-      color: 'text-rose-400',
-      badgeColor: 'bg-rose-500 text-white',
-      activeColor: 'bg-rose-600 text-white'
+      color: 'text-[#C85E3B]',
+      badgeColor: 'bg-[#C94A4A] text-white'
     },
     {
       id: 'solicitudes',
@@ -307,8 +306,8 @@ export const Navbar: React.FC = () => {
       drawerLabel: 'Solicitudes y Servicios',
       icon: ClipboardList,
       badge: pendingRequestsCount > 0 ? `${pendingRequestsCount} pend` : null,
-      color: 'text-amber-400',
-      badgeColor: 'bg-amber-500/30 text-amber-200'
+      color: 'text-[#B78338]',
+      badgeColor: 'bg-[#6B7C59] text-white'
     },
     {
       id: 'tareas',
@@ -316,8 +315,8 @@ export const Navbar: React.FC = () => {
       drawerLabel: 'Tareas para compañeros',
       icon: CheckSquare,
       badge: pendingTasksCount > 0 ? `${pendingTasksCount} pend` : null,
-      color: 'text-emerald-400',
-      badgeColor: 'bg-emerald-500/30 text-emerald-200'
+      color: 'text-[#637A4F]',
+      badgeColor: 'bg-[#6B7C59] text-white'
     },
     {
       id: 'horarios',
@@ -348,8 +347,8 @@ export const Navbar: React.FC = () => {
         const count = todaySchedules.length > 0 ? todaySchedules.length : personnelIds.size;
         return `${count} hoy`;
       })(),
-      color: 'text-indigo-400',
-      badgeColor: 'bg-indigo-500/30 text-indigo-200'
+      color: 'text-[#4F638A]',
+      badgeColor: 'bg-[#DDE4EE] text-[#2C3A34]'
     },
     {
       id: 'usuarios',
@@ -357,8 +356,8 @@ export const Navbar: React.FC = () => {
       drawerLabel: 'Creación de usuarios',
       icon: Users,
       badge: users.length > 0 ? users.length : null,
-      color: 'text-purple-400',
-      badgeColor: 'bg-purple-500/30 text-purple-200'
+      color: 'text-[#5C6F82]',
+      badgeColor: 'bg-[#E1E8EE] text-[#24332D]'
     },
     {
       id: 'configuraciones',
@@ -366,8 +365,8 @@ export const Navbar: React.FC = () => {
       drawerLabel: 'Configuraciones & Ajustes',
       icon: Settings,
       badge: null as any,
-      color: 'text-amber-400',
-      badgeColor: 'bg-slate-800 text-slate-400'
+      color: 'text-[#6E7D68]',
+      badgeColor: 'bg-[#E8EFEA] text-[#5A6B64]'
     },
   ];
 
@@ -379,7 +378,7 @@ export const Navbar: React.FC = () => {
 
   return (
     <>
-      <header id="app-header" className="bg-slate-900 text-slate-100 border-b border-slate-800 sticky top-0 z-[45] shadow-sm">
+      <header id="app-header" className="bg-[#F4F7F5] text-[#1E2B26] border-b border-[#D5DFDA] sticky top-0 z-[45] shadow-[0_2px_10px_rgba(30,43,38,0.06)]">
         {/* Top bar with Menu Button, Hotel info and Admin toggle */}
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="flex items-center justify-between h-16">
@@ -391,7 +390,7 @@ export const Navbar: React.FC = () => {
                 id="btn-open-sidebar-menu"
                 type="button"
                 onClick={() => setIsSidebarOpen(true)}
-                className="p-2 -ml-1 text-slate-300 hover:text-white hover:bg-slate-800 rounded-xl transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                className="p-2 -ml-1 text-[#2C3A34] hover:text-[#1E2B26] hover:bg-[#E8EFEA] rounded-xl transition-colors focus:outline-none focus:ring-2 focus:ring-[#2E8F7F]/40 cursor-pointer"
                 aria-label="Abrir menú de navegación lateral"
                 title="Abrir menú principal"
               >
@@ -399,20 +398,22 @@ export const Navbar: React.FC = () => {
               </button>
 
               {settings?.hotelInfo?.logoUrl || '/wake-bio-logo.jpg' ? (
-                <img 
-                  src={settings?.hotelInfo?.logoUrl || '/wake-bio-logo.jpg'} 
-                  alt="Logo del Hotel" 
-                  className="h-10 w-10 rounded-xl object-cover shrink-0 bg-slate-900 border border-slate-700 shadow-md shadow-slate-900/20"
-                  onError={(e) => {
-                    (e.currentTarget as HTMLImageElement).src = '/images/app_logo.jpg';
-                  }}
-                />
+                <div className="h-10 w-10 rounded-full aspect-square overflow-hidden border border-[#C5D3CC] bg-white shadow-sm shrink-0">
+                  <img 
+                    src={settings?.hotelInfo?.logoUrl || '/wake-bio-logo.jpg'} 
+                    alt="Logo del Hotel" 
+                    className="h-full w-full rounded-full object-cover"
+                    onError={(e) => {
+                      (e.currentTarget as HTMLImageElement).src = '/images/app_logo.jpg';
+                    }}
+                  />
+                </div>
               ) : (
-                <div className="h-10 w-10 rounded-xl bg-slate-900/90 border border-cyan-500/30 flex items-center justify-center p-1 shadow-md shadow-cyan-950/40 shrink-0 overflow-hidden">
+                <div className="h-10 w-10 rounded-full aspect-square overflow-hidden bg-white border border-[#C5D3CC] flex items-center justify-center p-0.5 shadow-sm shrink-0">
                   <img 
                     src="/images/app_logo.jpg" 
                     alt="Logo" 
-                    className="w-full h-full object-contain rounded-lg" 
+                    className="w-full h-full object-cover rounded-full" 
                     onError={(e) => {
                       (e.currentTarget as HTMLImageElement).src = '/app-logo.svg';
                     }}
@@ -421,27 +422,27 @@ export const Navbar: React.FC = () => {
               )}
               <div>
                 <div className="flex items-center space-x-2">
-                  <h1 className="text-base font-bold tracking-tight text-white line-clamp-1">
+                  <h1 className="text-base font-bold tracking-tight text-[#1E2B26] line-clamp-1">
                     {settings?.hotelInfo?.hotelName && !settings.hotelInfo.hotelName.includes('Grand Horizon') ? settings.hotelInfo.hotelName : 'WAKE BIO HOTEL'}
                   </h1>
                   {settings?.hotelInfo?.propertyCode && settings.hotelInfo.propertyCode !== 'GHLR-041' && (
-                    <span className="text-xs px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 font-mono hidden sm:inline-block">
+                    <span className="text-xs px-2 py-0.5 rounded-full bg-[#E8EFEA] border border-[#D2DDD7] text-[#2C3A34] font-mono hidden sm:inline-block">
                       {settings.hotelInfo.propertyCode}
                     </span>
                   )}
                 </div>
                 <div className="flex items-center space-x-2">
-                  <p className="text-xs text-slate-400 hidden sm:block">
+                  <p className="text-xs text-[#5A6B64] hidden sm:block">
                     Dpto. de Mantenimiento & Sala de Bombas
                   </p>
                   {selectedTab !== 'hojas_vida' && dbSyncStatus !== 'idle' && (
                     <span
                       className={`inline-flex items-center space-x-1 text-[11px] font-medium sm:hidden ${
                         dbSyncStatus === 'saving'
-                          ? 'text-sky-300'
+                          ? 'text-[#3E6B89]'
                           : dbSyncStatus === 'saved'
-                          ? 'text-emerald-300'
-                          : 'text-rose-300'
+                          ? 'text-[#24786A]'
+                          : 'text-[#C94A4A]'
                       }`}
                     >
                       {dbSyncStatus === 'saving' ? (
@@ -471,10 +472,10 @@ export const Navbar: React.FC = () => {
                 <div
                   className={`flex items-center space-x-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium transition-opacity ${
                     dbSyncStatus === 'saving'
-                      ? 'bg-sky-500/10 text-sky-300 border-sky-500/30'
+                      ? 'bg-[#EBF2F6] text-[#3E6B89] border-[#C5D5E0]'
                       : dbSyncStatus === 'saved'
-                      ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                      : 'bg-rose-500/10 text-rose-300 border-rose-500/30'
+                      ? 'bg-[#E6F2EE] text-[#24786A] border-[#C2DDD4]'
+                      : 'bg-[#FBECEA] text-[#C94A4A] border-[#E7C2BD]'
                   }`}
                   aria-live="polite"
                 >
@@ -499,18 +500,19 @@ export const Navbar: React.FC = () => {
                 (activeRound && (isAdmin || isUserOwnRound(activeRound, currentUser))) ? (
                   <div 
                     onClick={() => navigateTo('rondas')}
-                    className="flex items-center space-x-1.5 px-3 py-1 rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/30 animate-pulse cursor-pointer hover:bg-amber-500/20 transition-colors"
+                    className="flex items-center space-x-1.5 px-3 py-1 rounded-full bg-[#2A7B88]/10 text-[#1F5E68] border border-[#2A7B88]/30 cursor-pointer hover:bg-[#2A7B88]/15 transition-colors font-semibold"
                   >
+                    <span className="w-2 h-2 rounded-full bg-[#2A7B88] animate-pulse" />
                     <Activity className="w-3.5 h-3.5" />
                     <span>Ronda en Proceso ({activeRound.compliancePercentage}%)</span>
                   </div>
                 ) : (isAdmin && inProgressRounds.length > 0) ? (
                   <div 
                     onClick={() => navigateTo('rondas')}
-                    className="flex items-center space-x-1.5 px-3 py-1 rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/30 animate-pulse cursor-pointer hover:bg-amber-500/20 transition-colors"
+                    className="flex items-center space-x-1.5 px-3 py-1 rounded-full bg-[#2A7B88]/10 text-[#1F5E68] border border-[#2A7B88]/30 cursor-pointer hover:bg-[#2A7B88]/15 transition-colors font-semibold"
                     title={`Ronda en proceso: ${inProgressRounds.map(r => `${r.technicianName} (Turno ${r.shift === 'manana' ? 'Mañana' : (r.shift ? r.shift.charAt(0).toUpperCase() + r.shift.slice(1) : '')})`).join(', ')}`}
                   >
-                    <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping mr-0.5" />
+                    <span className="w-2 h-2 rounded-full bg-[#2A7B88] animate-pulse mr-0.5" />
                     <Activity className="w-3.5 h-3.5" />
                     <span>
                       {inProgressRounds.length === 1 
@@ -532,10 +534,10 @@ export const Navbar: React.FC = () => {
                   onClick={() => setIsNotifInboxOpen((prev) => !prev)}
                   className={`relative p-2 rounded-xl transition-colors cursor-pointer ${
                     isNotifInboxOpen
-                      ? 'bg-slate-800 text-white ring-1 ring-blue-500/40'
+                      ? 'bg-[#E8EFEA] text-[#1E2B26] ring-1 ring-[#2E8F7F]/40'
                       : unreadNotificationsCount > 0
-                      ? 'text-amber-300 hover:text-amber-200 hover:bg-slate-800'
-                      : 'text-slate-400 hover:text-white hover:bg-white/10'
+                      ? 'text-[#2C3A34] hover:text-[#1E2B26] hover:bg-[#E8EFEA]'
+                      : 'text-[#2C3A34] hover:text-[#1E2B26] hover:bg-[#E8EFEA]'
                   }`}
                   title="Bandeja de notificaciones"
                   aria-label="Bandeja de notificaciones"
@@ -546,17 +548,17 @@ export const Navbar: React.FC = () => {
                     <Inbox className="w-5 h-5" />
                   )}
                   {unreadNotificationsCount > 0 && (
-                    <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-black flex items-center justify-center border-2 border-slate-900 shadow-sm tabular-nums">
+                    <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#D94E41] text-white text-[10px] font-black flex items-center justify-center border-2 border-[#F4F7F5] shadow-sm tabular-nums">
                       {unreadNotificationsCount > 99 ? '99+' : unreadNotificationsCount}
                     </span>
                   )}
                 </button>
 
                 {isNotifInboxOpen && (
-                  <div className="fixed sm:absolute right-2 sm:right-0 top-16 sm:top-full sm:mt-2 w-[calc(100vw-1rem)] sm:w-96 max-w-md bg-white text-slate-900 rounded-2xl border border-slate-200 shadow-2xl z-[140] overflow-hidden animate-in fade-in zoom-in-95 duration-150">
-                    <div className="px-4 py-3 bg-slate-900 text-white flex items-center justify-between gap-2">
+                  <div className="fixed sm:absolute right-2 sm:right-0 top-16 sm:top-full sm:mt-2 w-[calc(100vw-1rem)] sm:w-96 max-w-md bg-white text-[#1E2B26] rounded-2xl border border-[#D5DFDA] shadow-2xl z-[140] overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+                    <div className="px-4 py-3 bg-[#F4F7F5] border-b border-[#D5DFDA] text-[#1E2B26] flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
-                        <Bell className="w-4 h-4 text-blue-400 shrink-0" />
+                        <Bell className="w-4 h-4 text-[#24786A] shrink-0" />
                         <span className="text-xs font-bold truncate">Notificaciones ({unreadNotificationsCount} sin leer)</span>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -564,7 +566,7 @@ export const Navbar: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => void markAllNotificationsRead()}
-                            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-blue-300 transition-colors cursor-pointer"
+                            className="px-2 py-1 rounded-lg bg-[#E8EFEA] hover:bg-[#DCE5E0] text-[11px] font-semibold text-[#24786A] transition-colors cursor-pointer"
                           >
                             Marcar todas leídas
                           </button>
@@ -572,7 +574,7 @@ export const Navbar: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => setIsNotifInboxOpen(false)}
-                          className="p-1 text-slate-400 hover:text-white rounded-lg cursor-pointer"
+                          className="p-1 text-[#5A6B64] hover:text-[#1E2B26] rounded-lg cursor-pointer"
                           aria-label="Cerrar notificaciones"
                         >
                           <X className="w-4 h-4" />
@@ -630,12 +632,12 @@ export const Navbar: React.FC = () => {
               <UpdateBell />
 
               {currentUser && (
-                <div className="hidden md:flex items-center space-x-2 px-3 py-1 rounded-xl bg-slate-800 border border-slate-700 text-xs">
-                  <span className="font-bold text-white">{currentUser.displayName}</span>
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-600 text-white font-mono uppercase">
+                <div className="hidden md:flex items-center space-x-2 px-3 py-1 rounded-xl bg-[#E8EFEA] border border-[#D2DDD7] text-xs">
+                  <span className="font-bold text-[#1E2B26]">{currentUser.displayName}</span>
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#527A6E] text-white font-mono uppercase">
                     {currentUser.role === 'técnico' ? 'Mantenimiento' : currentUser.role === 'ayb' ? 'A & B' : currentUser.role === 'admin' ? 'Administrador' : currentUser.role === 'sastra' ? 'Sastra' : currentUser.role === 'cocina' ? 'Cocina' : currentUser.role}
                   </span>
-                  <button onClick={() => setCurrentUser(null)} className="text-slate-400 hover:text-rose-400 ml-1 font-semibold cursor-pointer" title="Cerrar sesión">Salir</button>
+                  <button onClick={() => setCurrentUser(null)} className="text-[#5A6B64] hover:text-[#C85E3B] ml-1 font-semibold cursor-pointer transition-colors" title="Cerrar sesión">Salir</button>
                 </div>
               )}
               {/* Botón rápido para Reportar Inconveniente desde cualquier pantalla si tiene acceso */}
@@ -643,7 +645,7 @@ export const Navbar: React.FC = () => {
                 <button
                   id="btn-quick-report-incident"
                   onClick={() => setIsIncidentModalOpen(true)}
-                  className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white shadow-sm shadow-rose-600/30 transition-all cursor-pointer"
+                  className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-[#C85E3B] hover:bg-[#B14D2D] text-white shadow-sm transition-colors cursor-pointer"
                   title="Cargar y compartir un inconveniente con todos los compañeros"
                 >
                   <AlertTriangle className="w-3.5 h-3.5" />
@@ -655,7 +657,7 @@ export const Navbar: React.FC = () => {
           </div>
 
           {/* Navigation Tabs (Filtered strictly by user permissions and visibleSections, excluding hojas_vida) */}
-          <nav className="flex items-center gap-1 border-t border-slate-800/80 overflow-x-auto py-2 no-scrollbar" aria-label="Tabs">
+          <nav className="flex items-center gap-1.5 border-t border-[#D5DFDA] overflow-x-auto py-2 no-scrollbar" aria-label="Tabs">
             {horizontalTabs.map(tab => {
               const Icon = tab.icon;
               const isSelected = selectedTab === tab.id;
@@ -666,32 +668,30 @@ export const Navbar: React.FC = () => {
                   type="button"
                   aria-current={isSelected ? 'page' : undefined}
                   onClick={() => setSelectedTab(tab.id as any)}
-                  className={`flex items-center space-x-2 px-3.5 py-2 text-sm rounded-lg whitespace-nowrap shrink-0 transition-all relative cursor-pointer ${
+                  className={`flex items-center space-x-2 px-3.5 py-2 text-sm rounded-xl whitespace-nowrap shrink-0 transition-all relative cursor-pointer border ${
                     isSelected
-                      ? (tab.activeColor
-                          ? `${tab.activeColor} font-bold shadow-md ring-1 ring-white/25 after:content-[''] after:absolute after:left-2.5 after:right-2.5 after:-bottom-1 after:h-0.5 after:rounded-full after:bg-white`
-                          : 'bg-blue-600 text-white font-bold shadow-md shadow-blue-900/40 ring-1 ring-blue-300/40 after:content-[\'\'] after:absolute after:left-2.5 after:right-2.5 after:-bottom-1 after:h-0.5 after:rounded-full after:bg-cyan-300')
-                      : 'text-slate-300 font-medium hover:text-white hover:bg-slate-800/70'
+                      ? 'bg-gradient-to-b from-[#2E8F7F] to-[#24786A] text-white font-bold border-[#237365] shadow-[0_4px_12px_rgba(36,120,106,0.25)]'
+                      : 'bg-[#ECF2EE] border-[#D0DBD5] text-[#24332D] font-medium hover:bg-[#E1EAE4] hover:border-[#BECBC4]'
                   }`}
                 >
                   <Icon className={`w-4 h-4 shrink-0 ${isSelected ? 'text-white' : tab.color}`} />
                   <span>{tab.label}</span>
                   {tab.id === 'rondas' && tab.badge ? (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-black bg-gradient-to-r from-amber-400 via-yellow-400 to-amber-500 text-slate-950 shadow-sm border border-yellow-200 ring-2 ring-amber-400/60 animate-pulse">
+                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold ${isSelected ? 'bg-white/25 text-white' : 'bg-[#6B7C59] text-white'}`}>
                       <span className="relative flex h-1.5 w-1.5">
-                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-slate-950 opacity-75"></span>
-                        <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-slate-950"></span>
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-75"></span>
+                        <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-white"></span>
                       </span>
                       <span>{tab.badge === 'active' ? 'En curso' : tab.badge}</span>
                     </span>
                   ) : tab.badge === 'active' ? (
-                    <span className="w-2 h-2 rounded-full bg-amber-400 ring-2 ring-slate-900 animate-pulse" />
+                    <span className="w-2 h-2 rounded-full bg-[#C94A4A] ring-2 ring-[#F4F7F5] animate-pulse" />
                   ) : typeof tab.badge === 'number' && tab.badge > 0 ? (
-                    <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold tabular-nums ${isSelected ? 'bg-white/20 text-white' : tab.badgeColor}`}>
+                    <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold tabular-nums ${isSelected ? 'bg-white/25 text-white' : tab.badgeColor}`}>
                       {tab.badge}
                     </span>
                   ) : typeof tab.badge === 'string' ? (
-                    <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold tabular-nums ${isSelected ? 'bg-white/20 text-white' : tab.badgeColor}`}>
+                    <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold tabular-nums ${isSelected ? 'bg-white/25 text-white' : tab.badgeColor}`}>
                       {tab.badge}
                     </span>
                   ) : null}
@@ -715,26 +715,28 @@ export const Navbar: React.FC = () => {
           {/* Panel Lateral Desplegable */}
           <div 
             id="sidebar-drawer-menu"
-            className="relative w-80 max-w-[85vw] bg-slate-900 text-slate-100 h-full shadow-2xl flex flex-col z-10 border-r border-slate-800 transform transition-transform duration-300 ease-in-out"
+            className="relative w-80 max-w-[85vw] bg-[#F4F7F5] text-[#1E2B26] h-full shadow-2xl flex flex-col z-10 border-r border-[#D5DFDA] transform transition-transform duration-300 ease-in-out"
           >
             {/* Cabecera del Menú Lateral */}
-            <div className="p-4 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
+            <div className="p-4 border-b border-[#D5DFDA] flex items-center justify-between bg-[#ECF2EE]">
               <div className="flex items-center space-x-3">
                 {settings?.hotelInfo?.logoUrl || '/wake-bio-logo.jpg' ? (
-                  <img 
-                    src={settings?.hotelInfo?.logoUrl || '/wake-bio-logo.jpg'} 
-                    alt="Logo del Hotel" 
-                    className="h-9 w-9 rounded-xl object-cover shrink-0 bg-slate-900 border border-slate-700 shadow-md"
-                    onError={(e) => {
-                      (e.currentTarget as HTMLImageElement).src = '/images/app_logo.jpg';
-                    }}
-                  />
+                  <div className="h-9 w-9 rounded-full aspect-square overflow-hidden border border-[#C5D3CC] bg-white shadow-sm shrink-0">
+                    <img 
+                      src={settings?.hotelInfo?.logoUrl || '/wake-bio-logo.jpg'} 
+                      alt="Logo del Hotel" 
+                      className="h-full w-full rounded-full object-cover"
+                      onError={(e) => {
+                        (e.currentTarget as HTMLImageElement).src = '/images/app_logo.jpg';
+                      }}
+                    />
+                  </div>
                 ) : (
-                  <div className="h-9 w-9 rounded-xl bg-slate-900/90 border border-cyan-500/30 flex items-center justify-center p-1 shadow-md shrink-0 overflow-hidden">
+                  <div className="h-9 w-9 rounded-full aspect-square overflow-hidden bg-white border border-[#C5D3CC] flex items-center justify-center p-0.5 shadow-sm shrink-0">
                     <img 
                       src="/images/app_logo.jpg" 
                       alt="Logo" 
-                      className="w-full h-full object-contain rounded-lg" 
+                      className="w-full h-full object-cover rounded-full" 
                       onError={(e) => {
                         (e.currentTarget as HTMLImageElement).src = '/app-logo.svg';
                       }}
@@ -742,10 +744,10 @@ export const Navbar: React.FC = () => {
                   </div>
                 )}
                 <div>
-                  <h2 className="text-sm font-bold text-white leading-tight">
+                  <h2 className="text-sm font-bold text-[#1E2B26] leading-tight">
                     {settings?.hotelInfo?.hotelName && !settings.hotelInfo.hotelName.includes('Grand Horizon') ? settings.hotelInfo.hotelName : 'WAKE BIO HOTEL'}
                   </h2>
-                  <p className="text-[11px] text-slate-400 font-mono">
+                  <p className="text-[11px] text-[#5A6B64] font-mono">
                     {settings?.hotelInfo?.propertyCode && settings.hotelInfo.propertyCode !== 'GHLR-041' ? `${settings.hotelInfo.propertyCode} • ` : ''}Mant. Hotel
                   </p>
                 </div>
@@ -754,7 +756,7 @@ export const Navbar: React.FC = () => {
               <button
                 id="btn-close-sidebar-menu"
                 onClick={() => setIsSidebarOpen(false)}
-                className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                className="p-1.5 text-[#5A6B64] hover:text-[#1E2B26] hover:bg-[#DFE9E3] rounded-lg transition-colors cursor-pointer"
                 aria-label="Cerrar menú lateral"
               >
                 <X className="w-5 h-5" />
@@ -763,7 +765,7 @@ export const Navbar: React.FC = () => {
 
             {/* Lista Principal de Secciones Filtrada */}
             <div className="flex-1 overflow-y-auto py-3 px-3 space-y-1">
-              <p className="px-3 text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-2">
+              <p className="px-3 text-[10px] font-bold uppercase tracking-wider text-[#5A6B64] mb-2">
                 Navegación Asignada
               </p>
 
@@ -778,44 +780,44 @@ export const Navbar: React.FC = () => {
                     type="button"
                     aria-current={isSelected ? 'page' : undefined}
                     onClick={() => navigateTo(tab.id as any)}
-                    className={`w-full flex items-center justify-between px-3.5 py-3 rounded-xl text-xs transition-all cursor-pointer border-l-4 ${
+                    className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs transition-all cursor-pointer border ${
                       isSelected
-                        ? (tab.activeColor
-                            ? `${tab.activeColor} border-white font-bold shadow-md`
-                            : 'bg-blue-600 text-white border-cyan-300 font-bold shadow-md shadow-blue-950/40')
+                        ? 'bg-gradient-to-b from-[#2E8F7F] to-[#24786A] text-white border-[#237365] font-bold shadow-[0_4px_12px_rgba(36,120,106,0.22)]'
                         : isRondaWithProgress
-                          ? 'text-amber-100 bg-amber-500/15 border-amber-400 font-semibold hover:bg-amber-500/25 shadow-sm shadow-amber-500/10'
-                          : 'text-slate-300 border-transparent font-semibold hover:text-white hover:bg-slate-800/80'
+                          ? 'text-[#1F5E68] bg-[#2A7B88]/10 border-[#2A7B88]/30 font-semibold hover:bg-[#2A7B88]/15'
+                          : 'text-[#24332D] border-transparent font-semibold hover:bg-[#E4ECE8] hover:border-[#D0DBD5]'
                     }`}
                   >
                     <div className="flex items-center space-x-3">
-                      <Icon className={`w-4 h-4 ${isSelected ? 'text-white' : isRondaWithProgress ? 'text-amber-400 animate-pulse' : tab.color}`} />
-                      <span className={isRondaWithProgress && !isSelected ? 'font-bold text-white tracking-tight' : ''}>
+                      <Icon className={`w-4 h-4 ${isSelected ? 'text-white' : tab.color}`} />
+                      <span className={isRondaWithProgress && !isSelected ? 'font-bold tracking-tight' : ''}>
                         {tab.drawerLabel || tab.label}
                       </span>
                     </div>
                     {isRondaWithProgress ? (
-                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black bg-gradient-to-r from-amber-400 via-yellow-400 to-amber-500 text-slate-950 shadow-md shadow-amber-500/50 border border-yellow-200 ring-2 ring-amber-400/60 animate-pulse">
-                        <span className="relative flex h-2 w-2">
-                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-slate-950 opacity-75"></span>
-                          <span className="relative inline-flex rounded-full h-2 w-2 bg-slate-950"></span>
+                      <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold ${isSelected ? 'bg-white/25 text-white' : 'bg-[#6B7C59] text-white'}`}>
+                        <span className="relative flex h-1.5 w-1.5">
+                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-75"></span>
+                          <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-white"></span>
                         </span>
                         <span>{tab.badge === 'active' ? 'En curso' : tab.badge}</span>
                       </span>
                     ) : tab.badge === 'active' ? (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-400 text-slate-950 font-bold animate-pulse">
+                      <span className="px-2 py-0.5 rounded-full text-[10px] bg-[#6B7C59] text-white font-bold">
                         En curso
                       </span>
                     ) : tab.badge ? (
-                      <span className={`text-[11px] font-mono px-2 py-0.5 rounded-md ${
-                        typeof tab.badge === 'number' && tab.id === 'incidencias' 
-                          ? 'bg-rose-500 text-white font-bold animate-pulse' 
-                          : 'text-slate-400 bg-slate-800'
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full tabular-nums ${
+                        isSelected
+                          ? 'bg-white/25 text-white'
+                          : typeof tab.badge === 'number' && tab.id === 'incidencias' 
+                            ? 'bg-[#C94A4A] text-white' 
+                            : tab.badgeColor
                       }`}>
                         {tab.badge}
                       </span>
                     ) : (
-                      <ChevronRight className="w-4 h-4 text-slate-500" />
+                      <ChevronRight className={`w-4 h-4 ${isSelected ? 'text-white/80' : 'text-[#84968E]'}`} />
                     )}
                   </button>
                 );
@@ -823,7 +825,7 @@ export const Navbar: React.FC = () => {
             </div>
 
             {/* Pie del Menú Lateral: Perfil de Usuario Activo */}
-            <div className="p-3.5 border-t border-slate-800 bg-slate-950/90 space-y-2.5">
+            <div className="p-3.5 border-t border-[#D5DFDA] bg-[#ECF2EE] space-y-2.5">
               <div 
                 onClick={() => {
                   const target = activeDisplayUser;
@@ -835,30 +837,30 @@ export const Navbar: React.FC = () => {
                   setIsUserAdjustMode(false);
                   setIsUserMenuModalOpen(true);
                 }}
-                className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-700 hover:bg-slate-850 transition-all flex items-center justify-between gap-2.5 shadow-sm cursor-pointer group"
+                className="p-2.5 rounded-xl bg-white border border-[#D2DDD7] hover:border-[#2E8F7F]/40 transition-all flex items-center justify-between gap-2.5 shadow-sm cursor-pointer group"
                 title="Toca para ver opciones de usuario y cerrar sesión"
               >
                 <div className="flex items-center space-x-2.5 min-w-0 flex-1 text-left">
                   <div className="relative shrink-0">
-                    <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-blue-600 via-indigo-600 to-cyan-500 text-white flex items-center justify-center font-bold text-xs shadow-md shadow-blue-500/20 group-hover:scale-105 transition-transform">
+                    <div className="w-9 h-9 rounded-full bg-[#527A6E] text-white flex items-center justify-center font-bold text-xs shadow-sm group-hover:scale-105 transition-transform">
                       {getInitials(activeDisplayUser?.displayName)}
                     </div>
-                    <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 bg-emerald-500 border-2 border-slate-950 rounded-full" title="Usuario activo"></span>
+                    <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 bg-[#2E8F7F] border-2 border-white rounded-full" title="Usuario activo"></span>
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center space-x-1">
-                      <h4 className="text-xs font-bold text-white truncate group-hover:text-blue-400 transition-colors">
+                      <h4 className="text-xs font-bold text-[#1E2B26] truncate group-hover:text-[#24786A] transition-colors">
                         {activeDisplayUser?.displayName || 'Juan Mateo Ramos'}
                       </h4>
                     </div>
-                    <p className="text-[11px] text-slate-400 truncate">
-                      <span className="text-blue-400 font-medium capitalize">{activeDisplayUser?.role || 'Técnico'}</span> • {activeDisplayUser?.department || 'Mantenimiento & Ingeniería'}
+                    <p className="text-[11px] text-[#5A6B64] truncate">
+                      <span className="text-[#527A6E] font-semibold capitalize">{activeDisplayUser?.role || 'Técnico'}</span> • {activeDisplayUser?.department || 'Mantenimiento & Ingeniería'}
                     </p>
                   </div>
                 </div>
 
-                <div className="p-2 text-slate-400 group-hover:text-white rounded-lg transition-colors shrink-0">
-                  <Settings className="w-4 h-4 text-slate-400 group-hover:text-amber-400 transition-colors" />
+                <div className="p-2 text-[#5A6B64] group-hover:text-[#24786A] rounded-lg transition-colors shrink-0">
+                  <Settings className="w-4 h-4" />
                 </div>
               </div>
             </div>
@@ -868,7 +870,7 @@ export const Navbar: React.FC = () => {
 
       {/* Mini Ventana de Usuario (Cerrar Sesión & Ajustes Rápidos) */}
       {isUserMenuModalOpen && (
-        <div className="fixed inset-0 z-[99999] bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-200">
+        <div className="fixed inset-0 z-[99999] bg-slate-950/65 flex items-center justify-center p-4 animate-in fade-in duration-200">
           <div className="bg-slate-900 border border-slate-700 rounded-2xl p-5 max-w-sm w-full shadow-2xl space-y-4 animate-in zoom-in-95 duration-200 text-left">
             {/* Cabecera del Usuario */}
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">

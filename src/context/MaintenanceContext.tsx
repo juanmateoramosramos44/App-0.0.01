@@ -3421,7 +3421,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     };
 
     sendHeartbeat();
-    const intervalId = window.setInterval(sendHeartbeat, 35000);
+    const intervalId = window.setInterval(() => {
+      if ((window as any).__onlyOfficeOpenCount > 0) return;
+      sendHeartbeat();
+    }, 35000);
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
@@ -4984,7 +4987,12 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       if (isCountDiff || isOrderDiff) {
         activeRoundRef.current = reconciled;
         setActiveRound(reconciled);
+        safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(reconciled));
         idbSet(STORAGE_KEYS.ACTIVE_ROUND, reconciled).catch(() => {});
+        const patchedRounds = (roundsRef.current || []).map(r => (r && r.id === reconciled.id ? reconciled : r));
+        roundsRef.current = patchedRounds;
+        setRounds(patchedRounds);
+        safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(patchedRounds));
       }
     }
   }, [roundTemplate, reconcileActiveRoundWithTemplate, activeRound]);
@@ -5173,6 +5181,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   });
 
   const refreshPmsData = useCallback(async () => {
+    if ((window as any).__onlyOfficeOpenCount > 0) return;
     try {
       const res = await fetch('/api/pms/data');
       if (res.ok) {
@@ -5822,7 +5831,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   // Intervalo periódico de recordatorios de solicitudes pendientes no iniciadas
   useEffect(() => {
     checkPendingRequestsReminders();
-    const reminderInterval = setInterval(checkPendingRequestsReminders, 25000);
+    const reminderInterval = setInterval(() => {
+      if ((window as any).__onlyOfficeOpenCount > 0) return;
+      checkPendingRequestsReminders();
+    }, 25000);
     return () => clearInterval(reminderInterval);
   }, [checkPendingRequestsReminders, requests, currentUser]);
 
@@ -6166,6 +6178,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     if (!currentUser || !currentUser.id) return;
 
     const sendHeartbeat = () => {
+      if ((window as any).__onlyOfficeOpenCount > 0) return;
       const nowIso = new Date().toISOString();
       // Actualizar estado local inmediatamente
       setUsers(prev => {
@@ -6640,14 +6653,29 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             (serverMatch.status === 'completada' || (serverMatch.completedAt && serverMatch.technicianSignature))
           );
 
-          if (isDeletedOnServer || (isCompletedOnServer && !isActiveInProgress)) {
+          if (isDeletedOnServer || isCompletedOnServer) {
+            if (isCompletedOnServer && !isDeletedOnServer) {
+              completedRoundIdsRef.current.add(activeId);
+            }
+            if (syncActiveRoundTimeoutRef.current) {
+              clearTimeout(syncActiveRoundTimeoutRef.current);
+              syncActiveRoundTimeoutRef.current = null;
+            }
+            if (activeRoundStorageTimer.current) {
+              clearTimeout(activeRoundStorageTimer.current);
+              activeRoundStorageTimer.current = null;
+            }
             activeRoundRef.current = null;
             setActiveRound(null);
             localStorage.removeItem(STORAGE_KEYS.ACTIVE_ROUND);
             localStorage.removeItem('active_round_draft_backup');
             localStorage.removeItem('active_round_resume_lock');
             idbRemove(STORAGE_KEYS.ACTIVE_ROUND).catch(() => {});
-          } else if (isActiveInProgress && !serverRoundIds.has(activeId)) {
+            removePendingOfflineRound(activeId);
+            if (isCompletedOnServer && !isDeletedOnServer && isActiveInProgress) {
+              notify('Esta ronda fue cerrada y guardada desde otro dispositivo.');
+            }
+          } else if (isActiveInProgress && !serverRoundIds.has(activeId) && !completedRoundIdsRef.current.has(activeId)) {
             // NUNCA descartar una ronda local en progreso que aún no ha subido al servidor (modo offline o baja señal)
             markRoundUnsynced(activeId);
             queuePendingOfflineRound(activeRoundRef.current);
@@ -7102,6 +7130,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     // 2. Background polling fallback (every 8s) + on tab focus/visibility/pageshow/online
     const performBackgroundSync = () => {
       if (!isInitialFetchDone.current) return;
+      if ((window as any).__onlyOfficeOpenCount > 0) return;
       if (dataSyncAbortRef.current) {
         try { dataSyncAbortRef.current.abort(); } catch {}
       }
@@ -7125,6 +7154,14 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
     };
 
     const pollInterval = setInterval(performBackgroundSync, 8000);
+
+    const onOnlyOfficeVisibilityChange = (ev: Event) => {
+      const open = Boolean((ev as CustomEvent)?.detail?.open);
+      if (!open) {
+        performBackgroundSync();
+      }
+    };
+    window.addEventListener('onlyoffice-visibility-change', onOnlyOfficeVisibilityChange);
 
     const onVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
@@ -7238,12 +7275,27 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
               (reopenInFlightRoundIdsRef.current.has(incomingRound.id) || localActiveReopenTs >= incomingClosedTs)
             );
 
-            if (isIncomingCompleted && isMatchingActive && !skipClearActiveBecauseReopened && activeRoundRef.current?.status !== 'en_progreso') {
+            if (isIncomingCompleted && isMatchingActive && !skipClearActiveBecauseReopened) {
+              const wasOpenLocally = activeRoundRef.current?.status === 'en_progreso';
+              completedRoundIdsRef.current.add(incomingRound.id);
+              if (syncActiveRoundTimeoutRef.current) {
+                clearTimeout(syncActiveRoundTimeoutRef.current);
+                syncActiveRoundTimeoutRef.current = null;
+              }
+              if (activeRoundStorageTimer.current) {
+                clearTimeout(activeRoundStorageTimer.current);
+                activeRoundStorageTimer.current = null;
+              }
               activeRoundRef.current = null;
               setActiveRound(null);
               localStorage.removeItem(STORAGE_KEYS.ACTIVE_ROUND);
               localStorage.removeItem('active_round_draft_backup');
+              localStorage.removeItem('active_round_resume_lock');
               idbRemove(STORAGE_KEYS.ACTIVE_ROUND).catch(() => {});
+              removePendingOfflineRound(incomingRound.id);
+              if (wasOpenLocally && payload.clientId !== clientSessionId.current) {
+                notify('Esta ronda fue cerrada y guardada desde otro dispositivo.');
+              }
             }
           } else if (
             payload &&
@@ -7683,6 +7735,15 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
             roundTemplateRef.current = healed;
             setRoundTemplate(healed);
             localStorage.setItem('hotel_round_template', JSON.stringify(healed));
+            if (activeRoundRef.current && activeRoundRef.current.status === 'en_progreso') {
+              const reconciledActive = reconcileActiveRoundWithTemplate(activeRoundRef.current, healed);
+              if (JSON.stringify(reconciledActive.checkpoints) !== JSON.stringify(activeRoundRef.current.checkpoints)) {
+                activeRoundRef.current = reconciledActive;
+                setActiveRound(reconciledActive);
+                safeSetItem(STORAGE_KEYS.ACTIVE_ROUND, JSON.stringify(reconciledActive));
+                idbSet(STORAGE_KEYS.ACTIVE_ROUND, reconciledActive).catch(() => {});
+              }
+            }
           } else if (payload && payload.type === 'app_data_updated' && payload.id === 'schedule_config' && payload.data) {
             if (Array.isArray(payload.data.schedulePersonnel)) {
               try { localStorage.setItem('hotel_maint_schedule_personnel', JSON.stringify(payload.data.schedulePersonnel)); } catch {}
@@ -8056,6 +8117,7 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       window.removeEventListener('focus', onVisibilityOrFocus);
       window.removeEventListener('pageshow', onVisibilityOrFocus);
       window.removeEventListener('online', onVisibilityOrFocus);
+      window.removeEventListener('onlyoffice-visibility-change', onOnlyOfficeVisibilityChange);
       sseSource?.close();
       roundsChannel.current?.removeEventListener('message', handleBroadcast);
     };
@@ -8133,7 +8195,10 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }
     };
 
-    const intervalId = setInterval(syncActiveUserProfile, 5000);
+    const intervalId = setInterval(() => {
+      if ((window as any).__onlyOfficeOpenCount > 0) return;
+      syncActiveUserProfile();
+    }, 5000);
 
     const handleFocusOrVisible = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
@@ -11530,6 +11595,45 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
         setIsCloudSynced(true);
       }
     }).catch(() => {});
+
+    // Verificar silenciosamente la plantilla autoritativa en PostgreSQL para asegurar el conteo exacto de puntos (sin perder respuestas ni fotos)
+    fetch(`/api/app-data/round_template?_t=${Date.now()}`, { cache: 'no-store' })
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (!data || !Array.isArray(data.items) || data.items.length === 0) return;
+        if (Array.isArray(data.deletedCheckpointIds)) {
+          setDeletedTemplateCheckpointIds(data.deletedCheckpointIds);
+        }
+        if (typeof data.clearedByUser === 'boolean') {
+          setRoundTemplateClearedByUser(data.clearedByUser);
+        }
+        const authoritativeTpl = mergeBaselineRoundTemplate(
+          data.items,
+          Array.isArray(data.deletedCheckpointIds) ? data.deletedCheckpointIds : getDeletedTemplateCheckpointIds(),
+          typeof data.clearedByUser === 'boolean' ? data.clearedByUser : getRoundTemplateClearedByUser()
+        );
+        if (JSON.stringify(authoritativeTpl) !== JSON.stringify(roundTemplateRef.current)) {
+          roundTemplateRef.current = authoritativeTpl;
+          setRoundTemplate(authoritativeTpl);
+          localStorage.setItem('hotel_round_template', JSON.stringify(authoritativeTpl));
+        }
+        if (activeRoundRef.current && activeRoundRef.current.id === newRound.id && activeRoundRef.current.status === 'en_progreso') {
+          const reconciled = reconcileActiveRoundWithTemplate(activeRoundRef.current, authoritativeTpl);
+          if (
+            reconciled.checkpoints.length !== activeRoundRef.current.checkpoints.length ||
+            reconciled.checkpoints.some((c, i) => c.id !== activeRoundRef.current?.checkpoints[i]?.id)
+          ) {
+            activeRoundRef.current = reconciled;
+            setActiveRound(reconciled);
+            queueSaveActiveRoundStorage(reconciled, true);
+            const patched = (roundsRef.current || []).map(r => (r && r.id === reconciled.id ? reconciled : r));
+            roundsRef.current = patched;
+            setRounds(patched);
+            safeSetItem(STORAGE_KEYS.ROUNDS, JSON.stringify(patched));
+          }
+        }
+      })
+      .catch(() => {});
 
     // Emitir notificación Push a los teléfonos y dispositivos de todos los compañeros configurados
     const shiftLabel = shift === 'manana' ? 'Turno Mañana' : shift === 'tarde' ? 'Turno Tarde' : 'Turno Noche';
