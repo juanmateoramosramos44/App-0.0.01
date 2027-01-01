@@ -11723,9 +11723,11 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
               ? photosOverride
               : (photoUrl ? [photoUrl] : []);
             const incomingIds: Record<string, string> = { ...(photoClientIdsOverride || {}) };
-            for (const u of incomingList) {
-              if (u && !incomingIds[u]) {
-                incomingIds[u] = finalClientIds?.[u] || generateClientPhotoId();
+            if (photoAction !== 'remove') {
+              for (const u of incomingList) {
+                if (u && !incomingIds[u]) {
+                  incomingIds[u] = finalClientIds?.[u] || generateClientPhotoId();
+                }
               }
             }
 
@@ -11734,13 +11736,17 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
               const removeCids = new Set(
                 incomingList.map(u => finalClientIds?.[u] || incomingIds[u]).filter(Boolean)
               );
+              removeCids.forEach(cid => {
+                void deletePendingRoundPhoto(cid).then(() => refreshPendingSyncCount());
+              });
               const removedTokens = [...incomingList, ...Array.from(removeIdentities), ...Array.from(removeCids)];
               recordRemovedPhotoKeys(prev.id, removedTokens);
               const firstPhoto = incomingList[0];
               if (firstPhoto) {
+                const realCid = finalClientIds?.[firstPhoto] || incomingIds[firstPhoto] || undefined;
                 void deleteRoundPhotoFromServer(prev.id, {
                   photoUrl: firstPhoto,
-                  clientPhotoId: finalClientIds?.[firstPhoto] || incomingIds[firstPhoto],
+                  clientPhotoId: realCid,
                   checkpointId: chkId
                 });
               }
@@ -11864,9 +11870,11 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
                 ? photosOverride
                 : (photoUrl ? [photoUrl] : []);
               const incomingIds: Record<string, string> = { ...(photoClientIdsOverride || {}) };
-              for (const u of incomingList) {
-                if (u && !incomingIds[u]) {
-                  incomingIds[u] = finalFieldClientIds?.[u] || generateClientPhotoId();
+              if (photoAction !== 'remove') {
+                for (const u of incomingList) {
+                  if (u && !incomingIds[u]) {
+                    incomingIds[u] = finalFieldClientIds?.[u] || generateClientPhotoId();
+                  }
                 }
               }
 
@@ -11875,12 +11883,16 @@ export const MaintenanceProvider: React.FC<{ children: React.ReactNode }> = ({ c
                 const removeCids = new Set(
                   incomingList.map(u => finalFieldClientIds?.[u] || incomingIds[u]).filter(Boolean)
                 );
+                removeCids.forEach(cid => {
+                  void deletePendingRoundPhoto(cid).then(() => refreshPendingSyncCount());
+                });
                 recordRemovedPhotoKeys(prev.id, [...incomingList, ...Array.from(removeIdentities), ...Array.from(removeCids)]);
                 const firstPhoto = incomingList[0];
                 if (firstPhoto) {
+                  const realCid = finalFieldClientIds?.[firstPhoto] || incomingIds[firstPhoto] || undefined;
                   void deleteRoundPhotoFromServer(prev.id, {
                     photoUrl: firstPhoto,
-                    clientPhotoId: finalFieldClientIds?.[firstPhoto] || incomingIds[firstPhoto],
+                    clientPhotoId: realCid,
                     checkpointId: chkId,
                     fieldIndex
                   });

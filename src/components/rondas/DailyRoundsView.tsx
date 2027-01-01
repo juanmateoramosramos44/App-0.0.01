@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { useMaintenance, checkRealInternetConnection, isUserOwnRound } from '../../context/MaintenanceContext';
 import { 
   DailyRound, 
@@ -84,10 +85,11 @@ import {
   mergePhotosWithClientIds,
   generateClientPhotoId,
   collectRoundPhotoUrls,
-  DEFAULT_CAPTURE_MAX_DIM,
-  DEFAULT_CAPTURE_QUALITY,
   DEFAULT_MAX_PHOTO_BYTES
 } from '../../utils/imageCompression';
+
+const ROUND_PHOTO_MAX_DIM = 1280;
+const ROUND_PHOTO_QUALITY = 0.78;
 import {
   savePendingRoundPhoto,
   deletePendingRoundPhoto,
@@ -870,6 +872,8 @@ export const DailyRoundsView: React.FC = () => {
   const [submittingStatusText, setSubmittingStatusText] = useState('Comprimiendo fotos y guardando ronda...');
   const [submitErrorMessage, setSubmitErrorMessage] = useState<string | null>(null);
   const [showOfflineModal, setShowOfflineModal] = useState(false);
+  const [showConfirmCloseModal, setShowConfirmCloseModal] = useState(false);
+  const [pendingCloseSignature, setPendingCloseSignature] = useState('');
   const [isNetworkOnline, setIsNetworkOnline] = useState<boolean>(() => typeof navigator !== 'undefined' ? navigator.onLine : true);
 
   useEffect(() => {
@@ -1006,6 +1010,28 @@ export const DailyRoundsView: React.FC = () => {
     allowMultiple?: boolean;
   } | null>(null);
   const [previewPhotoUrl, setPreviewPhotoUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const hasBlockingModal =
+      isSubmittingRound ||
+      showConfirmCloseModal ||
+      showOfflineModal ||
+      showIncompleteCheckpointsModal ||
+      Boolean(previewPhotoUrl);
+    if (!hasBlockingModal) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [
+    isSubmittingRound,
+    showConfirmCloseModal,
+    showOfflineModal,
+    showIncompleteCheckpointsModal,
+    previewPhotoUrl
+  ]);
   const [previewPhotoTitle, setPreviewPhotoTitle] = useState<string>('Evidencia Fotográfica de la Ronda');
 
   const isValidPhoto = useCallback((url?: string | null): boolean => {
@@ -1424,8 +1450,8 @@ export const DailyRoundsView: React.FC = () => {
     for (const file of files) {
       try {
         const compressed = await compressImageToBlob(file, {
-          maxDimension: DEFAULT_CAPTURE_MAX_DIM,
-          quality: DEFAULT_CAPTURE_QUALITY,
+          maxDimension: ROUND_PHOTO_MAX_DIM,
+          quality: ROUND_PHOTO_QUALITY,
           maxBytes: DEFAULT_MAX_PHOTO_BYTES
         });
         if (compressed) {
@@ -1483,6 +1509,53 @@ export const DailyRoundsView: React.FC = () => {
     return getIncompleteCheckpoints(activeRound?.checkpoints, roundTemplate);
   }, [activeRound?.checkpoints, roundTemplate]);
 
+  const executeCloseRound = async (signatureOverride?: string) => {
+    if (!activeRound || isSubmittingRoundRef.current || isSubmittingRound) return;
+
+    const finalSignature = (
+      signatureOverride ||
+      pendingCloseSignature ||
+      (signatureName && signatureName.trim()) ||
+      activeRound.technicianName ||
+      currentUser?.displayName ||
+      'Técnico'
+    ).trim();
+
+    setShowConfirmCloseModal(false);
+    // Lock strict idempotency submit button until completeActiveRound resolves
+    isSubmittingRoundRef.current = true;
+    setIsSubmittingRound(true);
+    setSubmittingStatusText('Sincronizando fotos pendientes y guardando ronda...');
+    setSubmitErrorMessage(null);
+    setShowOfflineModal(false);
+
+    try {
+      await completeActiveRound(
+        meterReadings,
+        generalNotes,
+        finalSignature,
+        false,
+        (stage) => setSubmittingStatusText(stage)
+      );
+      try {
+        const scrollEl = document.getElementById('app-scroll-container');
+        if (scrollEl) {
+          scrollEl.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } catch {}
+    } catch (err: any) {
+      setSubmitErrorMessage(
+        err?.message ||
+          'No se pudo confirmar el guardado en PostgreSQL. Tu ronda permanece abierta y segura; vuelve a intentar cuando mejore la señal.'
+      );
+      setShowOfflineModal(true);
+    } finally {
+      isSubmittingRoundRef.current = false;
+      setIsSubmittingRound(false);
+    }
+  };
+
   const handleFinishRound = async (e: React.FormEvent) => {
     e.preventDefault();
 
@@ -1513,33 +1586,8 @@ export const DailyRoundsView: React.FC = () => {
       return;
     }
 
-    // Lock strict idempotency submit button until completeActiveRound resolves
-    isSubmittingRoundRef.current = true;
-    setIsSubmittingRound(true);
-    setSubmittingStatusText('Comprimiendo fotos y guardando ronda...');
-    setSubmitErrorMessage(null);
-    setShowOfflineModal(false);
-
-    try {
-      await completeActiveRound(
-        meterReadings,
-        generalNotes,
-        finalSignature,
-        false,
-        (stage) => setSubmittingStatusText(stage)
-      );
-      try {
-        window.scrollTo({ top: 0, behavior: 'smooth' });
-      } catch {}
-    } catch (err: any) {
-      setSubmitErrorMessage(
-        err?.message ||
-          'No se pudo confirmar el guardado en PostgreSQL. Tu ronda permanece abierta y segura; vuelve a intentar cuando mejore la señal.'
-      );
-    } finally {
-      isSubmittingRoundRef.current = false;
-      setIsSubmittingRound(false);
-    }
+    setPendingCloseSignature(finalSignature);
+    setShowConfirmCloseModal(true);
   };
 
   const handleAddAnomalySubmit = (e: React.FormEvent) => {
@@ -4787,14 +4835,25 @@ export const DailyRoundsView: React.FC = () => {
       )}
 
       {/* PHOTO PREVIEW LIGHTBOX MODAL */}
-      {previewPhotoUrl && (
-        <div 
-          className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-950/85 backdrop-blur-md p-3 sm:p-4 animate-in fade-in duration-150"
+      {previewPhotoUrl && typeof document !== 'undefined' && createPortal(
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 99999,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: 'rgba(0, 0, 0, 0.75)'
+          }}
+          className="p-3 sm:p-4"
+          role="dialog"
+          aria-modal="true"
           onClick={(e) => {
             if (e.target === e.currentTarget) setPreviewPhotoUrl(null);
           }}
         >
-          <div className="bg-white rounded-3xl max-w-2xl w-full overflow-hidden shadow-2xl border border-slate-200 flex flex-col max-h-[92vh] animate-in zoom-in-95 duration-150">
+          <div className="bg-white opacity-100 rounded-3xl max-w-2xl w-full overflow-hidden shadow-2xl border border-slate-200 flex flex-col max-h-[92vh]">
             <div className="px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between gap-3">
               <div className="flex items-center space-x-2.5 min-w-0">
                 <div className="p-1.5 rounded-lg bg-emerald-500/20 text-emerald-400 shrink-0">
@@ -4821,13 +4880,27 @@ export const DailyRoundsView: React.FC = () => {
               onClose={() => setPreviewPhotoUrl(null)}
             />
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* LUXURY INCOMPLETE CHECKPOINTS MODAL (REPLACES NATIVE BROWSER ALERT) */}
-      {showIncompleteCheckpointsModal && activeRound && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-md p-3 sm:p-4 overflow-y-auto animate-in fade-in duration-200">
-          <div className="bg-slate-900 border-2 border-amber-500/40 text-white rounded-3xl max-w-2xl w-full shadow-2xl shadow-amber-950/70 overflow-hidden flex flex-col max-h-[92vh] my-auto">
+      {showIncompleteCheckpointsModal && activeRound && typeof document !== 'undefined' && createPortal(
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 99999,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: 'rgba(0, 0, 0, 0.75)'
+          }}
+          className="p-3 sm:p-4 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-slate-900 opacity-100 border-2 border-amber-500/40 text-white rounded-3xl max-w-2xl w-full shadow-2xl shadow-amber-950/70 overflow-hidden flex flex-col max-h-[92vh] my-auto">
             {/* Modal Header */}
             <div className="px-5 py-4 bg-gradient-to-r from-slate-900 via-slate-850 to-slate-900 border-b border-slate-800 flex items-start justify-between gap-3">
               <div className="flex items-center space-x-3.5">
@@ -5016,13 +5089,106 @@ export const DailyRoundsView: React.FC = () => {
               </div>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
+      )}
+
+      {/* MODAL DE CONFIRMACIÓN DE CIERRE DE RONDA (Portal sólido centrado en viewport) */}
+      {showConfirmCloseModal && activeRound && typeof document !== 'undefined' && createPortal(
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 99999,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: 'rgba(0, 0, 0, 0.75)'
+          }}
+          className="p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !isSubmittingRound) {
+              setShowConfirmCloseModal(false);
+            }
+          }}
+        >
+          <div className="bg-white opacity-100 rounded-3xl p-6 max-w-md w-full shadow-2xl border border-slate-200 space-y-5">
+            <div className="flex items-start gap-3.5">
+              <div className="w-12 h-12 rounded-2xl bg-emerald-100 border border-emerald-200 flex items-center justify-center text-emerald-700 shrink-0">
+                <CheckCircle2 className="w-6 h-6" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-base sm:text-lg font-black text-slate-900 leading-tight">
+                  ¿Confirmar y cerrar ronda?
+                </h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Se sincronizarán todas las fotos pendientes y se guardará el cierre oficial en PostgreSQL.
+                </p>
+              </div>
+            </div>
+
+            <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 space-y-1.5 text-xs text-slate-700">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500 font-medium">Turno:</span>
+                <span className="font-bold text-slate-900">{formatShiftName(activeRound.shift)}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500 font-medium">Puntos registrados:</span>
+                <span className="font-bold text-emerald-700">
+                  {activeRound.checkpoints?.length || 0} / {activeRound.checkpoints?.length || 0} (100%)
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500 font-medium">Firma responsable:</span>
+                <span className="font-bold text-slate-900 truncate max-w-[180px]">
+                  {pendingCloseSignature || signatureName || activeRound.technicianName || 'Técnico'}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={isSubmittingRound}
+                onClick={() => setShowConfirmCloseModal(false)}
+                className="px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={isSubmittingRound}
+                onClick={() => void executeCloseRound(pendingCloseSignature)}
+                className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-md transition-colors cursor-pointer flex items-center gap-2 disabled:opacity-60"
+              >
+                <Check className="w-4 h-4" />
+                <span>Confirmar y Cerrar</span>
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
       )}
 
       {/* MODAL BLOQUEANTE LIVIANO DURANTE TRANSACCIÓN ATÓMICA (Espera HTTP 200 de PostgreSQL) */}
-      {isSubmittingRound && (
-        <div className="fixed inset-0 z-[70] bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-emerald-500/40 rounded-3xl p-6 max-w-sm w-full shadow-2xl text-center space-y-4">
+      {isSubmittingRound && typeof document !== 'undefined' && createPortal(
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 99999,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: 'rgba(0, 0, 0, 0.75)'
+          }}
+          className="p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-slate-900 opacity-100 border border-emerald-500/40 rounded-3xl p-6 max-w-sm w-full shadow-2xl text-center space-y-4">
             <div className="w-14 h-14 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center mx-auto">
               <RefreshCw className="w-7 h-7 text-emerald-400 animate-spin" />
             </div>
@@ -5036,13 +5202,27 @@ export const DailyRoundsView: React.FC = () => {
               </p>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* OFFLINE / ROLLBACK WARNING MODAL (Cuando falla la señal o PostgreSQL ejecuta ROLLBACK) */}
-      {showOfflineModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
-          <div className="bg-slate-900 border-2 border-amber-500/50 rounded-3xl p-6 sm:p-7 max-w-md w-full shadow-2xl space-y-5 text-center">
+      {showOfflineModal && typeof document !== 'undefined' && createPortal(
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 99999,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: 'rgba(0, 0, 0, 0.75)'
+          }}
+          className="p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-slate-900 opacity-100 border-2 border-amber-500/50 rounded-3xl p-6 sm:p-7 max-w-md w-full shadow-2xl space-y-5 text-center">
             <div className="w-16 h-16 rounded-2xl bg-amber-500/20 text-amber-400 border border-amber-500/30 flex items-center justify-center mx-auto shadow-inner">
               <WifiOff className="w-8 h-8 animate-pulse" />
             </div>
@@ -5080,7 +5260,8 @@ export const DailyRoundsView: React.FC = () => {
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
     </div>

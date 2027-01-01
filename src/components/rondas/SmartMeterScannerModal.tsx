@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { 
   Camera, 
   X, 
@@ -24,8 +25,6 @@ import {
   mergePhotosWithClientIds,
   dataUrlToBlobObjectUrl,
   revokeBlobObjectUrl,
-  DEFAULT_CAPTURE_MAX_DIM,
-  DEFAULT_CAPTURE_QUALITY,
   DEFAULT_MAX_PHOTO_BYTES
 } from '../../utils/imageCompression';
 import {
@@ -35,6 +34,9 @@ import {
   registerPhotoBlobObjectUrl,
   getCachedPhotoBlobUrl
 } from '../../utils/roundsOfflineDb';
+
+const ROUND_PHOTO_MAX_DIM = 1280;
+const ROUND_PHOTO_QUALITY = 0.78;
 
 export interface MeterScanResult {
   value: number;
@@ -188,6 +190,15 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
   useEffect(() => {
     torchOnRef.current = torchOn;
   }, [torchOn]);
+
+  useEffect(() => {
+    if (!isOpen || typeof document === 'undefined') return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [isOpen]);
 
   const stopCamera = useCallback(async () => {
     cameraStartingRef.current = false;
@@ -493,7 +504,7 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
     }
 
     const canvas = document.createElement('canvas');
-    const maxDim = DEFAULT_CAPTURE_MAX_DIM;
+    const maxDim = ROUND_PHOTO_MAX_DIM;
     let outW = sw;
     let outH = sh;
     if (outW > maxDim || outH > maxDim) {
@@ -510,7 +521,7 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
     ctx.drawImage(video, sx, sy, sw, sh, 0, 0, outW, outH);
     const rawBlob = await new Promise<Blob | null>((resolve) => {
       try {
-        canvas.toBlob((b) => resolve(b), 'image/jpeg', DEFAULT_CAPTURE_QUALITY);
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', ROUND_PHOTO_QUALITY);
       } catch {
         resolve(null);
       }
@@ -520,8 +531,8 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
     if (!rawBlob) return;
 
     const compressed = await compressImageToBlob(rawBlob, {
-      maxDimension: DEFAULT_CAPTURE_MAX_DIM,
-      quality: DEFAULT_CAPTURE_QUALITY,
+      maxDimension: ROUND_PHOTO_MAX_DIM,
+      quality: ROUND_PHOTO_QUALITY,
       maxBytes: DEFAULT_MAX_PHOTO_BYTES
     });
 
@@ -567,8 +578,8 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
     for (const file of files) {
       try {
         const compressed = await compressImageToBlob(file, {
-          maxDimension: DEFAULT_CAPTURE_MAX_DIM,
-          quality: DEFAULT_CAPTURE_QUALITY,
+          maxDimension: ROUND_PHOTO_MAX_DIM,
+          quality: ROUND_PHOTO_QUALITY,
           maxBytes: DEFAULT_MAX_PHOTO_BYTES
         });
         if (compressed && compressed.blob) {
@@ -773,11 +784,24 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
     onClose();
   };
 
-  if (!isOpen) return null;
+  if (!isOpen || typeof document === 'undefined') return null;
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-md p-3 sm:p-4 animate-in fade-in duration-200">
-      <div className="bg-white rounded-3xl w-full max-w-lg shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[94vh]">
+  return createPortal(
+    <div
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 99999,
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        backgroundColor: 'rgba(0, 0, 0, 0.75)'
+      }}
+      className="p-3 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+    >
+      <div className="bg-white opacity-100 rounded-3xl w-full max-w-lg shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[94vh]">
         {/* Header */}
         <div className="px-5 py-4 bg-gradient-to-r from-blue-700 via-indigo-700 to-blue-800 text-white flex items-center justify-between shadow-xs">
           <div className="flex items-center space-x-2.5">
@@ -1400,6 +1424,7 @@ export const SmartMeterScannerModal: React.FC<SmartMeterScannerModalProps> = ({
           className="hidden"
         />
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };
